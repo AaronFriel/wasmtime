@@ -602,6 +602,27 @@ impl ModuleTypesBuilder {
             })
             .map(|(i, _)| i)
     }
+
+    /// Ensures the canonical `(i32) -> ()` signature used by
+    /// `FuncKey::ResourceDropTrampoline` is present in this builder.
+    pub fn ensure_resource_drop_signature(&mut self) -> ModuleInternedTypeIndex {
+        if let Some(idx) = self.find_resource_drop_signature() {
+            return idx;
+        }
+        let idx = self.types.push(WasmSubType {
+            is_final: true,
+            supertype: None,
+            composite_type: WasmCompositeType {
+                inner: WasmCompositeInnerType::Func(
+                    WasmFuncType::new([WasmValType::I32], []).panic_on_oom(),
+                ),
+                shared: false,
+            },
+        });
+        let next = self.types.next_ty();
+        self.types.push_rec_group(idx..next);
+        idx
+    }
 }
 
 // Forward the indexing impl to the internal `ModuleTypes`

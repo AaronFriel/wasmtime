@@ -2015,3 +2015,44 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
 
     Ok(())
 }
+
+/// Regression test for `#71` bug 1: a pure CM+GC component that drops an imported
+/// host resource solely via `canon gc.resource.drop` (`(externref) -> ()`) and
+/// declares no `(i32) -> ()` core function type must still compile
+/// `FuncKey::ResourceDropTrampoline` and run the host destructor without
+/// dereferencing a null `VMFuncRef::wasm_call`.
+#[test]
+fn host_gc_resource_drop_calls_host_destructor() -> Result<()> {
+    struct HostRes;
+    let engine = gc_engine()?;
+    let wat = r#"
+        (component
+          (import "host-res" (type $host-res (sub resource)))
+          (core func $host-res-drop (canon gc.resource.drop $host-res))
+          (core module $m
+            (import "env" "drop" (func $drop (param (ref extern))))
+            (func (export "drop-it") (param $h (ref extern))
+              (call $drop (local.get $h)))
+          )
+          (core instance $i (instantiate $m
+            (with "env" (instance (export "drop" (func $host-res-drop))))
+          ))
+          (func (export "drop-it") (param "h" (own $host-res))
+            (canon lift (core func $i "drop-it") gc))
+        )
+    "#;
+    let component = Component::new(&engine, wat)?;
+    let mut linker: Linker<Vec<u32>> = Linker::new(&engine);
+    linker
+        .root()
+        .resource("host-res", ResourceType::host::<HostRes>(), |mut store, rep| {
+            store.data_mut().push(rep);
+            Ok(())
+        })?;
+    let mut store = Store::new(&engine, Vec::new());
+    let instance = linker.instantiate(&mut store, &component)?;
+    let drop_it = instance.get_typed_func::<(Resource<HostRes>,), ()>(&mut store, "drop-it")?;
+    drop_it.call(&mut store, (Resource::new_own(1234),))?;
+    assert_eq!(*store.data(), vec![1234]);
+    Ok(())
+}

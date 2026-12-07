@@ -86,7 +86,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// require no allocations) into already-allocated memory or into stack
     /// slots, in which case the lowering may safely be done outside of a fiber
     /// since there is no need to make any guest calls.
-    #[cfg(feature = "component-model-async")]
+    #[cfg(any(feature = "component-model-async", feature = "gc"))]
     pub(crate) fn new_without_realloc(
         store: StoreContextMut<'a, T>,
         options: OptionsIndex,
@@ -539,7 +539,10 @@ impl<'a> LiftContext<'a> {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "gc", feature = "component-model-async")),
+        allow(dead_code)
+    )]
     pub(crate) fn set_use_params_as_gc_results(&mut self, value: bool) {
         self.use_params_as_gc_results = value;
     }

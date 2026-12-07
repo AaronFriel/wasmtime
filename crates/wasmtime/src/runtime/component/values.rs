@@ -4,12 +4,13 @@ use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
 #[cfg(feature = "gc")]
 use crate::component::func::{
-    GcLiftStorage, GcStorageRead, LoweredGcVal, array_type_from_heap, gc_async_table_instance,
-    gc_box_async_handle, gc_box_resource_handle, gc_flat_count_list, gc_lift_string,
-    gc_lower_string, gc_lower_u8_slice, gc_read_storage_val, gc_resource_table_index,
-    gc_variant_case_struct_type, is_gc_overflow_params, is_legacy_boxed_products,
-    struct_type_from_heap, write_gc_lowered_slots,
+    GcLiftStorage, GcStorageRead, LoweredGcVal, array_type_from_heap, gc_box_resource_handle,
+    gc_flat_count_list, gc_lift_string, gc_lower_string, gc_lower_u8_slice, gc_read_storage_val,
+    gc_resource_table_index, gc_variant_case_struct_type, is_gc_overflow_params,
+    is_legacy_boxed_products, struct_type_from_heap, write_gc_lowered_slots,
 };
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+use crate::component::func::{gc_async_table_instance, gc_box_async_handle};
 use crate::prelude::*;
 #[cfg(feature = "gc")]
 use crate::runtime::vm::VMGcRef;
@@ -337,11 +338,17 @@ impl Val {
                     WasmValType::I32 => {
                         Val::Future(FutureAny::linear_lift_from_flat(cx, ty, raw)?)
                     }
+                    #[cfg(feature = "component-model-async")]
                     WasmValType::Ref(_) => Val::Future(FutureAny::gc_lift_storage(
                         cx,
                         ty,
                         GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
                     )?),
+                    #[cfg(not(feature = "component-model-async"))]
+                    WasmValType::Ref(_) => {
+                        let _ = raw;
+                        bail!("support for component-model-async disabled at compile time")
+                    }
                     other => bail!("unexpected core type `{other}` for future"),
                 }
             }
@@ -352,11 +359,17 @@ impl Val {
                     WasmValType::I32 => {
                         Val::Stream(StreamAny::linear_lift_from_flat(cx, ty, raw)?)
                     }
+                    #[cfg(feature = "component-model-async")]
                     WasmValType::Ref(_) => Val::Stream(StreamAny::gc_lift_storage(
                         cx,
                         ty,
                         GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
                     )?),
+                    #[cfg(not(feature = "component-model-async"))]
+                    WasmValType::Ref(_) => {
+                        let _ = raw;
+                        bail!("support for component-model-async disabled at compile time")
+                    }
                     other => bail!("unexpected core type `{other}` for stream"),
                 }
             }
@@ -367,12 +380,18 @@ impl Val {
                     WasmValType::I32 => {
                         ErrorContext::linear_lift_from_flat(cx, ty, raw)?.into_val()
                     }
+                    #[cfg(feature = "component-model-async")]
                     WasmValType::Ref(_) => ErrorContext::gc_lift_storage(
                         cx,
                         ty,
                         GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
                     )?
                     .into_val(),
+                    #[cfg(not(feature = "component-model-async"))]
+                    WasmValType::Ref(_) => {
+                        let _ = raw;
+                        bail!("support for component-model-async disabled at compile time")
+                    }
                     other => bail!("unexpected core type `{other}` for error-context"),
                 }
             }
@@ -510,14 +529,22 @@ impl Val {
                     GcLiftStorage::from_read(val),
                 )?)
             }
+            #[cfg(feature = "component-model-async")]
             InterfaceType::Future(_) => {
                 Val::Future(FutureAny::gc_lift_storage(cx, ty, GcLiftStorage::from_read(val))?)
             }
+            #[cfg(feature = "component-model-async")]
             InterfaceType::Stream(_) => {
                 Val::Stream(StreamAny::gc_lift_storage(cx, ty, GcLiftStorage::from_read(val))?)
             }
+            #[cfg(feature = "component-model-async")]
             InterfaceType::ErrorContext(_) => {
                 ErrorContext::gc_lift_storage(cx, ty, GcLiftStorage::from_read(val))?.into_val()
+            }
+            #[cfg(not(feature = "component-model-async"))]
+            InterfaceType::Future(_) | InterfaceType::Stream(_) | InterfaceType::ErrorContext(_) => {
+                let _ = val;
+                bail!("support for component-model-async disabled at compile time")
             }
             InterfaceType::Map(_) => {
                 bail!("GC lifting for component `map` type is not yet implemented")
@@ -1177,6 +1204,7 @@ impl Val {
                     f.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
                     LoweredGcVal::Raw(unsafe { slot.assume_init() })
                 }
+                #[cfg(feature = "component-model-async")]
                 WasmStorageType::Val(WasmValType::Ref(_)) => {
                     let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
                     let mut lower = LowerContext::new_without_realloc(
@@ -1186,6 +1214,11 @@ impl Val {
                     );
                     let idx = f.lower_to_index(&mut lower, ty)?;
                     gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
+                }
+                #[cfg(not(feature = "component-model-async"))]
+                WasmStorageType::Val(WasmValType::Ref(_)) => {
+                    let _ = f;
+                    bail!("support for component-model-async disabled at compile time")
                 }
                 other => bail!("unexpected target `{other}` for future"),
             },
@@ -1197,6 +1230,7 @@ impl Val {
                     s.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
                     LoweredGcVal::Raw(unsafe { slot.assume_init() })
                 }
+                #[cfg(feature = "component-model-async")]
                 WasmStorageType::Val(WasmValType::Ref(_)) => {
                     let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
                     let mut lower = LowerContext::new_without_realloc(
@@ -1206,6 +1240,11 @@ impl Val {
                     );
                     let idx = s.lower_to_index(&mut lower, ty)?;
                     gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
+                }
+                #[cfg(not(feature = "component-model-async"))]
+                WasmStorageType::Val(WasmValType::Ref(_)) => {
+                    let _ = s;
+                    bail!("support for component-model-async disabled at compile time")
                 }
                 other => bail!("unexpected target `{other}` for stream"),
             },
@@ -1220,6 +1259,7 @@ impl Val {
                         let idx = concurrent::lower_error_context_to_index(*rep, &mut lower, ty)?;
                         LoweredGcVal::Raw(ValRaw::u32(idx))
                     }
+                    #[cfg(feature = "component-model-async")]
                     WasmStorageType::Val(WasmValType::Ref(_)) => {
                         let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
                         let mut lower = LowerContext::new_without_realloc(
@@ -1229,6 +1269,11 @@ impl Val {
                         );
                         let idx = concurrent::lower_error_context_to_index(*rep, &mut lower, ty)?;
                         gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
+                    }
+                    #[cfg(not(feature = "component-model-async"))]
+                    WasmStorageType::Val(WasmValType::Ref(_)) => {
+                        let _ = rep;
+                        bail!("support for component-model-async disabled at compile time")
                     }
                     other => bail!("unexpected target `{other}` for error-context"),
                 }

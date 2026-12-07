@@ -111,7 +111,6 @@ pub enum Waitable {
 
 /// Host payload stored inside a `VMExternRef` backing a `(ref extern)`
 /// component resource/waitable handle.
-#[cfg_attr(not(feature = "gc"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(feature = "gc"),
@@ -209,26 +208,74 @@ impl HandleTable {
         let slot = self.get_mut(idx)?;
         *slot = to_fill;
         let table_idx = self.handle_index_to_table_index(idx).unwrap();
-        self.generations[table_idx] = 0;
+        if !self.generations.is_empty() {
+            self.generations[table_idx] = 0;
+        }
         #[cfg(feature = "gc")]
-        {
+        if !self.handle_refs.is_empty() {
             self.handle_refs[table_idx] = None;
         }
         self.next = idx - 1;
         Ok(())
     }
 
-    /// Returns the live generation token for slot `idx`, or an error if `idx`
-    /// is out-of-bounds or free.
-    pub fn get_handle_ref(&self, idx: u32) -> Result<u64> {
-        let slot = self.handle_index_to_table_index(idx).and_then(|i| {
-            if matches!(self.slots.get(i), Some(VMHandleTableSlot::Free { .. }) | None) {
-                None
+    fn live_slot_index(&self, idx: u32) -> Result<usize> {
+        self.handle_index_to_table_index(idx)
+            .filter(|&i| !matches!(self.slots.get(i), Some(VMHandleTableSlot::Free { .. }) | None))
+            .ok_or_else(|| crate::format_err!("unknown handle index {idx}"))
+    }
+
+    fn ensure_generations(&mut self) -> Result<()> {
+        if self.generations.len() == self.slots.len() {
+            return Ok(());
+        }
+        debug_assert!(self.generations.is_empty());
+        if let Err(e) = self.generations.reserve_exact(self.slots.len()) {
+            self.generations.clear();
+            return Err(e.into());
+        }
+        for slot in self.slots.iter() {
+            let generation = if matches!(slot, VMHandleTableSlot::Free { .. }) {
+                0
             } else {
-                self.generations.get(i).copied().filter(|g| *g != 0)
+                let g = self.next_generation;
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
+                g
+            };
+            if let Err(e) = self.generations.push(generation) {
+                self.generations.clear();
+                return Err(e.into());
             }
-        });
-        slot.ok_or_else(|| crate::format_err!("unknown handle index {idx}"))
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gc")]
+    fn ensure_handle_refs(&mut self) -> Result<()> {
+        if self.handle_refs.len() == self.slots.len() {
+            return Ok(());
+        }
+        debug_assert!(self.handle_refs.is_empty());
+        if let Err(e) = self.handle_refs.reserve_exact(self.slots.len()) {
+            self.handle_refs.clear();
+            return Err(e.into());
+        }
+        for _ in 0..self.slots.len() {
+            if let Err(e) = self.handle_refs.push(None) {
+                self.handle_refs.clear();
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the live generation token for slot `idx`, lazily initializing
+    /// generation tracking on first GC `HandleRef` use, or an error if `idx`
+    /// is out-of-bounds or free.
+    pub fn get_handle_ref(&mut self, idx: u32) -> Result<u64> {
+        let i = self.live_slot_index(idx)?;
+        self.ensure_generations()?;
+        Ok(self.generations[i])
     }
 
     /// Returns the cached `HandleRef` (`OwnedRooted<ExternRef>`) for live slot `idx`,
@@ -239,9 +286,8 @@ impl HandleTable {
         &self,
         idx: u32,
     ) -> Result<Option<crate::OwnedRooted<crate::ExternRef>>> {
-        let _ = self.get_handle_ref(idx)?;
-        let i = self.handle_index_to_table_index(idx).unwrap();
-        Ok(self.handle_refs[i].clone())
+        let i = self.live_slot_index(idx)?;
+        Ok(self.handle_refs.get(i).and_then(|r| r.as_ref()).cloned())
     }
 
     /// Returns the cached `HandleRef` for slot `idx`, or `None` if `idx == 0` or the
@@ -260,7 +306,7 @@ impl HandleTable {
         if i >= self.slots.len() {
             bail!("handle index {idx} out of bounds");
         }
-        Ok(self.handle_refs[i].clone())
+        Ok(self.handle_refs.get(i).and_then(|r| r.as_ref()).cloned())
     }
 
     /// Caches `handle_ref` on live slot `idx`, verifying `expected_gen` and that
@@ -277,6 +323,7 @@ impl HandleTable {
             live_gen == expected_gen,
             "stale or dropped handle {idx}"
         );
+        self.ensure_handle_refs()?;
         let i = self.handle_index_to_table_index(idx).unwrap();
         crate::ensure!(
             self.handle_refs[i].is_none(),
@@ -289,8 +336,7 @@ impl HandleTable {
     /// Returns the component resource table type if live slot `idx` is a resource handle.
     #[cfg(feature = "gc")]
     pub fn slot_resource_ty(&self, idx: u32) -> Result<Option<TypeResourceTableIndex>> {
-        let _ = self.get_handle_ref(idx)?;
-        let i = self.handle_index_to_table_index(idx).unwrap();
+        let i = self.live_slot_index(idx)?;
         Ok(match &self.slots[i] {
             VMHandleTableSlot::ResourceOwn { resource, .. }
             | VMHandleTableSlot::ResourceBorrow { resource, .. } => resource.component_ty(),
@@ -719,18 +765,32 @@ impl HandleTableInsertion<'_> {
             if self.counter.used >= self.counter.limit {
                 bail!("cannot allocate another handle: store handle limit exceeded");
             }
-            table.generations.push(0)?;
+            let pushed_gen = if !table.generations.is_empty() {
+                table.generations.push(0)?;
+                true
+            } else {
+                false
+            };
             #[cfg(feature = "gc")]
-            if let Err(e) = table.handle_refs.push(None) {
-                table.generations.pop();
-                return Err(e.into());
-            }
+            let pushed_href = if !table.handle_refs.is_empty() {
+                if let Err(e) = table.handle_refs.push(None) {
+                    if pushed_gen {
+                        table.generations.pop();
+                    }
+                    return Err(e.into());
+                }
+                true
+            } else {
+                false
+            };
             if let Err(e) = table.slots.push(VMHandleTableSlot::Free {
                 next: next.checked_add(1).unwrap(),
             }) {
-                table.generations.pop();
+                if pushed_gen {
+                    table.generations.pop();
+                }
                 #[cfg(feature = "gc")]
-                {
+                if pushed_href {
                     table.handle_refs.pop();
                 }
                 return Err(e.into());
@@ -744,11 +804,13 @@ impl HandleTableInsertion<'_> {
             VMHandleTableSlot::Free { next } => next,
             _ => unreachable!(),
         };
-        let generation = table.next_generation;
-        table.next_generation = table.next_generation.wrapping_add(1).max(1);
-        table.generations[next as usize] = generation;
+        if !table.generations.is_empty() {
+            let generation = table.next_generation;
+            table.next_generation = table.next_generation.wrapping_add(1).max(1);
+            table.generations[next as usize] = generation;
+        }
         #[cfg(feature = "gc")]
-        {
+        if !table.handle_refs.is_empty() {
             table.handle_refs[next as usize] = None;
         }
 
@@ -872,5 +934,35 @@ impl ThreadHandleTable {
         };
         self.0.remove(idx)?;
         Ok(rep)
+    }
+}
+
+#[cfg(test)]
+mod test_lazy_handle_refs {
+    use super::*;
+
+    #[test]
+    fn linear_ops_never_allocate_generations_or_handle_refs() -> Result<()> {
+        let mut table = HandleTable::default();
+        let mut counter = HandleCounter::new(16);
+        let idx1 = unsafe { table.insert_unpublished(&mut counter) }.waitable_set(10)?;
+        let idx2 = unsafe { table.insert_unpublished(&mut counter) }.waitable_set(20)?;
+        assert_eq!(table.generations.capacity(), 0);
+        #[cfg(feature = "gc")]
+        assert_eq!(table.handle_refs.capacity(), 0);
+
+        table.remove(idx1)?;
+        assert_eq!(table.generations.capacity(), 0);
+        #[cfg(feature = "gc")]
+        assert_eq!(table.handle_refs.capacity(), 0);
+
+        let gen2 = table.get_handle_ref(idx2)?;
+        assert_ne!(gen2, 0);
+        assert_eq!(table.generations.len(), table.slots.len());
+        #[cfg(feature = "gc")]
+        assert_eq!(table.handle_refs.capacity(), 0);
+
+        assert!(table.get_handle_ref(idx1).is_err());
+        Ok(())
     }
 }

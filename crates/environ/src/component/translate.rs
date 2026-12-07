@@ -1112,6 +1112,12 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .unwrap_resource();
                             let ty = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
+                            // Host resource destructors use the `(i32) -> ()`
+                            // `ResourceDropTrampoline`; ensure it is interned
+                            // even when only `gc.resource.drop` appears.
+                            self.types
+                                .module_types_builder()
+                                .ensure_resource_drop_signature();
                             LocalInitializer::GcResourceDrop(resource, ty)
                         }
                         wasmparser::CanonicalFunction::GcResourceRep { resource } => {

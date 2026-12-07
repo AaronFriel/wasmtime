@@ -956,6 +956,7 @@ impl ArrayRef {
         super::gc_array_layout(store.engine(), type_index)
     }
 
+    #[cfg(feature = "component-model-async")]
     pub(crate) fn i8_slice<'a>(
         &self,
         store: &'a StoreOpaque,
@@ -991,6 +992,7 @@ impl ArrayRef {
         data.slice(byte_offset, len)
     }
 
+    #[cfg(feature = "component-model-async")]
     pub(crate) fn i8_slice_mut<'a>(
         &self,
         store: &'a mut StoreOpaque,

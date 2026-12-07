@@ -718,7 +718,7 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
         }
     }
 
-    #[cfg(feature = "gc")]
+    #[cfg(all(feature = "gc", feature = "component-model-async"))]
     pub(crate) fn lower_val(
         &mut self,
         val: &crate::component::Val,
@@ -737,7 +737,7 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
         Ok(GcLowered::from_inner(lv))
     }
 
-    #[cfg(feature = "gc")]
+    #[cfg(all(feature = "gc", feature = "component-model-async"))]
     pub(crate) fn write_struct_field0(
         cx: &mut LowerContext<'a, T>,
         out_struct: &crate::OwnedRooted<StructRef>,
@@ -1295,7 +1295,7 @@ fn gc_alloc_utf16_array<T: 'static>(
     Ok(ArrayRef::new_fixed(&mut *scope, &pre, &elems)?.to_anyref())
 }
 
-#[cfg(feature = "gc")]
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
 pub(crate) fn gc_root_struct_ref(
     store: &mut StoreOpaque,
     raw: u32,
@@ -1313,7 +1313,7 @@ pub(crate) fn gc_root_struct_ref(
     Ok(crate::OwnedRooted::new(&mut no_gc, gc_ref)?)
 }
 
-#[cfg(feature = "gc")]
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
 pub(crate) fn root_gc_async_result_struct<T: 'static>(
     mut store: StoreContextMut<'_, T>,
     raw: ValRaw,
