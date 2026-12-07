@@ -97,12 +97,13 @@
       (type $nested (array (ref $u32_arr)))
       (type $u16_arr (array i16))
       (type $bag (struct (field (ref $u16_arr)) (field i32)))
+      (type $bag_list (array (ref $bag)))
 
       (func (export "echo-items") (param (ref $item_list)) (result (ref $item_list))
         local.get 0)
       (func (export "echo-nested") (param (ref $nested)) (result (ref $nested))
         local.get 0)
-      (func (export "echo-bag") (param (ref $bag)) (result (ref $bag))
+      (func (export "echo-bags") (param (ref $bag_list)) (result (ref $bag_list))
         local.get 0)
     )
     (core instance $i (instantiate $m))
@@ -110,28 +111,17 @@
       (canon lift (core func $i "echo-items") gc))
     (func (export "echo-nested") (param "a" (list (list u32))) (result (list (list u32)))
       (canon lift (core func $i "echo-nested") gc))
-    (func (export "echo-bag") (param "a" $bag) (result $bag)
-      (canon lift (core func $i "echo-bag") gc))
+    (func (export "echo-bags") (param "a" (list $bag)) (result (list $bag))
+      (canon lift (core func $i "echo-bags") gc))
   )
   (instance $a (instantiate $A))
   (alias export $a "echo-items" (func $echo_items))
   (alias export $a "echo-nested" (func $echo_nested))
-  (alias export $a "echo-bag" (func $echo_bag))
+  (alias export $a "echo-bags" (func $echo_bags))
 
-  (core type $item (struct (field i16) (field i8)))
-  (core type $item_list (array (ref $item)))
-  (core type $u32_arr (array i32))
-  (core type $nested (array (ref $u32_arr)))
-  (core type $u16_arr (array i16))
-  (core type $bag (struct (field (ref $u16_arr)) (field i32)))
-
-  (core type $items_sig (func (param (ref $item_list)) (result (ref $item_list))))
-  (core type $nested_sig (func (param (ref $nested)) (result (ref $nested))))
-  (core type $bag_sig (func (param (ref $bag)) (result (ref $bag))))
-
-  (core func $l_items (canon lower (func $echo_items) gc (core-type $items_sig)))
-  (core func $l_nested (canon lower (func $echo_nested) gc (core-type $nested_sig)))
-  (core func $l_bag (canon lower (func $echo_bag) gc (core-type $bag_sig)))
+  (core func $l_items (canon lower (func $echo_items) gc))
+  (core func $l_nested (canon lower (func $echo_nested) gc))
+  (core func $l_bags (canon lower (func $echo_bags) gc))
 
   (core module $m
     (type $item (struct (field i16) (field i8)))
@@ -140,10 +130,11 @@
     (type $nested (array (ref $u32_arr)))
     (type $u16_arr (array i16))
     (type $bag (struct (field (ref $u16_arr)) (field i32)))
+    (type $bag_list (array (ref $bag)))
 
     (import "" "items" (func $items (param (ref $item_list)) (result (ref $item_list))))
     (import "" "nested" (func $nested (param (ref $nested)) (result (ref $nested))))
-    (import "" "bag" (func $bag (param (ref $bag)) (result (ref $bag))))
+    (import "" "bags" (func $bags (param (ref $bag_list)) (result (ref $bag_list))))
 
     (func (export "check-items") (result i32)
       (local $out (ref $item_list))
@@ -170,10 +161,13 @@
     (func (export "check-bag") (result i32)
       (local $out (ref $bag))
       (local.set $out
-        (call $bag
-          (struct.new $bag
-            (array.new_fixed $u16_arr 2 (i32.const 300) (i32.const 400))
-            (i32.const 42))))
+        (array.get $bag_list
+          (call $bags
+            (array.new_fixed $bag_list 1
+              (struct.new $bag
+                (array.new_fixed $u16_arr 2 (i32.const 300) (i32.const 400))
+                (i32.const 42))))
+          (i32.const 0)))
       (i32.add
         (array.get_u $u16_arr (struct.get $bag 0 (local.get $out)) (i32.const 1))
         (struct.get $bag 1 (local.get $out))))
@@ -182,7 +176,7 @@
     (with "" (instance
       (export "items" (func $l_items))
       (export "nested" (func $l_nested))
-      (export "bag" (func $l_bag))))))
+      (export "bags" (func $l_bags))))))
 
   (func (export "check-items") (result u32) (canon lift (core func $i "check-items") gc))
   (func (export "check-nested") (result u32) (canon lift (core func $i "check-nested") gc))
@@ -371,33 +365,16 @@
 (assert_return (invoke "lin-rev3") (u32.const 33))
 (assert_return (invoke "lin-bytes") (u32.const 357))
 
-;; 5. Null array reference trap on nullable `(ref null $arr)`.
-(component
-  (component $A
+;; 5. Returning nullable `(ref null $arr)` fails `#773` GC validation (lists return non-nullable `(ref $arr)`).
+(assert_invalid
+  (component
     (core module $m
       (type $arr (array i32))
-      (func (export "echo") (param (ref null $arr)) (result (ref null $arr))
-        local.get 0)
+      (func (export "echo") (param (ref $arr)) (result (ref null $arr))
+        (local.get 0))
     )
     (core instance $i (instantiate $m))
     (func (export "echo") (param "a" (list u32)) (result (list u32))
       (canon lift (core func $i "echo") gc))
   )
-  (instance $a (instantiate $A))
-  (alias export $a "echo" (func $af))
-  (core type $arr (array i32))
-  (core type $sig (func (param (ref null $arr)) (result (ref null $arr))))
-  (core func $l (canon lower (func $af) gc (core-type $sig)))
-  (core module $m
-    (type $arr (array i32))
-    (import "" "echo" (func $echo (param (ref null $arr)) (result (ref null $arr))))
-    (func (export "null-arr") (result i32)
-      ref.null $arr
-      call $echo
-      array.len)
-  )
-  (core instance $i (instantiate $m (with "" (instance (export "echo" (func $l))))))
-  (func (export "null-arr") (result u32) (canon lift (core func $i "null-arr") gc))
-)
-
-(assert_trap (invoke "null-arr") "null array reference")
+  "do not match")

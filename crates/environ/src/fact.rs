@@ -1120,15 +1120,53 @@ impl Options {
         }
     }
 
-    /// The number of core values that `ty` lowers to under this data model.
+    /// The number of core values that `ty` flattens to under this data model.
     ///
     /// Panics under the linear memory data model if `ty` is spilled to memory
     /// rather than passed as core values.
     pub(super) fn flat_count(&self, ty: &InterfaceType, types: &ComponentTypesBuilder) -> usize {
-        match self.lowering(ty, types) {
-            Lowering::Scalars(flat) => flat.len(),
-            Lowering::GcRef => 1,
-            Lowering::Memory => panic!("`{ty:?}` is spilled to memory, not passed as core values"),
+        match self.data_model {
+            DataModel::Gc {} => self.gc_flat_count(ty, types),
+            DataModel::LinearMemory(_) => match self.lowering(ty, types) {
+                Lowering::Scalars(flat) => flat.len(),
+                Lowering::GcRef => 1,
+                Lowering::Memory => {
+                    panic!("`{ty:?}` is spilled to memory, not passed as core values")
+                }
+            },
+        }
+    }
+
+    /// The unboxed flat core value count for `ty` under the `#773` GC ABI.
+    ///
+    /// `record` and `tuple` flatten field-by-field; every other type
+    /// (`list`, `string`, `variant` with payload, `enum`, `flags`, scalars,
+    /// handles) occupies 1 slot (`flags` > 32 occupies `ceil(n / 32)` slots).
+    pub(super) fn gc_flat_count(
+        &self,
+        ty: &InterfaceType,
+        types: &ComponentTypesBuilder,
+    ) -> usize {
+        match ty {
+            InterfaceType::Tuple(t) => types[*t]
+                .types
+                .iter()
+                .map(|f| self.gc_flat_count(f, types))
+                .sum(),
+            InterfaceType::Record(r) => types[*r]
+                .fields
+                .iter()
+                .map(|f| self.gc_flat_count(&f.ty, types))
+                .sum(),
+            InterfaceType::Flags(f) => {
+                match wasmtime_component_util::FlagsSize::from_count(types[*f].names.len()) {
+                    wasmtime_component_util::FlagsSize::Size0 => 0,
+                    wasmtime_component_util::FlagsSize::Size1
+                    | wasmtime_component_util::FlagsSize::Size2 => 1,
+                    wasmtime_component_util::FlagsSize::Size4Plus(n) => usize::from(n),
+                }
+            }
+            _ => 1,
         }
     }
 }

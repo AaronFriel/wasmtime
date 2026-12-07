@@ -1066,7 +1066,7 @@ impl<'a, 'data> Translator<'a, 'data> {
                         }
                         wasmparser::CanonicalFunction::ThreadSpawnRef { .. }
                         | wasmparser::CanonicalFunction::ThreadSpawnIndirect { .. }
-                        | wasmparser::CanonicalFunction::ThreadAvailableParallelism => {
+                        | wasmparser::CanonicalFunction::ThreadAvailableParallelism { .. } => {
                             bail!("unsupported intrinsic")
                         }
                         wasmparser::CanonicalFunction::BackpressureInc => {
@@ -1394,7 +1394,38 @@ impl<'a, 'data> Translator<'a, 'data> {
                             bail!("unimplemented stream.forward")
                         }
                         wasmparser::CanonicalFunction::FutureForward { .. } => {
-                            bail!("unimplemented stream.forward")
+                            bail!("unimplemented future.forward")
+                        }
+                        wasmparser::CanonicalFunction::ArrayNewArray { .. }
+                        | wasmparser::CanonicalFunction::ArrayNewMemory { .. }
+                        | wasmparser::CanonicalFunction::ArrayNewTable { .. }
+                        | wasmparser::CanonicalFunction::GcResourceNew { .. }
+                        | wasmparser::CanonicalFunction::GcResourceDrop { .. }
+                        | wasmparser::CanonicalFunction::GcResourceRep { .. }
+                        | wasmparser::CanonicalFunction::GcStreamNew { .. }
+                        | wasmparser::CanonicalFunction::GcStreamCancelRead { .. }
+                        | wasmparser::CanonicalFunction::GcStreamCancelWrite { .. }
+                        | wasmparser::CanonicalFunction::GcStreamDropReadable { .. }
+                        | wasmparser::CanonicalFunction::GcStreamDropWritable { .. }
+                        | wasmparser::CanonicalFunction::GcStreamForward { .. }
+                        | wasmparser::CanonicalFunction::GcFutureNew { .. }
+                        | wasmparser::CanonicalFunction::GcFutureCancelRead { .. }
+                        | wasmparser::CanonicalFunction::GcFutureCancelWrite { .. }
+                        | wasmparser::CanonicalFunction::GcFutureDropReadable { .. }
+                        | wasmparser::CanonicalFunction::GcFutureDropWritable { .. }
+                        | wasmparser::CanonicalFunction::GcFutureForward { .. }
+                        | wasmparser::CanonicalFunction::GcErrorContextDrop
+                        | wasmparser::CanonicalFunction::GcWaitableSetNew
+                        | wasmparser::CanonicalFunction::GcWaitableSetWait
+                        | wasmparser::CanonicalFunction::GcWaitableSetPoll
+                        | wasmparser::CanonicalFunction::GcWaitableSetDrop
+                        | wasmparser::CanonicalFunction::GcWaitableJoin
+                        | wasmparser::CanonicalFunction::GcSubtaskCancel { .. }
+                        | wasmparser::CanonicalFunction::GcSubtaskDrop
+                        | wasmparser::CanonicalFunction::GcHandleRefIndex
+                        | wasmparser::CanonicalFunction::GcHandleRefNew
+                        | wasmparser::CanonicalFunction::GcHandleRefGet => {
+                            bail!("unimplemented CM+GC canonical builtin")
                         }
                     };
                     self.result.initializers.push(init);

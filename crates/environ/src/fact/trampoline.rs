@@ -933,10 +933,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     /// The maximum number of flat parameters a lifted function receives on the
-    /// stack before they are spilled to memory allocated with its `realloc`.
+    /// stack before they are spilled to memory allocated with its `realloc` (or
+    /// boxed into a `$params` GC struct).
     fn max_lift_flat_params(lift_opts: &Options) -> usize {
         match lift_opts.data_model {
-            DataModel::Gc {} => usize::MAX,
+            DataModel::Gc {} => MAX_FLAT_PARAMS,
             DataModel::LinearMemory(_) => MAX_FLAT_PARAMS,
         }
     }
@@ -1001,10 +1002,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // their destination, a lifted function, does not have a different limit
         // than sync functions.
         let max_flat_params = match lower_opts.data_model {
-            // Under the GC data model the core function type is declared
-            // up-front via the `core-type` canonical option and maps 1:1 to the
-            // component type, so parameters are never spilled to memory.
-            DataModel::Gc {} => usize::MAX,
+            DataModel::Gc {} if adapter.lower.options.async_ => MAX_FLAT_ASYNC_PARAMS,
+            DataModel::Gc {} => MAX_FLAT_PARAMS,
             DataModel::LinearMemory(_) if adapter.lower.options.async_ => MAX_FLAT_ASYNC_PARAMS,
             DataModel::LinearMemory(_) => MAX_FLAT_PARAMS,
         };
@@ -1030,38 +1029,87 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 opts: lower_opts,
             })
         } else {
-            // If there are too many parameters then that means the parameters
-            // are actually a tuple stored in linear memory addressed by the
-            // first parameter local.
-            let lower_mem_opts = lower_opts.data_model.unwrap_memory();
-            let (addr, ty) = param_locals[0];
-            assert_eq!(ty, lower_mem_opts.ptr());
-            let abi = CanonicalAbiInfo::record(src_tys.iter().map(|t| self.types.canonical_abi(t)));
-            Source::Memory(self.memory_operand_abi(
-                lower_opts,
-                TempLocal::new(addr, ty),
-                &abi,
-                Trap::MemoryOutOfBounds,
-            ))
+            match lower_opts.data_model {
+                DataModel::Gc {} => {
+                    let (local, ty) = param_locals[0];
+                    Source::GcRef(GcRefSrc {
+                        opts: lower_opts,
+                        local,
+                        ty: gc_ref_type(ty),
+                    })
+                }
+                DataModel::LinearMemory(_) => {
+                    // If there are too many parameters then that means the parameters
+                    // are actually a tuple stored in linear memory addressed by the
+                    // first parameter local.
+                    let lower_mem_opts = lower_opts.data_model.unwrap_memory();
+                    let (addr, ty) = param_locals[0];
+                    assert_eq!(ty, lower_mem_opts.ptr());
+                    let abi = CanonicalAbiInfo::record(
+                        src_tys.iter().map(|t| self.types.canonical_abi(t)),
+                    );
+                    Source::Memory(self.memory_operand_abi(
+                        lower_opts,
+                        TempLocal::new(addr, ty),
+                        &abi,
+                        Trap::MemoryOutOfBounds,
+                    ))
+                }
+            }
         };
 
+        let dst_sig_params;
         let dst = if let Some(flat) = &dst_flat {
             Destination::Stack(flat, lift_opts)
         } else {
-            // If there are too many parameters then space is allocated in the
-            // destination module for the parameters via its `realloc` function.
-            let abi = CanonicalAbiInfo::record(dst_tys.iter().map(|t| self.types.canonical_abi(t)));
-            Destination::Memory(self.malloc_abi(lift_opts, &abi, Trap::MemoryOutOfBounds))
+            match lift_opts.data_model {
+                DataModel::Gc {} => {
+                    dst_sig_params = self.types.signature(&mut self.module.core_types, lift_opts);
+                    Destination::GcRef(GcRefDst {
+                        opts: lift_opts,
+                        ty: gc_ref_type(dst_sig_params.params[0]),
+                    })
+                }
+                DataModel::LinearMemory(_) => {
+                    // If there are too many parameters then space is allocated in the
+                    // destination module for the parameters via its `realloc` function.
+                    let abi = CanonicalAbiInfo::record(
+                        dst_tys.iter().map(|t| self.types.canonical_abi(t)),
+                    );
+                    Destination::Memory(self.malloc_abi(lift_opts, &abi, Trap::MemoryOutOfBounds))
+                }
+            }
         };
 
-        let srcs = src
-            .record_field_srcs(self.types, src_tys.iter().copied())
-            .zip(src_tys.iter());
-        let dsts = dst
-            .record_field_dsts(self.types, dst_tys.iter().copied())
-            .zip(dst_tys.iter());
-        for ((src, src_ty), (dst, dst_ty)) in srcs.zip(dsts) {
-            self.translate(&src_ty, &src, &dst_ty, &dst);
+        let srcs: Vec<_> = match &src {
+            Source::GcRef(_) => src
+                .aggregate_field_srcs(self.types, src_tys.iter().copied())
+                .collect(),
+            _ => src
+                .record_field_srcs(self.types, src_tys.iter().copied())
+                .collect(),
+        };
+        let (dsts, dst_struct): (Vec<_>, Option<u32>) = match &dst {
+            Destination::GcRef(_) => {
+                let (iter, ty) = dst.aggregate_field_dsts(self.types, dst_tys.iter().copied());
+                (iter.collect(), ty)
+            }
+            _ => (
+                dst.record_field_dsts(self.types, dst_tys.iter().copied())
+                    .collect(),
+                None,
+            ),
+        };
+        for ((src, src_ty), (dst, dst_ty)) in srcs
+            .into_iter()
+            .zip(src_tys.iter())
+            .zip(dsts.into_iter().zip(dst_tys.iter()))
+        {
+            self.translate(src_ty, &src, dst_ty, &dst);
+        }
+
+        if let Some(ty) = dst_struct {
+            self.instruction(StructNew(ty));
         }
 
         // If the destination was linear memory instead of the stack then the
@@ -1112,54 +1160,105 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 opts: lift_opts,
             })
         } else {
-            // The original results to read from in this case come from the
-            // return value of the function itself. The imported function will
-            // return a linear memory address at which the values can be read
-            // from.
-            let abi = CanonicalAbiInfo::record(src_tys.iter().map(|t| self.types.canonical_abi(t)));
-            assert_eq!(
-                result_locals.len(),
-                if lower_opts.async_ || lift_opts.async_ || self.types[adapter.lift.ty].async_ {
-                    2
-                } else {
-                    1
+            match lift_opts.data_model {
+                DataModel::Gc {} => {
+                    let (local, ty) = result_locals[0];
+                    Source::GcRef(GcRefSrc {
+                        opts: lift_opts,
+                        local,
+                        ty: gc_ref_type(ty),
+                    })
                 }
-            );
-            let (addr, ty) = result_locals[0];
-            assert_eq!(ty, lift_opts.data_model.unwrap_memory().ptr());
-            Source::Memory(self.memory_operand_abi(
-                lift_opts,
-                TempLocal::new(addr, ty),
-                &abi,
-                Trap::MemoryOutOfBounds,
-            ))
+                DataModel::LinearMemory(_) => {
+                    // The original results to read from in this case come from the
+                    // return value of the function itself. The imported function will
+                    // return a linear memory address at which the values can be read
+                    // from.
+                    let abi = CanonicalAbiInfo::record(
+                        src_tys.iter().map(|t| self.types.canonical_abi(t)),
+                    );
+                    assert_eq!(
+                        result_locals.len(),
+                        if lower_opts.async_
+                            || lift_opts.async_
+                            || self.types[adapter.lift.ty].async_
+                        {
+                            2
+                        } else {
+                            1
+                        }
+                    );
+                    let (addr, ty) = result_locals[0];
+                    assert_eq!(ty, lift_opts.data_model.unwrap_memory().ptr());
+                    Source::Memory(self.memory_operand_abi(
+                        lift_opts,
+                        TempLocal::new(addr, ty),
+                        &abi,
+                        Trap::MemoryOutOfBounds,
+                    ))
+                }
+            }
         };
 
+        let dst_sig_results;
         let dst = if let Some(flat) = &dst_flat {
             Destination::Stack(flat, lower_opts)
         } else {
-            // This is slightly different than `translate_params` where the
-            // return pointer was provided by the caller of this function
-            // meaning the last parameter local is a pointer into linear memory.
-            let abi = CanonicalAbiInfo::record(dst_tys.iter().map(|t| self.types.canonical_abi(t)));
-            let (addr, ty) = *param_locals.last().expect("no retptr");
-            assert_eq!(ty, lower_opts.data_model.unwrap_memory().ptr());
-            Destination::Memory(self.memory_operand_abi(
-                lower_opts,
-                TempLocal::new(addr, ty),
-                &abi,
-                Trap::MemoryOutOfBounds,
-            ))
+            match lower_opts.data_model {
+                DataModel::Gc {} => {
+                    dst_sig_results =
+                        self.types.signature(&mut self.module.core_types, lower_opts);
+                    Destination::GcRef(GcRefDst {
+                        opts: lower_opts,
+                        ty: gc_ref_type(dst_sig_results.results[0]),
+                    })
+                }
+                DataModel::LinearMemory(_) => {
+                    // This is slightly different than `translate_params` where the
+                    // return pointer was provided by the caller of this function
+                    // meaning the last parameter local is a pointer into linear memory.
+                    let abi = CanonicalAbiInfo::record(
+                        dst_tys.iter().map(|t| self.types.canonical_abi(t)),
+                    );
+                    let (addr, ty) = *param_locals.last().expect("no retptr");
+                    assert_eq!(ty, lower_opts.data_model.unwrap_memory().ptr());
+                    Destination::Memory(self.memory_operand_abi(
+                        lower_opts,
+                        TempLocal::new(addr, ty),
+                        &abi,
+                        Trap::MemoryOutOfBounds,
+                    ))
+                }
+            }
         };
 
-        let srcs = src
-            .record_field_srcs(self.types, src_tys.iter().copied())
-            .zip(src_tys.iter());
-        let dsts = dst
-            .record_field_dsts(self.types, dst_tys.iter().copied())
-            .zip(dst_tys.iter());
-        for ((src, src_ty), (dst, dst_ty)) in srcs.zip(dsts) {
-            self.translate(&src_ty, &src, &dst_ty, &dst);
+        if src_tys.is_empty() {
+            return;
+        }
+        let srcs: Vec<_> = match &src {
+            Source::GcRef(r) => {
+                assert_eq!(src_tys.len(), 1);
+                vec![Source::GcRef(*r)]
+            }
+            _ => src
+                .record_field_srcs(self.types, src_tys.iter().copied())
+                .collect(),
+        };
+        let dsts: Vec<_> = match &dst {
+            Destination::GcRef(r) => {
+                assert_eq!(dst_tys.len(), 1);
+                vec![Destination::GcRef(*r)]
+            }
+            _ => dst
+                .record_field_dsts(self.types, dst_tys.iter().copied())
+                .collect(),
+        };
+        for ((src, src_ty), (dst, dst_ty)) in srcs
+            .into_iter()
+            .zip(src_tys.iter())
+            .zip(dsts.into_iter().zip(dst_tys.iter()))
+        {
+            self.translate(src_ty, &src, dst_ty, &dst);
         }
     }
 
@@ -5458,18 +5557,24 @@ impl<'a> Source<'a> {
                 let start = usize::try_from(*offset - cnt).unwrap();
                 let end = usize::try_from(*offset).unwrap();
                 let stack = stack.slice(start..end);
-                match stack.opts.lowering(ty, types) {
-                    // A GC-lowered aggregate occupies one slot, holding a
-                    // reference to the object rather than its fields.
-                    Lowering::GcRef => {
-                        let (local, ty) = stack.locals[0];
-                        Source::GcRef(GcRefSrc {
-                            opts: stack.opts,
-                            local,
-                            ty: gc_ref_type(ty),
-                        })
+                if matches!(stack.opts.data_model, DataModel::Gc {})
+                    && matches!(ty, InterfaceType::Tuple(_) | InterfaceType::Record(_))
+                {
+                    Source::Stack(stack)
+                } else {
+                    match stack.opts.lowering(ty, types) {
+                        // A GC-lowered non-flattened type occupies one slot, holding
+                        // a reference to the object rather than its fields.
+                        Lowering::GcRef => {
+                            let (local, ty) = stack.locals[0];
+                            Source::GcRef(GcRefSrc {
+                                opts: stack.opts,
+                                local,
+                                ty: gc_ref_type(ty),
+                            })
+                        }
+                        Lowering::Scalars(_) | Lowering::Memory => Source::Stack(stack),
                     }
-                    Lowering::Scalars(_) | Lowering::Memory => Source::Stack(stack),
                 }
             }
             Source::Struct(s) => {
@@ -5624,13 +5729,19 @@ impl<'a> Destination<'a> {
                 let start = usize::try_from(*offset - cnt).unwrap();
                 let end = usize::try_from(*offset).unwrap();
                 let s = &s[start..end];
-                match opts.lowering(ty, types) {
-                    // As in `field_src`.
-                    Lowering::GcRef => Destination::GcRef(GcRefDst {
-                        opts,
-                        ty: gc_ref_type(s[0]),
-                    }),
-                    Lowering::Scalars(_) | Lowering::Memory => Destination::Stack(s, opts),
+                if matches!(opts.data_model, DataModel::Gc {})
+                    && matches!(ty, InterfaceType::Tuple(_) | InterfaceType::Record(_))
+                {
+                    Destination::Stack(s, opts)
+                } else {
+                    match opts.lowering(ty, types) {
+                        // As in `field_src`.
+                        Lowering::GcRef => Destination::GcRef(GcRefDst {
+                            opts,
+                            ty: gc_ref_type(s[0]),
+                        }),
+                        Lowering::Scalars(_) | Lowering::Memory => Destination::Stack(s, opts),
+                    }
                 }
             }
             Destination::Struct(s) => {
@@ -5682,19 +5793,15 @@ impl<'a> Destination<'a> {
     }
 }
 
-/// The adapter-local reference type a GC-lowered aggregate names.
+/// The adapter-local reference type a GC-lowered value names.
 fn gc_ref_type(ty: ValType) -> RefType {
     match ty {
-        ValType::Ref(
-            r @ RefType {
-                heap_type: HeapType::Concrete(_),
-                ..
-            },
-        ) => r,
+        ValType::Ref(r) => r,
 
         // Validation has already checked the lowering against the declared
-        // `core-type`, so anything else is a bug rather than invalid input.
-        _ => panic!("GC-lowered aggregate must be a concrete struct reference, found {ty:?}"),
+        // `core-type` / `#773` signature, so anything else is a bug rather than
+        // invalid input.
+        _ => panic!("GC-lowered reference value must have a reference type, found {ty:?}"),
     }
 }
 

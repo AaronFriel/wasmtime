@@ -1,7 +1,8 @@
 //! Size, align, and flattening information about component model types.
 
 use crate::component::{
-    ComponentTypesBuilder, InterfaceType, MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS,
+    ComponentTypesBuilder, InterfaceType, MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_GC_RESULTS,
+    MAX_FLAT_PARAMS, MAX_FLAT_RESULTS,
 };
 use crate::fact::core_types::CoreTypes;
 use crate::fact::{AdapterOptions, DataModel, Lowering, Options};
@@ -152,7 +153,11 @@ impl ComponentTypesBuilder {
         // Async functions "use the stack" for zero return values, meaning
         // nothing is actually passed, but otherwise if anything is returned
         // it's always through memory.
-        let max = if options.async_ { 0 } else { MAX_FLAT_RESULTS };
+        let max = match (&options.data_model, options.async_) {
+            (_, true) => 0,
+            (DataModel::Gc {}, false) => MAX_FLAT_GC_RESULTS,
+            (DataModel::LinearMemory(_), false) => MAX_FLAT_RESULTS,
+        };
         self.flatten_types(core_types, options, SignaturePart::Results, max, tys)
     }
 
@@ -162,23 +167,15 @@ impl ComponentTypesBuilder {
         options: &Options,
         tys: impl IntoIterator<Item = InterfaceType>,
     ) -> Option<Vec<ValType>> {
-        self.flatten_types(
-            core_types,
-            options,
-            SignaturePart::Results,
-            if options.async_ {
-                // Async functions return results by calling `task.return`,
-                // which accepts up to `MAX_FLAT_PARAMS` parameters via the
-                // stack.
-                MAX_FLAT_PARAMS
-            } else {
-                // Sync functions return results directly (at least until we add
-                // a `always-task-return` canonical option) and so are limited
-                // to returning up to `MAX_FLAT_RESULTS` results via the stack.
-                MAX_FLAT_RESULTS
-            },
-            tys,
-        )
+        let max = match (&options.data_model, options.async_) {
+            // Async functions return results by calling `task.return`,
+            // which accepts up to `MAX_FLAT_PARAMS` parameters via the
+            // stack.
+            (_, true) => MAX_FLAT_PARAMS,
+            (DataModel::Gc {}, false) => MAX_FLAT_GC_RESULTS,
+            (DataModel::LinearMemory(_), false) => MAX_FLAT_RESULTS,
+        };
+        self.flatten_types(core_types, options, SignaturePart::Results, max, tys)
     }
 
     /// Generates the signature for a function to be exported by the adapter
@@ -256,9 +253,13 @@ impl ComponentTypesBuilder {
         let tys = tys.into_iter().collect::<Vec<_>>();
 
         match (&opts.data_model, which) {
-            // GC never spills, so `max` does not apply and this cannot fail.
             (DataModel::Gc {}, SignaturePart::Params | SignaturePart::Results) => {
-                Some(self.gc_flat_types(core_types, opts, which, tys.len()))
+                let flat_count: usize = tys.iter().map(|t| opts.gc_flat_count(t, self)).sum();
+                if flat_count > max {
+                    None
+                } else {
+                    Some(self.gc_flat_types(core_types, opts, which, flat_count))
+                }
             }
             (_, _) => {
                 let mut dst = Vec::new();

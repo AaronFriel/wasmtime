@@ -33,6 +33,10 @@ pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 /// are transferred through memory.
 pub const MAX_FLAT_RESULTS: usize = 1;
 
+/// Canonical ABI-defined constant for the maximum number of "flat" results
+/// under the GC data model before results are boxed into their storage type.
+pub const MAX_FLAT_GC_RESULTS: usize = 16;
+
 /// Sentinel value in `result_count_or_max_if_async` as part of the
 /// `prepare_call` libcall which indicates that preparation is being done for an
 /// async function that produces no result, aka there is no return pointer.
