@@ -480,7 +480,7 @@ impl Expander for LiftExpander {
 
             gc_flat_lifts.extend(
                 quote!(#ident: <#ty as #wt::component::Lift>::gc_lift_flat(
-                    cx, #field_ty, core_tys, src, false
+                    cx, #field_ty, core_tys, src
                 )?,),
             );
 
@@ -539,16 +539,7 @@ impl Expander for LiftExpander {
                     ty: #internal::InterfaceType,
                     core_tys: &mut core::slice::Iter<'_, #internal::WasmValType>,
                     src: &mut core::slice::Iter<'_, #wt::ValRaw>,
-                    boxed_products: bool,
                 ) -> #wt::Result<Self> {
-                    if boxed_products {
-                        let core_ty = #internal::gc_next_core_ty(core_tys)?;
-                        let Some(raw) = src.next().copied() else {
-                            #wt::bail!("missing ValRaw during GC record lift");
-                        };
-                        let storage = #internal::GcLiftStorage::from_flat_raw(core_ty, raw)?;
-                        return Self::gc_lift_storage(cx, ty, storage);
-                    }
                     #extract_ty
                     Ok(Self {
                         #gc_flat_lifts
@@ -805,7 +796,7 @@ impl Expander for LowerExpander {
             )?;));
 
             gc_flat_lowers.extend(quote!(#wt::component::Lower::gc_lower_flat(
-                &self.#ident, &mut *cx, #field_ty, core_tys, false, out
+                &self.#ident, &mut *cx, #field_ty, core_tys, out
             )?;));
 
             gc_storage_lowers.extend(quote!(out.push(#wt::component::Lower::gc_lower_storage(
@@ -856,14 +847,8 @@ impl Expander for LowerExpander {
                     cx: &mut #internal::GcLowerContext<'_, '_, T>,
                     ty: #internal::InterfaceType,
                     core_tys: &mut core::slice::Iter<'_, #internal::WasmValType>,
-                    boxed_products: bool,
                     out: &mut #internal::Vec<#internal::GcLowered>,
                 ) -> #wt::Result<()> {
-                    if boxed_products {
-                        let core_ty = *#internal::gc_next_core_ty(core_tys)?;
-                        out.push(self.gc_lower_storage(cx, ty, &#internal::WasmStorageType::Val(core_ty))?);
-                        return Ok(());
-                    }
                     #extract_ty
                     #gc_flat_lowers
                     Ok(())

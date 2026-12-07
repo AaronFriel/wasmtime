@@ -13,218 +13,28 @@ use crate::{
     Mutability, RootScope, Rooted, StorageType, StoreContextMut, StructRef, StructRefPre,
     StructType,
 };
-use crate::{Engine, ValRaw};
-use core::mem::MaybeUninit;
-use wasmtime_environ::component::{ComponentTypes, InterfaceType, OptionsIndex};
 #[cfg(feature = "gc")]
-use wasmtime_environ::component::StringEncoding;
+use crate::Engine;
+use crate::ValRaw;
+use core::mem::MaybeUninit;
+use wasmtime_environ::component::{ComponentTypes, OptionsIndex};
+#[cfg(feature = "gc")]
+use wasmtime_environ::component::{InterfaceType, StringEncoding};
 #[cfg(feature = "gc")]
 use wasmtime_environ::{VMGcKind, WasmHeapType};
 use wasmtime_environ::{WasmStorageType, WasmValType};
 
 /// Maximum number of flat core Wasm results in the `gc` canonical ABI (`#773`).
+///
+/// Host GC-ABI result bounds:
+/// - Flat results are capped at `MAX_FLAT_GC_RESULTS` (16), matching `#773`;
+///   larger returns spill to a single reference result.
+/// - Guest array/string lengths are bounded by `MAX_LIST_BYTE_LENGTH`, guest
+///   GC heap growth is bounded by `Store::limiter`, and host-side lifting into
+///   `Val`/`Vec`/`String`/streams charges `LiftContext::consume_fuel_array`
+///   against `hostcall_fuel` (`DEFAULT_HOSTCALL_FUEL = 128 MiB`) before host
+///   allocations.
 pub(crate) const MAX_FLAT_GC_RESULTS: usize = 16;
-
-/// Computes the flat core Wasm value count for `ty` under the `gc` canonical
-/// ABI (`#773` `flatten_type`), returning `None` if adding to `acc` exceeds
-/// `max`.
-#[allow(dead_code)]
-pub(crate) fn gc_flat_count(
-    types: &ComponentTypes,
-    ty: &InterfaceType,
-    max: usize,
-) -> Option<usize> {
-    let mut count = 0usize;
-    gc_flat_count_into(types, ty, max, &mut count)?;
-    Some(count)
-}
-
-/// Computes the total flat core Wasm value count for `tys` under the `gc`
-/// canonical ABI (`#773` `flatten_types`), returning `None` if it exceeds `max`.
-#[cfg_attr(not(feature = "gc"), allow(dead_code))]
-pub(crate) fn gc_flat_count_list(
-    types: &ComponentTypes,
-    tys: &[InterfaceType],
-    max: usize,
-) -> Option<usize> {
-    let mut count = 0usize;
-    for ty in tys {
-        gc_flat_count_into(types, ty, max, &mut count)?;
-    }
-    Some(count)
-}
-
-fn gc_flat_count_into(
-    types: &ComponentTypes,
-    ty: &InterfaceType,
-    max: usize,
-    acc: &mut usize,
-) -> Option<()> {
-    let mut bump = |n: usize| -> Option<()> {
-        *acc = acc.checked_add(n)?;
-        if *acc > max { None } else { Some(()) }
-    };
-    match ty {
-        InterfaceType::Bool
-        | InterfaceType::S8
-        | InterfaceType::U8
-        | InterfaceType::S16
-        | InterfaceType::U16
-        | InterfaceType::S32
-        | InterfaceType::U32
-        | InterfaceType::S64
-        | InterfaceType::U64
-        | InterfaceType::Float32
-        | InterfaceType::Float64
-        | InterfaceType::Char
-        | InterfaceType::String
-        | InterfaceType::List(_)
-        | InterfaceType::FixedLengthList(_)
-        | InterfaceType::Map(_)
-        | InterfaceType::Variant(_)
-        | InterfaceType::Enum(_)
-        | InterfaceType::Option(_)
-        | InterfaceType::Result(_)
-        | InterfaceType::Flags(_)
-        | InterfaceType::Own(_)
-        | InterfaceType::Borrow(_)
-        | InterfaceType::Future(_)
-        | InterfaceType::Stream(_)
-        | InterfaceType::ErrorContext(_) => bump(1),
-        InterfaceType::Record(i) => {
-            for field in types[*i].fields.iter() {
-                gc_flat_count_into(types, &field.ty, max, acc)?;
-            }
-            Some(())
-        }
-        InterfaceType::Tuple(i) => {
-            for ty in types[*i].types.iter() {
-                gc_flat_count_into(types, ty, max, acc)?;
-            }
-            Some(())
-        }
-    }
-}
-
-/// Detects whether `core_tys` uses transitional `wasmparser 0.264.0` boxed
-/// `record`/`tuple` arguments (1 `(ref struct)` per product) rather than
-/// `#773` flattened fields.
-#[cfg(feature = "gc")]
-#[cfg_attr(not(feature = "gc"), allow(dead_code))]
-pub(crate) fn is_legacy_boxed_products(
-    types: &ComponentTypes,
-    engine: &Engine,
-    tys: &[InterfaceType],
-    core_tys: &[WasmValType],
-) -> bool {
-    let flat = gc_flat_count_list(types, tys, usize::MAX);
-    if flat != Some(core_tys.len()) {
-        return true;
-    }
-    if tys.len() == 1 && core_tys.len() == 1 {
-        if let InterfaceType::Tuple(_) | InterfaceType::Record(_) = tys[0] {
-            if let WasmValType::Ref(r) = core_tys[0] {
-                if let Ok(struct_ty) = struct_type_from_heap(engine, &r.heap_type) {
-                    if struct_ty.registered_type().rec_group_shared_indices().len() == 1 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(not(feature = "gc"))]
-#[cfg_attr(not(feature = "gc"), allow(dead_code))]
-pub(crate) fn is_legacy_boxed_products(
-    _types: &ComponentTypes,
-    _engine: &Engine,
-    _tys: &[InterfaceType],
-    _core_tys: &[WasmValType],
-) -> bool {
-    false
-}
-
-#[cfg(feature = "gc")]
-fn interface_singleton_chain_depth(types: &ComponentTypes, mut ty: InterfaceType) -> usize {
-    let mut depth = 0;
-    loop {
-        match ty {
-            InterfaceType::Record(ri) if types[ri].fields.len() == 1 => {
-                depth += 1;
-                ty = types[ri].fields[0].ty;
-            }
-            InterfaceType::Tuple(ti) if types[ti].types.len() == 1 => {
-                depth += 1;
-                ty = types[ti].types[0];
-            }
-            _ => break,
-        }
-    }
-    depth
-}
-
-#[cfg(feature = "gc")]
-fn core_singleton_struct_depth(engine: &Engine, mut st: StructType) -> usize {
-    let mut depth = 0;
-    loop {
-        let fields = &st.registered_type().unwrap_struct().fields;
-        if fields.len() != 1 {
-            break;
-        }
-        depth += 1;
-        match fields[0].element_type {
-            WasmStorageType::Val(WasmValType::Ref(r)) => {
-                match struct_type_from_heap(engine, &r.heap_type) {
-                    Ok(next) => st = next,
-                    Err(_) => break,
-                }
-            }
-            _ => break,
-        }
-    }
-    depth
-}
-
-/// Detects whether GC parameters overflow `max_flat` and are therefore boxed
-/// into a single `#773` `$params` tuple struct at `core_params[0]`.
-#[cfg(feature = "gc")]
-pub(crate) fn is_gc_overflow_params(
-    types: &ComponentTypes,
-    engine: &Engine,
-    tys: &[InterfaceType],
-    core_params: &[WasmValType],
-    max_flat: usize,
-) -> bool {
-    if core_params.len() != 1 {
-        return false;
-    }
-    if tys.len() > 1 {
-        return true;
-    }
-    if tys.len() == 1 && gc_flat_count_list(types, tys, max_flat).is_none() {
-        if let WasmValType::Ref(r) = core_params[0] {
-            if let Ok(st) = struct_type_from_heap(engine, &r.heap_type) {
-                return core_singleton_struct_depth(engine, st)
-                    > interface_singleton_chain_depth(types, tys[0]);
-            }
-        }
-    }
-    false
-}
-
-#[cfg(not(feature = "gc"))]
-#[allow(dead_code)]
-pub(crate) fn is_gc_overflow_params(
-    _types: &ComponentTypes,
-    _engine: &Engine,
-    _tys: &[InterfaceType],
-    _core_params: &[WasmValType],
-    _max_flat: usize,
-) -> bool {
-    false
-}
 
 /// Scalar or raw GC reference read directly from `&GcStore` during lifting.
 #[cfg(feature = "gc")]
@@ -1655,40 +1465,40 @@ mod tests {
                 _ => None,
             })
             .expect("expected lifted function export");
-        let outer_ty = types[types[func_idx].params].types[0];
-        let options_core_ty = component.env_component().options[OptionsIndex::from_u32(0)].core_type;
-        let core_params = types.module_types()[options_core_ty]
-            .composite_type
-            .inner
-            .unwrap_func()
-            .params();
+        let params_ty = &types[types[func_idx].params];
+        assert_eq!(params_ty.gc_flat_count(MAX_FLAT_PARAMS), None);
+        assert_eq!(params_ty.gc_flat_count, None);
 
-        // The `#773` `$params_s` wrapper around 1-field `Outer { inner: BigRecord17 }` MUST be overflow.
-        assert!(is_gc_overflow_params(
-            types,
-            &engine,
-            &[outer_ty],
-            core_params,
-            MAX_FLAT_PARAMS
-        ));
-
-        // Passing the unwrapped `$outer_s` directly (1-level singleton struct) must NOT be misdetected as `$params`.
-        let WasmValType::Ref(params_ref) = core_params[0] else {
-            panic!("expected struct ref param");
-        };
-        let params_struct_ty = struct_type_from_heap(&engine, &params_ref.heap_type)?;
-        let WasmStorageType::Val(outer_core_ty) =
-            params_struct_ty.registered_type().unwrap_struct().fields[0].element_type
-        else {
-            panic!("expected val field0 on $params_s");
-        };
-        assert!(!is_gc_overflow_params(
-            types,
-            &engine,
-            &[outer_ty],
-            &[outer_core_ty],
-            MAX_FLAT_PARAMS
-        ));
+        // A 1-field wrapper around a 4-field flat record stays flat (count == 4 <= 16).
+        let flat_wat = r#"
+            (component
+              (type $rec4_def (record (field "a" u32) (field "b" u32) (field "c" u32) (field "d" u32)))
+              (export $rec4 "rec4" (type $rec4_def))
+              (type $wrap_def (record (field "inner" $rec4)))
+              (export $wrap "wrap" (type $wrap_def))
+              (core module $m
+                (func (export "take-wrap") (param i32 i32 i32 i32))
+              )
+              (core instance $i (instantiate $m))
+              (func (export "take-wrap") (param "w" $wrap)
+                (canon lift (core func $i "take-wrap") gc))
+            )
+        "#;
+        let flat_component = Component::new(&engine, flat_wat)?;
+        let flat_types = flat_component.types();
+        let flat_func_idx = flat_component
+            .env_component()
+            .export_items
+            .values()
+            .find_map(|item| match item {
+                wasmtime_environ::component::Export::LiftedFunction { ty, .. } => Some(*ty),
+                _ => None,
+            })
+            .expect("expected lifted function export");
+        assert_eq!(
+            flat_types[flat_types[flat_func_idx].params].gc_flat_count(MAX_FLAT_PARAMS),
+            Some(4)
+        );
 
         Ok(())
     }

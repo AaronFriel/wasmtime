@@ -5,9 +5,9 @@ use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
 #[cfg(feature = "gc")]
 use crate::component::func::{
     GcLiftStorage, GcStorageRead, LoweredGcVal, array_type_from_heap, gc_box_resource_handle,
-    gc_flat_count_list, gc_lift_string, gc_lower_string, gc_lower_u8_slice, gc_read_storage_val,
-    gc_resource_table_index, gc_variant_case_struct_type, is_gc_overflow_params,
-    is_legacy_boxed_products, struct_type_from_heap, write_gc_lowered_slots,
+    gc_lift_string, gc_lower_string, gc_lower_u8_slice, gc_read_storage_val,
+    gc_resource_table_index, gc_variant_case_struct_type, struct_type_from_heap,
+    write_gc_lowered_slots,
 };
 #[cfg(all(feature = "gc", feature = "component-model-async"))]
 use crate::component::func::{gc_async_table_instance, gc_box_async_handle};
@@ -142,18 +142,11 @@ impl Val {
         core_tys: &[WasmValType],
         src: &[ValRaw],
     ) -> Result<Vec<Val>> {
-        let boxed_products = is_legacy_boxed_products(cx.types, cx.engine(), tys, core_tys);
         let mut core_iter = core_tys.iter();
         let mut src_iter = src.iter();
         let mut out = Vec::with_capacity(tys.len());
         for ty in tys {
-            out.push(Self::lift_gc_flat(
-                cx,
-                *ty,
-                &mut core_iter,
-                &mut src_iter,
-                boxed_products,
-            )?);
+            out.push(Self::lift_gc_flat(cx, *ty, &mut core_iter, &mut src_iter)?);
         }
         ensure!(
             core_iter.next().is_none(),
@@ -182,7 +175,6 @@ impl Val {
                 ty,
                 &mut core::slice::from_ref(core_ty).iter(),
                 &mut core::slice::from_ref(raw).iter(),
-                false,
             ),
         }
     }
@@ -193,7 +185,6 @@ impl Val {
         ty: InterfaceType,
         core_tys: &mut Iter<'_, WasmValType>,
         src: &mut Iter<'_, ValRaw>,
-        boxed_products: bool,
     ) -> Result<Val> {
         Ok(match ty {
             InterfaceType::Bool => {
@@ -267,7 +258,7 @@ impl Val {
                 push_flags(cx, fty, &mut flags, 0, bits)?;
                 Val::Flags(flags)
             }
-            InterfaceType::Record(i) if !boxed_products => {
+            InterfaceType::Record(i) => {
                 let field_count = cx.types[i].fields.len();
                 cx.consume_fuel_array(field_count, size_of::<(String, Val)>())?;
                 let mut fields = Vec::with_capacity(field_count);
@@ -277,25 +268,23 @@ impl Val {
                         (f.name.len(), f.ty)
                     };
                     cx.consume_fuel(name_len)?;
-                    let val = Self::lift_gc_flat(cx, field_ty, core_tys, src, false)?;
+                    let val = Self::lift_gc_flat(cx, field_ty, core_tys, src)?;
                     let name = cx.types[i].fields[idx].name.to_string();
                     fields.push((name, val));
                 }
                 Val::Record(fields)
             }
-            InterfaceType::Tuple(i) if !boxed_products => {
+            InterfaceType::Tuple(i) => {
                 let tuple_len = cx.types[i].types.len();
                 cx.consume_fuel_array(tuple_len, size_of::<Val>())?;
                 let mut vals = Vec::with_capacity(tuple_len);
                 for idx in 0..tuple_len {
                     let elem_ty = cx.types[i].types[idx];
-                    vals.push(Self::lift_gc_flat(cx, elem_ty, core_tys, src, false)?);
+                    vals.push(Self::lift_gc_flat(cx, elem_ty, core_tys, src)?);
                 }
                 Val::Tuple(vals)
             }
-            InterfaceType::Record(_)
-            | InterfaceType::Tuple(_)
-            | InterfaceType::String
+            InterfaceType::String
             | InterfaceType::List(_)
             | InterfaceType::FixedLengthList(_) => {
                 let _ = next_core_ty(core_tys)?;
@@ -841,12 +830,13 @@ impl Val {
     /// Lower a slice of `gc`-ABI values into `dst` (flat or `#773` overflow
     /// tuple struct), keeping every allocation rooted in one `RootScope`.
     #[cfg(feature = "gc")]
-    pub(crate) fn lower_gc_params<T: 'static>(
-        cx: &mut LowerContext<'_, T>,
-        tys: &[InterfaceType],
+    pub(crate) fn lower_gc_params<'a, T: 'static>(
+        cx: &mut LowerContext<'a, T>,
+        params_ty: &'a wasmtime_environ::component::TypeTuple,
         vals: &[Val],
         dst: &mut [MaybeUninit<ValRaw>],
     ) -> Result<()> {
+        let tys = &params_ty.types;
         ensure!(
             tys.len() == vals.len(),
             "expected {} argument(s), got {}",
@@ -854,21 +844,15 @@ impl Val {
             vals.len()
         );
         cx.ensure_gc_store()?;
-        let core_params: Vec<WasmValType> = cx.core_func_type().params().to_vec();
+        let core_params = cx.core_func_type().params();
         let engine = cx.engine().clone();
         let encoding = cx.options().string_encoding;
         let types = cx.types;
         let instance = cx.instance_handle();
         let options = cx.options_index();
-
-        let boxed_products = is_legacy_boxed_products(types, &engine, tys, &core_params);
-        let is_overflow_tuple = is_gc_overflow_params(
-            types,
-            &engine,
-            tys,
-            &core_params,
-            wasmtime_environ::component::MAX_FLAT_PARAMS,
-        );
+        let is_overflow_tuple = params_ty
+            .gc_flat_count(wasmtime_environ::component::MAX_FLAT_PARAMS)
+            .is_none();
 
         let mut scope = RootScope::new(cx.store.as_context_mut());
         let lowered = {
@@ -908,7 +892,7 @@ impl Val {
                 let mut core_iter = core_params.iter();
                 let mut out = Vec::with_capacity(core_params.len());
                 for (val, ty) in vals.iter().zip(tys.iter()) {
-                    val.lower_gc_flat(&mut gcx, *ty, &mut core_iter, boxed_products, &mut out)?;
+                    val.lower_gc_flat(&mut gcx, *ty, &mut core_iter, &mut out)?;
                 }
                 ensure!(
                     core_iter.next().is_none(),
@@ -923,13 +907,13 @@ impl Val {
     /// Lower a slice of `gc`-ABI results into `dst` (flat or `> 16` single-ref
     /// overflow), keeping every allocation rooted in one `RootScope`.
     #[cfg(feature = "gc")]
-    pub(crate) fn lower_gc_results<T: 'static>(
-        cx: &mut LowerContext<'_, T>,
-        tys: &[InterfaceType],
+    pub(crate) fn lower_gc_results<'a, T: 'static>(
+        cx: &mut LowerContext<'a, T>,
+        results_ty: &'a wasmtime_environ::component::TypeTuple,
         vals: &[Val],
-        core_results: &[WasmValType],
         dst: &mut [MaybeUninit<ValRaw>],
     ) -> Result<()> {
+        let tys = &results_ty.types;
         ensure!(
             tys.len() == vals.len(),
             "expected {} result(s), got {}",
@@ -937,19 +921,15 @@ impl Val {
             vals.len()
         );
         cx.ensure_gc_store()?;
+        let core_results = cx.core_func_type().results();
         let engine = cx.engine().clone();
         let encoding = cx.options().string_encoding;
         let types = cx.types;
         let instance = cx.instance_handle();
         let options = cx.options_index();
-        let is_overflow = gc_flat_count_list(
-            types,
-            tys,
-            crate::component::func::MAX_FLAT_GC_RESULTS,
-        )
-        .is_none();
-        let boxed_products =
-            !is_overflow && is_legacy_boxed_products(types, &engine, tys, core_results);
+        let is_overflow = results_ty
+            .gc_flat_count(crate::component::func::MAX_FLAT_GC_RESULTS)
+            .is_none();
 
         let mut scope = RootScope::new(cx.store.as_context_mut());
         let lowered = {
@@ -972,7 +952,7 @@ impl Val {
                 let mut core_iter = core_results.iter();
                 let mut out = Vec::with_capacity(core_results.len());
                 for (val, ty) in vals.iter().zip(tys.iter()) {
-                    val.lower_gc_flat(&mut gcx, *ty, &mut core_iter, boxed_products, &mut out)?;
+                    val.lower_gc_flat(&mut gcx, *ty, &mut core_iter, &mut out)?;
                 }
                 ensure!(
                     core_iter.next().is_none(),
@@ -990,11 +970,10 @@ impl Val {
         gcx: &mut GcValLowerCtx<'_, '_, T>,
         ty: InterfaceType,
         core_tys: &mut Iter<'_, WasmValType>,
-        boxed_products: bool,
         out: &mut Vec<LoweredGcVal>,
     ) -> Result<()> {
         match (ty, self) {
-            (InterfaceType::Record(i), Val::Record(values)) if !boxed_products => {
+            (InterfaceType::Record(i), Val::Record(values)) => {
                 let rty = &gcx.types[i];
                 if rty.fields.len() != values.len() {
                     bail!(
@@ -1007,17 +986,17 @@ impl Val {
                     if **name != *field.name {
                         bail!("expected field `{}`, got `{name}`", field.name);
                     }
-                    value.lower_gc_flat(gcx, field.ty, core_tys, false, out)?;
+                    value.lower_gc_flat(gcx, field.ty, core_tys, out)?;
                 }
                 Ok(())
             }
-            (InterfaceType::Tuple(i), Val::Tuple(values)) if !boxed_products => {
+            (InterfaceType::Tuple(i), Val::Tuple(values)) => {
                 let tty = &gcx.types[i];
                 if tty.types.len() != values.len() {
                     bail!("expected {} types, got {}", tty.types.len(), values.len());
                 }
                 for (value, fty) in values.iter().zip(tty.types.iter()) {
-                    value.lower_gc_flat(gcx, *fty, core_tys, false, out)?;
+                    value.lower_gc_flat(gcx, *fty, core_tys, out)?;
                 }
                 Ok(())
             }

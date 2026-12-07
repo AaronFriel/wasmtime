@@ -355,17 +355,22 @@ impl GuestTransmitBuffer {
 }
 
 #[cfg(feature = "gc")]
-fn extract_gc_storage_reads(
+const MAX_GC_STREAM_READ_CHUNK: usize = 1024;
+
+#[cfg(feature = "gc")]
+fn extract_gc_storage_reads_into(
     store: &StoreOpaque,
     buf: &GuestTransmitBuffer,
     guest_offset: usize,
     count: usize,
-) -> Result<Vec<func::GcStorageRead>> {
+    out: &mut TryVec<func::GcStorageRead>,
+) -> Result<()> {
+    out.clear();
     match buf {
-        GuestTransmitBuffer::Linear { .. } => Ok(Vec::new()),
+        GuestTransmitBuffer::Linear { .. } => Ok(()),
         GuestTransmitBuffer::GcStream { array, offset } => {
             if count == 0 {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let array = array
                 .as_ref()
@@ -373,24 +378,29 @@ fn extract_gc_storage_reads(
             let start = offset
                 .checked_add(guest_offset)
                 .ok_or_else(|| format_err!("stream array offset overflow"))?;
+            out.reserve_exact(count)?;
             if let Ok(bytes) = array.i8_slice(store, start, count) {
-                return Ok(bytes.iter().copied().map(func::GcStorageRead::I8).collect());
+                for &b in bytes {
+                    out.push(func::GcStorageRead::I8(b))?;
+                }
+                return Ok(());
             }
-            let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let idx = u32::try_from(start + i)?;
-                out.push(func::gc_read_array_elem(store, array, idx)?);
+                out.push(func::gc_read_array_elem(store, array, idx)?)?;
             }
-            Ok(out)
+            Ok(())
         }
         GuestTransmitBuffer::GcFutureWrite { value } => {
             if count == 0 {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let Some(val) = value else {
                 bail!("missing value for GC future read");
             };
-            Ok(vec![val.to_gc_storage_read(store)?])
+            out.reserve_exact(1)?;
+            out.push(val.to_gc_storage_read(store)?)?;
+            Ok(())
         }
         GuestTransmitBuffer::GcFutureRead { .. } => {
             bail_bug!("unexpected GcFutureRead in WriteState")
@@ -1180,26 +1190,132 @@ impl<'a, T> Source<'a, T> {
             };
 
             let count_to_lift = (count.as_usize() - guest_offset.as_usize()).min(buffer.remaining_capacity());
-            #[cfg(feature = "gc")]
-            let gc_reads = if !T::IS_RUST_UNIT_TYPE {
-                extract_gc_storage_reads(store.0, &guest_buf, guest_offset.as_usize(), count_to_lift)?
-            } else {
-                Vec::new()
-            };
-
-            let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
-            let ty = ty.payload(cx.types);
+            let start_offset = guest_offset.as_usize();
             let old_remaining = buffer.remaining_capacity();
-            lift::<T, B>(
-                cx,
-                ty.copied(),
-                buffer,
-                &guest_buf,
-                guest_offset.as_usize(),
-                count_to_lift,
+            if T::IS_RUST_UNIT_TYPE || matches!(guest_buf, GuestTransmitBuffer::Linear { .. }) {
+                let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
+                let ty = ty.payload(cx.types);
+                lift::<T, B>(
+                    cx,
+                    ty.copied(),
+                    buffer,
+                    &guest_buf,
+                    start_offset,
+                    count_to_lift,
+                    #[cfg(feature = "gc")]
+                    Vec::new(),
+                )?;
+            } else {
                 #[cfg(feature = "gc")]
-                gc_reads,
-            )?;
+                {
+                    let is_packed_i8 = match &guest_buf {
+                        GuestTransmitBuffer::GcStream {
+                            array: Some(array),
+                            offset,
+                        } => offset
+                            .checked_add(start_offset)
+                            .and_then(|start| array.i8_slice(&**store.0, start, count_to_lift).ok())
+                            .is_some(),
+                        _ => false,
+                    };
+                    let mut remaining_fuel = {
+                        let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
+                        let fuel_per_item = if is_packed_i8 {
+                            size_of::<T>().max(1)
+                        } else {
+                            size_of::<T>().max(size_of::<func::GcStorageRead>())
+                        };
+                        cx.consume_fuel_array(count_to_lift, fuel_per_item)?;
+                        cx.remaining_hostcall_fuel()
+                    };
+                    if count_to_lift > 0 {
+                        if let GuestTransmitBuffer::GcStream {
+                            array: Some(array),
+                            offset,
+                        } = &guest_buf
+                        {
+                            if is_packed_i8 {
+                                let payload_ty = ty
+                                    .payload(instance.id().get(&**store.0).component().types())
+                                    .copied()
+                                    .ok_or_else(|| format_err!("type required for non-unit lift"))?;
+                                if matches!(payload_ty, InterfaceType::U8 | InterfaceType::S8) {
+                                    let mut stack_buf = [0u8; 4096];
+                                    let mut done = 0;
+                                    while done < count_to_lift {
+                                        let chunk = (count_to_lift - done).min(stack_buf.len());
+                                        let start = offset
+                                            .checked_add(start_offset + done)
+                                            .ok_or_else(|| {
+                                                format_err!("stream array offset overflow")
+                                            })?;
+                                        {
+                                            let slice =
+                                                array.i8_slice(&**store.0, start, chunk)?;
+                                            stack_buf[..chunk].copy_from_slice(slice);
+                                        }
+                                        let cx = &mut LiftContext::new(
+                                            &mut **store.0,
+                                            options,
+                                            instance,
+                                        )?;
+                                        cx.set_remaining_hostcall_fuel(remaining_fuel);
+                                        for &b in &stack_buf[..chunk] {
+                                            let val = T::gc_lift_storage(
+                                                cx,
+                                                payload_ty,
+                                                func::GcLiftStorage::from_read(
+                                                    func::GcStorageRead::I8(b),
+                                                ),
+                                            )?;
+                                            Extender(buffer).extend(iter::once(val));
+                                        }
+                                        remaining_fuel = cx.remaining_hostcall_fuel();
+                                        done += chunk;
+                                    }
+                                    let transmit = store.0.concurrent_state_mut()?.get_mut(self.id)?;
+                                    let ReadState::HostReady { guest_offset, .. } = &mut transmit.read else {
+                                        bail_bug!("expected ReadState::HostReady");
+                                    };
+                                    guest_offset.inc(old_remaining - buffer.remaining_capacity())?;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+
+                    let mut gc_reads = TryVec::new();
+                    let mut done = 0;
+                    while done < count_to_lift {
+                        let chunk = (count_to_lift - done).min(MAX_GC_STREAM_READ_CHUNK);
+                        extract_gc_storage_reads_into(
+                            &**store.0,
+                            &guest_buf,
+                            start_offset + done,
+                            chunk,
+                            &mut gc_reads,
+                        )?;
+                        let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
+                        cx.set_remaining_hostcall_fuel(remaining_fuel);
+                        let payload_ty = ty.payload(cx.types).copied();
+                        for read in gc_reads.drain(..) {
+                            let Some(payload_ty) = payload_ty else {
+                                bail_bug!("type required for non-unit lift");
+                            };
+                            let val = T::gc_lift_storage(
+                                cx,
+                                payload_ty,
+                                func::GcLiftStorage::from_read(read),
+                            )?;
+                            Extender(buffer).extend(iter::once(val));
+                        }
+                        remaining_fuel = cx.remaining_hostcall_fuel();
+                        done += chunk;
+                    }
+                }
+                #[cfg(not(feature = "gc"))]
+                unreachable!();
+            }
 
             let transmit = store.0.concurrent_state_mut()?.get_mut(self.id)?;
 
@@ -4070,10 +4186,131 @@ impl Instance {
                                 &mut LiftContext::new(&mut **store, write_options, write_instance)?;
                             lift.consume_fuel_array(count, 1)?;
                         }
-                        let bytes = w_arr.i8_slice(&**store, *w_off, count)?.to_vec();
-                        r_arr
-                            .i8_slice_mut(&mut **store, *r_off, count)?
-                            .copy_from_slice(&bytes);
+                        let mut stack_buf = [0u8; 4096];
+                        let same_array =
+                            crate::OwnedRooted::ref_eq(store.as_context(), w_arr, r_arr)?;
+                        if same_array && *r_off > *w_off && *r_off < *w_off + count {
+                            let mut rem = count;
+                            while rem > 0 {
+                                let chunk = rem.min(stack_buf.len());
+                                let chunk_off = rem - chunk;
+                                {
+                                    let slice =
+                                        w_arr.i8_slice(&**store, *w_off + chunk_off, chunk)?;
+                                    stack_buf[..chunk].copy_from_slice(slice);
+                                }
+                                r_arr
+                                    .i8_slice_mut(&mut **store, *r_off + chunk_off, chunk)?
+                                    .copy_from_slice(&stack_buf[..chunk]);
+                                rem -= chunk;
+                            }
+                        } else {
+                            let mut done = 0;
+                            while done < count {
+                                let chunk = (count - done).min(stack_buf.len());
+                                {
+                                    let slice = w_arr.i8_slice(&**store, *w_off + done, chunk)?;
+                                    stack_buf[..chunk].copy_from_slice(slice);
+                                }
+                                r_arr
+                                    .i8_slice_mut(&mut **store, *r_off + done, chunk)?
+                                    .copy_from_slice(&stack_buf[..chunk]);
+                                done += chunk;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+
+                if let (
+                    GuestTransmitBuffer::GcStream {
+                        array: Some(w_arr),
+                        offset: w_off,
+                    },
+                    &GuestTransmitBuffer::Linear {
+                        address: read_address,
+                    },
+                ) = (write_buffer, read_buffer)
+                {
+                    if matches!(write_payload_ty, InterfaceType::U8 | InterfaceType::S8)
+                        && write_payload_ty == read_payload_ty
+                    {
+                        if read_instance
+                            .options_memory(&**store, read_options)
+                            .get(read_address..)
+                            .and_then(|b| b.get(..count))
+                            .is_none()
+                        {
+                            bail_bug!("read pointer out of bounds");
+                        }
+                        {
+                            let lift =
+                                &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                            lift.consume_fuel_array(count, 1)?;
+                        }
+                        let mut stack_buf = [0u8; 4096];
+                        let mut done = 0;
+                        while done < count {
+                            let chunk = (count - done).min(stack_buf.len());
+                            {
+                                let slice = w_arr.i8_slice(&**store, *w_off + done, chunk)?;
+                                stack_buf[..chunk].copy_from_slice(slice);
+                            }
+                            read_instance
+                                .options_memory_range_mut(
+                                    &mut **store,
+                                    read_options,
+                                    read_address + done,
+                                    chunk,
+                                )
+                                .unwrap()
+                                .copy_from_slice(&stack_buf[..chunk]);
+                            done += chunk;
+                        }
+                        return Ok(());
+                    }
+                }
+
+                if let (
+                    &GuestTransmitBuffer::Linear {
+                        address: write_address,
+                    },
+                    GuestTransmitBuffer::GcStream {
+                        array: Some(r_arr),
+                        offset: r_off,
+                    },
+                ) = (write_buffer, read_buffer)
+                {
+                    if matches!(write_payload_ty, InterfaceType::U8 | InterfaceType::S8)
+                        && write_payload_ty == read_payload_ty
+                    {
+                        if write_instance
+                            .options_memory(&**store, write_options)
+                            .get(write_address..)
+                            .and_then(|b| b.get(..count))
+                            .is_none()
+                        {
+                            bail_bug!("write pointer out of bounds");
+                        }
+                        {
+                            let lift =
+                                &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                            lift.consume_fuel_array(count, 1)?;
+                        }
+                        let mut stack_buf = [0u8; 4096];
+                        let mut done = 0;
+                        while done < count {
+                            let chunk = (count - done).min(stack_buf.len());
+                            {
+                                let mem = write_instance.options_memory(&**store, write_options);
+                                stack_buf[..chunk]
+                                    .copy_from_slice(&mem[write_address + done..][..chunk]);
+                            }
+                            r_arr
+                                .i8_slice_mut(&mut **store, *r_off + done, chunk)?
+                                .copy_from_slice(&stack_buf[..chunk]);
+                            done += chunk;
+                        }
                         return Ok(());
                     }
                 }
@@ -4111,15 +4348,38 @@ impl Instance {
                             .collect::<Result<Vec<_>>>()?
                     }
                     _ => {
-                        let gc_reads =
-                            extract_gc_storage_reads(&**store, write_buffer, 0, count)?;
-                        let lift =
-                            &mut LiftContext::new(&mut **store, write_options, write_instance)?;
-                        lift.consume_fuel_array(count, size_of::<Val>())?;
-                        gc_reads
-                            .into_iter()
-                            .map(|read| Val::lift_gc_storage(lift, write_payload_ty, read))
-                            .collect::<Result<Vec<_>>>()?
+                        let mut remaining_fuel = {
+                            let lift =
+                                &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                            lift.consume_fuel_array(
+                                count,
+                                size_of::<Val>().max(size_of::<func::GcStorageRead>()),
+                            )?;
+                            lift.remaining_hostcall_fuel()
+                        };
+                        let mut vals = TryVec::new();
+                        vals.reserve_exact(count)?;
+                        let mut gc_reads = TryVec::new();
+                        let mut done = 0;
+                        while done < count {
+                            let chunk = (count - done).min(MAX_GC_STREAM_READ_CHUNK);
+                            extract_gc_storage_reads_into(
+                                &**store,
+                                write_buffer,
+                                done,
+                                chunk,
+                                &mut gc_reads,
+                            )?;
+                            let lift =
+                                &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                            lift.set_remaining_hostcall_fuel(remaining_fuel);
+                            for read in gc_reads.drain(..) {
+                                vals.push(Val::lift_gc_storage(lift, write_payload_ty, read)?)?;
+                            }
+                            remaining_fuel = lift.remaining_hostcall_fuel();
+                            done += chunk;
+                        }
+                        vals.into()
                     }
                 };
 

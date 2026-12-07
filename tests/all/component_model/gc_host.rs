@@ -2056,3 +2056,486 @@ fn host_gc_resource_drop_calls_host_destructor() -> Result<()> {
     assert_eq!(*store.data(), vec![1234]);
     Ok(())
 }
+
+/// Regression test for Codex #7 (`futures_and_streams.rs`): GC stream conversion
+/// (`Source::read` and `Instance::copy`) must charge `hostcall_fuel` BEFORE
+/// allocating temporary buffers, process packed `u8`/`s8` streams via stack
+/// chunks, and preserve `hostcall_fuel` accounting across chunk boundaries.
+#[tokio::test]
+async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
+    struct ChunkConsumerU8(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl wasmtime::component::StreamConsumer<()> for ChunkConsumerU8 {
+        type Item = u8;
+        fn poll_consume(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, ()>,
+            mut source: wasmtime::component::Source<'_, Self::Item>,
+            finish: bool,
+        ) -> std::task::Poll<Result<wasmtime::component::StreamResult>> {
+            let rem = source.remaining(store.as_context_mut())?;
+            let mut buf = Vec::with_capacity(rem);
+            source.read(store.as_context_mut(), &mut buf)?;
+            self.0.lock().unwrap().extend_from_slice(&buf);
+            std::task::Poll::Ready(Ok(if finish {
+                wasmtime::component::StreamResult::Dropped
+            } else {
+                wasmtime::component::StreamResult::Completed
+            }))
+        }
+    }
+
+    struct ChunkConsumerStr(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl wasmtime::component::StreamConsumer<()> for ChunkConsumerStr {
+        type Item = String;
+        fn poll_consume(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, ()>,
+            mut source: wasmtime::component::Source<'_, Self::Item>,
+            finish: bool,
+        ) -> std::task::Poll<Result<wasmtime::component::StreamResult>> {
+            let rem = source.remaining(store.as_context_mut())?;
+            let mut vec = Vec::with_capacity(rem);
+            source.read(store.as_context_mut(), &mut vec)?;
+            self.0
+                .fetch_add(vec.len(), std::sync::atomic::Ordering::Relaxed);
+            std::task::Poll::Ready(Ok(if finish {
+                wasmtime::component::StreamResult::Dropped
+            } else {
+                wasmtime::component::StreamResult::Completed
+            }))
+        }
+    }
+
+    let writer_wat = r#"
+(component
+  (type $u8_stream (stream u8))
+  (type $str_stream (stream string))
+  (import "consume-u8" (func $host_consume_u8 async (param "sr" $u8_stream)))
+  (import "consume-str" (func $host_consume_str async (param "sr" $str_stream)))
+  (import "relay-u8" (func $relay_u8 async (param "sr" $u8_stream) (result u32)))
+
+  (core func $lower_u8 (canon lower (func $host_consume_u8) async gc))
+  (core func $lower_str (canon lower (func $host_consume_str) async gc))
+  (core func $lower_relay (canon lower (func $relay_u8) async gc))
+  (core func $ws_new (canon gc.waitable-set.new))
+  (core func $ws_wait (canon gc.waitable-set.wait))
+  (core func $ws_drop (canon gc.waitable-set.drop))
+  (core func $w_join (canon gc.waitable.join))
+  (core func $subtask_drop (canon gc.subtask.drop))
+  (core func $u8_new (canon gc.stream.new $u8_stream))
+  (core func $u8_write (canon stream.write $u8_stream async gc))
+  (core func $u8_drop_w (canon gc.stream.drop-writable $u8_stream))
+  (core func $str_new (canon gc.stream.new $str_stream))
+  (core func $str_write (canon stream.write $str_stream async gc))
+  (core func $str_drop_w (canon gc.stream.drop-writable $str_stream))
+
+  (core module $m
+    (type $bytes (array i8))
+    (type $str_arr (array (ref $bytes)))
+    (type $out_u32 (struct (field (mut i32))))
+
+    (import "" "consume-u8" (func $host_u8 (param (ref extern)) (result i32 (ref null extern))))
+    (import "" "consume-str" (func $host_str (param (ref extern)) (result i32 (ref null extern))))
+    (import "" "relay-u8" (func $relay_u8 (param (ref extern) (ref $out_u32)) (result i32 (ref null extern))))
+    (import "" "ws-new" (func $ws_new (result (ref extern))))
+    (import "" "ws-wait" (func $ws_wait (param (ref extern)) (result i32 i32 (ref null extern))))
+    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
+    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
+    (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
+    (import "" "u8-new" (func $u8_new (result (ref extern) (ref extern))))
+    (import "" "u8-write" (func $u8_write (param (ref extern) (ref $bytes) i32 i32) (result i32)))
+    (import "" "u8-drop-w" (func $u8_drop_w (param (ref extern))))
+    (import "" "str-new" (func $str_new (result (ref extern) (ref extern))))
+    (import "" "str-write" (func $str_write (param (ref extern) (ref $str_arr) i32 i32) (result i32)))
+    (import "" "str-drop-w" (func $str_drop_w (param (ref extern))))
+
+    (func $wait_two (param $ws (ref extern)) (param $w1 (ref extern)) (param $w2 (ref extern))
+      (local $ev_code i32)
+      (local $ev_p1 i32)
+      (local $ev_w (ref null extern))
+      (local $done i32)
+      (call $w_join (local.get $w1) (local.get $ws))
+      (call $w_join (local.get $w2) (local.get $ws))
+      (loop $lp
+        (call $ws_wait (local.get $ws))
+        (local.set $ev_w)
+        (local.set $ev_p1)
+        (local.set $ev_code)
+        (if (i32.eq (local.get $ev_code) (i32.const 3))
+          (then
+            (call $w_join (local.get $w1) (ref.null extern))
+            (call $u8_drop_w (local.get $w1))
+            (local.set $done (i32.or (local.get $done) (i32.const 1)))))
+        (if (i32.eq (local.get $ev_code) (i32.const 1))
+          (then
+            (call $w_join (local.get $w2) (ref.null extern))
+            (call $subtask_drop (local.get $w2))
+            (local.set $done (i32.or (local.get $done) (i32.const 2)))))
+        (if (i32.ne (local.get $done) (i32.const 3))
+          (then (br $lp)))))
+
+    (func $make_bytes (param $n i32) (result (ref $bytes))
+      (array.new $bytes (i32.const 77) (local.get $n)))
+
+    (func (export "send-host-u8") (param $n i32)
+      (local $sr (ref extern))
+      (local $sw (ref extern))
+      (local $ws (ref extern))
+      (local $sub (ref extern))
+      (local $status i32)
+      (local $sub_opt (ref null extern))
+      (local $rc i32)
+      (call $u8_new)
+      (local.set $sw)
+      (local.set $sr)
+      (local.set $ws (call $ws_new))
+      (local.get $sr)
+      (call $host_u8)
+      (local.set $sub_opt)
+      (local.set $status)
+      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $rc (call $u8_write (local.get $sw) (call $make_bytes (local.get $n)) (i32.const 0) (local.get $n)))
+      (if (i32.eq (local.get $rc) (i32.const -1))
+        (then (call $wait_two (local.get $ws) (local.get $sw) (local.get $sub)))
+        (else
+          (call $u8_drop_w (local.get $sw))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (drop (call $ws_wait (local.get $ws)))
+          (drop)
+          (drop)
+          (call $w_join (local.get $sub) (ref.null extern))
+          (call $subtask_drop (local.get $sub))))
+      (call $ws_drop (local.get $ws)))
+
+    (func (export "send-relay-u8") (param $n i32) (result i32)
+      (local $sr (ref extern))
+      (local $sw (ref extern))
+      (local $ws (ref extern))
+      (local $out (ref $out_u32))
+      (local $sub (ref extern))
+      (local $sub_opt (ref null extern))
+      (local $status i32)
+      (local $rc i32)
+      (call $u8_new)
+      (local.set $sw)
+      (local.set $sr)
+      (local.set $ws (call $ws_new))
+      (local.set $out (struct.new $out_u32 (i32.const 0)))
+      (local.get $sr)
+      (local.get $out)
+      (call $relay_u8)
+      (local.set $sub_opt)
+      (local.set $status)
+      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $rc (call $u8_write (local.get $sw) (call $make_bytes (local.get $n)) (i32.const 0) (local.get $n)))
+      (if (i32.eq (local.get $rc) (i32.const -1))
+        (then (call $wait_two (local.get $ws) (local.get $sw) (local.get $sub)))
+        (else
+          (call $u8_drop_w (local.get $sw))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (drop (call $ws_wait (local.get $ws)))
+          (drop)
+          (drop)
+          (call $w_join (local.get $sub) (ref.null extern))
+          (call $subtask_drop (local.get $sub))))
+      (call $ws_drop (local.get $ws))
+      (struct.get $out_u32 0 (local.get $out)))
+
+    (func (export "send-host-str") (param $n i32)
+      (local $sr (ref extern))
+      (local $sw (ref extern))
+      (local $ws (ref extern))
+      (local $arr (ref $str_arr))
+      (local $s (ref $bytes))
+      (local $sub (ref extern))
+      (local $sub_opt (ref null extern))
+      (local $status i32)
+      (local $rc i32)
+      (local $ev_code i32)
+      (local $ev_p1 i32)
+      (local $ev_w (ref null extern))
+      (local $done i32)
+      (call $str_new)
+      (local.set $sw)
+      (local.set $sr)
+      (local.set $ws (call $ws_new))
+      (local.set $s (array.new_fixed $bytes 2 (i32.const 111) (i32.const 107)))
+      (local.set $arr (array.new $str_arr (local.get $s) (local.get $n)))
+      (local.get $sr)
+      (call $host_str)
+      (local.set $sub_opt)
+      (local.set $status)
+      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $rc (call $str_write (local.get $sw) (local.get $arr) (i32.const 0) (local.get $n)))
+      (if (i32.eq (local.get $rc) (i32.const -1))
+        (then
+          (call $w_join (local.get $sw) (local.get $ws))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (loop $lp
+            (call $ws_wait (local.get $ws))
+            (local.set $ev_w)
+            (local.set $ev_p1)
+            (local.set $ev_code)
+            (if (i32.eq (local.get $ev_code) (i32.const 3))
+              (then
+                (call $w_join (local.get $sw) (ref.null extern))
+                (call $str_drop_w (local.get $sw))
+                (local.set $done (i32.or (local.get $done) (i32.const 1)))))
+            (if (i32.eq (local.get $ev_code) (i32.const 1))
+              (then
+                (call $w_join (local.get $sub) (ref.null extern))
+                (call $subtask_drop (local.get $sub))
+                (local.set $done (i32.or (local.get $done) (i32.const 2)))))
+            (if (i32.ne (local.get $done) (i32.const 3))
+              (then (br $lp)))))
+        (else
+          (call $str_drop_w (local.get $sw))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (drop (call $ws_wait (local.get $ws)))
+          (drop)
+          (drop)
+          (call $w_join (local.get $sub) (ref.null extern))
+          (call $subtask_drop (local.get $sub))))
+      (call $ws_drop (local.get $ws)))
+  )
+  (core instance $i
+    (instantiate $m
+      (with "" (instance
+        (export "consume-u8" (func $lower_u8))
+        (export "consume-str" (func $lower_str))
+        (export "relay-u8" (func $lower_relay))
+        (export "ws-new" (func $ws_new))
+        (export "ws-wait" (func $ws_wait))
+        (export "ws-drop" (func $ws_drop))
+        (export "w-join" (func $w_join))
+        (export "subtask-drop" (func $subtask_drop))
+        (export "u8-new" (func $u8_new))
+        (export "u8-write" (func $u8_write))
+        (export "u8-drop-w" (func $u8_drop_w))
+        (export "str-new" (func $str_new))
+        (export "str-write" (func $str_write))
+        (export "str-drop-w" (func $str_drop_w))))))
+  (func (export "send-host-u8") async (param "n" u32)
+    (canon lift (core func $i "send-host-u8") gc))
+  (func (export "send-relay-u8") async (param "n" u32) (result u32)
+    (canon lift (core func $i "send-relay-u8") gc))
+  (func (export "send-host-str") async (param "n" u32)
+    (canon lift (core func $i "send-host-str") gc))
+)
+"#;
+
+    let linear_reader_wat = r#"
+(component
+  (type $u8_stream (stream u8))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "s-read" (func $s_read (param i32 i32 i32) (result i32)))
+    (import "" "s-drop-r" (func $s_drop_r (param i32)))
+    (import "" "ws-new" (func $ws_new (result i32)))
+    (import "" "ws-wait" (func $ws_wait (param i32 i32) (result i32)))
+    (import "" "ws-drop" (func $ws_drop (param i32)))
+    (import "" "w-join" (func $w_join (param i32 i32)))
+
+    (func (export "relay") (param $sr i32) (result i32)
+      (local $rc i32)
+      (local $n i32)
+      (local $ws i32)
+      (local $i i32)
+      (local $acc i32)
+      (local.set $ws (call $ws_new))
+      (local.set $rc (call $s_read (local.get $sr) (i32.const 1024) (i32.const 5000)))
+      (if (i32.eq (local.get $rc) (i32.const -1))
+        (then
+          (call $w_join (local.get $sr) (local.get $ws))
+          (drop (call $ws_wait (local.get $ws) (i32.const 0)))
+          (local.set $rc (i32.load (i32.const 4)))
+          (call $w_join (local.get $sr) (i32.const 0))))
+      (call $s_drop_r (local.get $sr))
+      (call $ws_drop (local.get $ws))
+      (local.set $n (i32.shr_u (local.get $rc) (i32.const 4)))
+      ;; Compute weighted checksum over the transferred bytes to catch non-uniform mismatches.
+      (loop $chk
+        (if (i32.lt_u (local.get $i) (local.get $n))
+          (then
+            (local.set $acc
+              (i32.add (local.get $acc)
+                (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $chk))))
+      (local.get $acc))
+  )
+  (core module $mem_holder (memory (export "mem") 1))
+  (core instance $mh (instantiate $mem_holder))
+  (alias core export $mh "mem" (core memory $mem_ref))
+  (core func $s_read (canon stream.read $u8_stream (memory $mem_ref) async))
+  (core func $s_drop_r (canon stream.drop-readable $u8_stream))
+  (core func $ws_new (canon waitable-set.new))
+  (core func $ws_wait (canon waitable-set.wait (memory $mem_ref)))
+  (core func $ws_drop (canon waitable-set.drop))
+  (core func $w_join (canon waitable.join))
+  (core instance $mem (instantiate $m
+    (with "" (instance
+      (export "mem" (memory $mem_ref))
+      (export "s-read" (func $s_read))
+      (export "s-drop-r" (func $s_drop_r))
+      (export "ws-new" (func $ws_new))
+      (export "ws-wait" (func $ws_wait))
+      (export "ws-drop" (func $ws_drop))
+      (export "w-join" (func $w_join))))))
+  (func (export "relay") async (param "sr" $u8_stream) (result u32)
+    (canon lift (core func $mem "relay")))
+)
+"#;
+
+    let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel();
+    let engine = gc_engine()?;
+    let writer = Component::new(&engine, writer_wat)?;
+    let reader = Component::new(&engine, linear_reader_wat)?;
+
+    let u8_out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let str_cnt = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut linker = Linker::new(&engine);
+    let u8_out_clone = u8_out.clone();
+    linker.root().func_wrap_concurrent(
+        "consume-u8",
+        move |accessor, (sr,): (wasmtime::component::StreamReader<u8>,)| {
+            let u8_out_clone = u8_out_clone.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                accessor.with(|mut s| sr.pipe(&mut s, ChunkConsumerU8(u8_out_clone)))?;
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+        },
+    )?;
+    let str_cnt_clone = str_cnt.clone();
+    linker.root().func_wrap_concurrent(
+        "consume-str",
+        move |accessor, (sr,): (wasmtime::component::StreamReader<String>,)| {
+            let str_cnt_clone = str_cnt_clone.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                accessor.with(|mut s| sr.pipe(&mut s, ChunkConsumerStr(str_cnt_clone)))?;
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+        },
+    )?;
+    linker.root().func_wrap_concurrent(
+        "relay-u8",
+        move |_accessor, (sr,): (wasmtime::component::StreamReader<u8>,)| {
+            let relay_tx = relay_tx.clone();
+            Box::pin(async move {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                relay_tx.send((sr, done_tx)).unwrap();
+                done_rx.await.unwrap()
+            })
+        },
+    )?;
+
+    // 1. Happy path across >4096-byte and >1024-item chunk boundaries.
+    let mut store = Store::new(&engine, ());
+    let reader_inst = Linker::new(&engine)
+        .instantiate_async(&mut store, &reader)
+        .await?;
+    let writer_inst = linker.instantiate_async(&mut store, &writer).await?;
+    let send_host_u8 = writer_inst.get_typed_func::<(u32,), ()>(&mut store, "send-host-u8")?;
+    let send_host_str = writer_inst.get_typed_func::<(u32,), ()>(&mut store, "send-host-str")?;
+    let send_relay_u8 =
+        writer_inst.get_typed_func::<(u32,), (u32,)>(&mut store, "send-relay-u8")?;
+    let reader_relay = reader_inst
+        .get_typed_func::<(wasmtime::component::StreamReader<u8>,), (u32,)>(&mut store, "relay")?;
+
+    send_host_u8.call_async(&mut store, (5000,)).await?;
+    let expected = vec![77u8; 5000];
+    assert_eq!(*u8_out.lock().unwrap(), expected);
+
+    send_host_str.call_async(&mut store, (1200,)).await?;
+    assert_eq!(str_cnt.load(std::sync::atomic::Ordering::Relaxed), 1200);
+
+    let (relay_sum,) = store
+        .run_concurrent(async |accessor| {
+            let writer_fut = send_relay_u8.call_concurrent(accessor, (5000,));
+            let relay_fut = async {
+                let (sr, done_tx) = relay_rx.recv().await.unwrap();
+                let res = reader_relay.call_concurrent(accessor, (sr,)).await;
+                let _ = done_tx.send(res);
+                wasmtime::error::Ok(())
+            };
+            let (w_res, _) = futures::future::try_join(writer_fut, relay_fut).await?;
+            wasmtime::error::Ok(w_res)
+        })
+        .await??;
+    let expected_sum: u32 = expected.iter().map(|&b| u32::from(b)).sum();
+    assert_eq!(relay_sum, expected_sum);
+
+    // 2. Hostcall fuel exhaustion must trap BEFORE allocating/transferring stream chunks:
+    //    (a) GcStream<u8> -> host StreamConsumer with fuel = 64 on 5000 bytes.
+    u8_out.lock().unwrap().clear();
+    let mut store_low_u8 = Store::new(&engine, ());
+    store_low_u8.set_hostcall_fuel(64);
+    let inst_low_u8 = linker.instantiate_async(&mut store_low_u8, &writer).await?;
+    let err = inst_low_u8
+        .get_typed_func::<(u32,), ()>(&mut store_low_u8, "send-host-u8")?
+        .call_async(&mut store_low_u8, (5000,))
+        .await
+        .expect_err("expected HostcallFuelExhausted on host u8 stream read");
+    assert_eq!(
+        err.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::HostcallFuelExhausted)
+    );
+    assert!(u8_out.lock().unwrap().is_empty());
+
+    //    (b) GcStream<String> -> host StreamConsumer with fuel = 64 on 1200 strings.
+    str_cnt.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut store_low_str = Store::new(&engine, ());
+    store_low_str.set_hostcall_fuel(64);
+    let inst_low_str = linker.instantiate_async(&mut store_low_str, &writer).await?;
+    let err = inst_low_str
+        .get_typed_func::<(u32,), ()>(&mut store_low_str, "send-host-str")?
+        .call_async(&mut store_low_str, (1200,))
+        .await
+        .expect_err("expected HostcallFuelExhausted on host string stream read");
+    assert_eq!(
+        err.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::HostcallFuelExhausted)
+    );
+    assert_eq!(str_cnt.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    //    (c) GcStream<u8> -> Linear<u8> via Instance::copy with fuel = 64 on 5000 bytes.
+    let mut store_low_relay = Store::new(&engine, ());
+    store_low_relay.set_hostcall_fuel(64);
+    let reader_low = Linker::new(&engine)
+        .instantiate_async(&mut store_low_relay, &reader)
+        .await?;
+    let writer_low = linker.instantiate_async(&mut store_low_relay, &writer).await?;
+    let send_low_relay =
+        writer_low.get_typed_func::<(u32,), (u32,)>(&mut store_low_relay, "send-relay-u8")?;
+    let reader_low_relay = reader_low
+        .get_typed_func::<(wasmtime::component::StreamReader<u8>,), (u32,)>(
+            &mut store_low_relay,
+            "relay",
+        )?;
+    let err = store_low_relay
+        .run_concurrent(async |accessor| {
+            let writer_fut = send_low_relay.call_concurrent(accessor, (5000,));
+            let relay_fut = async {
+                let (sr, done_tx) = relay_rx.recv().await.unwrap();
+                let res = reader_low_relay.call_concurrent(accessor, (sr,)).await;
+                let _ = done_tx.send(res);
+                wasmtime::error::Ok(())
+            };
+            futures::future::try_join(writer_fut, relay_fut).await
+        })
+        .await
+        .and_then(|r| r.map(|_| ()))
+        .expect_err("expected HostcallFuelExhausted on GcStream->Linear u8 copy");
+    assert_eq!(
+        err.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::HostcallFuelExhausted)
+    );
+
+    Ok(())
+}

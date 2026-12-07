@@ -606,8 +606,7 @@ impl Func {
         if cx.is_gc() {
             #[cfg(feature = "gc")]
             {
-                let tys = params_ty.types.try_clone()?;
-                return Val::lower_gc_params(cx, &tys, params, dst);
+                return Val::lower_gc_params(cx, params_ty, params, dst);
             }
             #[cfg(not(feature = "gc"))]
             bail!("GC canonical ABI requires the `gc` crate feature");
@@ -656,10 +655,10 @@ impl Func {
         if cx.is_gc() {
             #[cfg(feature = "gc")]
             {
-                let core_results: Vec<_> = cx.core_gc_result_types().to_vec();
-                let tys = results_ty.types.try_clone()?;
-                let vals = if gc_flat_count_list(cx.types, &tys, max_flat).is_some() {
-                    Val::lift_gc_slice(cx, &tys, &core_results, &src[..core_results.len()])?
+                let core_results = cx.core_gc_result_types();
+                let tys = &results_ty.types;
+                let vals = if results_ty.gc_flat_count(max_flat).is_some() {
+                    Val::lift_gc_slice(cx, tys, core_results, &src[..core_results.len()])?
                 } else {
                     ensure!(
                         tys.len() == 1 && core_results.len() == 1,

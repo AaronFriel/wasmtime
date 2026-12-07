@@ -2,8 +2,7 @@ use crate::component::Instance;
 #[cfg_attr(not(feature = "gc"), allow(unused_imports))]
 use crate::component::func::{
     Func, GcLiftStorage, GcLowerContext, GcLowered, LiftContext, LowerContext,
-    MAX_FLAT_GC_RESULTS, gc_flat_count_list, gc_next_core_ty, is_gc_overflow_params,
-    is_legacy_boxed_products,
+    MAX_FLAT_GC_RESULTS, gc_next_core_ty,
 };
 #[cfg(feature = "gc")]
 use crate::component::func::{
@@ -394,28 +393,20 @@ where
         Return::linear_lift_from_memory(cx, ty, bytes)
     }
 
-    pub(crate) fn gc_lower_args<T: 'static>(
-        cx: &mut LowerContext<T>,
+    pub(crate) fn gc_lower_args<'a, T: 'static>(
+        cx: &mut LowerContext<'a, T>,
         ty: InterfaceType,
         dst: &mut [MaybeUninit<ValRaw>],
         params: &Params,
     ) -> Result<()> {
         #[cfg(feature = "gc")]
         {
-            let core_params: Vec<WasmValType> = cx.core_func_type().params().to_vec();
-            let param_tys = match ty {
-                InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+            let core_params = cx.core_func_type().params();
+            let params_ty = match ty {
+                InterfaceType::Tuple(i) => &cx.types[i],
                 _ => bad_type_info(),
             };
-            let is_overflow = is_gc_overflow_params(
-                cx.types,
-                cx.engine(),
-                &param_tys,
-                &core_params,
-                MAX_FLAT_PARAMS,
-            );
-            let boxed_products =
-                !is_overflow && is_legacy_boxed_products(cx.types, cx.engine(), &param_tys, &core_params);
+            let is_overflow = params_ty.gc_flat_count(MAX_FLAT_PARAMS).is_none();
             return GcLowerContext::run_with_lower_context(
                 cx,
                 |gcx| {
@@ -424,13 +415,7 @@ where
                         Ok(vec![params.gc_lower_storage(gcx, ty, &target)?])
                     } else {
                         let mut out = Vec::with_capacity(core_params.len());
-                        params.gc_lower_named_list(
-                            gcx,
-                            ty,
-                            &core_params,
-                            boxed_products,
-                            &mut out,
-                        )?;
+                        params.gc_lower_named_list(gcx, ty, core_params, false, &mut out)?;
                         Ok(out)
                     }
                 },
@@ -444,27 +429,24 @@ where
         }
     }
 
-    pub(crate) fn gc_lift_results(
-        cx: &mut LiftContext<'_>,
+    pub(crate) fn gc_lift_results<'a>(
+        cx: &mut LiftContext<'a>,
         ty: InterfaceType,
         src: &[ValRaw],
     ) -> Result<Return> {
         #[cfg(feature = "gc")]
         {
-            let core_results: Vec<WasmValType> = cx.core_gc_result_types().to_vec();
-            let result_tys = match ty {
-                InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+            let core_results = cx.core_gc_result_types();
+            let results_ty = match ty {
+                InterfaceType::Tuple(i) => &cx.types[i],
                 _ => bad_type_info(),
             };
-            let is_overflow =
-                gc_flat_count_list(cx.types, &result_tys, MAX_FLAT_GC_RESULTS).is_none();
-            let boxed_products = is_overflow
-                || is_legacy_boxed_products(cx.types, cx.engine(), &result_tys, &core_results);
+            let is_overflow = results_ty.gc_flat_count(MAX_FLAT_GC_RESULTS).is_none();
             return Return::gc_lift_named_list(
                 cx,
                 ty,
-                &core_results,
-                boxed_products,
+                core_results,
+                is_overflow,
                 &src[..core_results.len()],
             );
         }
@@ -778,7 +760,6 @@ pub unsafe trait Lower: ComponentType {
         cx: &mut GcLowerContext<'_, '_, T>,
         ty: InterfaceType,
         core_tys: &mut core::slice::Iter<'_, WasmValType>,
-        _boxed_products: bool,
         out: &mut Vec<GcLowered>,
     ) -> Result<()> {
         let core_ty = *gc_next_core_ty(core_tys)?;
@@ -793,7 +774,7 @@ pub unsafe trait Lower: ComponentType {
         _cx: &mut GcLowerContext<'_, '_, T>,
         _ty: InterfaceType,
         _core_tys: &[WasmValType],
-        _boxed_products: bool,
+        _is_overflow_single: bool,
         _out: &mut Vec<GcLowered>,
     ) -> Result<()> {
         unreachable!("gc_lower_named_list only implemented for tuples")
@@ -949,7 +930,6 @@ pub unsafe trait Lift: Sized + ComponentType {
         ty: InterfaceType,
         core_tys: &mut core::slice::Iter<'_, WasmValType>,
         src: &mut core::slice::Iter<'_, ValRaw>,
-        _boxed_products: bool,
     ) -> Result<Self> {
         let core_ty = gc_next_core_ty(core_tys)?;
         let raw = *src
@@ -964,7 +944,7 @@ pub unsafe trait Lift: Sized + ComponentType {
         _cx: &mut LiftContext<'_>,
         _ty: InterfaceType,
         _core_tys: &[WasmValType],
-        _boxed_products: bool,
+        _is_overflow_single: bool,
         _src: &[ValRaw],
     ) -> Result<Self> {
         unreachable!("gc_lift_named_list only implemented for tuples")
@@ -1106,10 +1086,9 @@ macro_rules! forward_lowers {
                 cx: &mut GcLowerContext<'_, '_, U>,
                 ty: InterfaceType,
                 core_tys: &mut core::slice::Iter<'_, WasmValType>,
-                boxed_products: bool,
                 out: &mut Vec<GcLowered>,
             ) -> Result<()> {
-                <$b as Lower>::gc_lower_flat(self, cx, ty, core_tys, boxed_products, out)
+                <$b as Lower>::gc_lower_flat(self, cx, ty, core_tys, out)
             }
 
             fn gc_lower_storage<U: 'static>(
@@ -3674,16 +3653,9 @@ macro_rules! impl_component_ty_for_tuples {
                 &self,
                 cx: &mut GcLowerContext<'_, '_, U>,
                 ty: InterfaceType,
-                core_tys: &mut core::slice::Iter<'_, WasmValType>,
-                boxed_products: bool,
-                out: &mut Vec<GcLowered>,
+                _core_tys: &mut core::slice::Iter<'_, WasmValType>,
+                _out: &mut Vec<GcLowered>,
             ) -> Result<()> {
-                if boxed_products {
-                    let core_ty = *gc_next_core_ty(core_tys)?;
-                    let target = WasmStorageType::Val(core_ty);
-                    out.push(self.gc_lower_storage(cx, ty, &target)?);
-                    return Ok(());
-                }
                 let types = match ty {
                     InterfaceType::Tuple(t) => &cx.types[t].types,
                     _ => bad_type_info(),
@@ -3692,7 +3664,7 @@ macro_rules! impl_component_ty_for_tuples {
                 let mut _types = types.iter();
                 $(
                     let ty = *_types.next().unwrap_or_else(bad_type_info);
-                    $t.gc_lower_flat(cx, ty, core_tys, false, out)?;
+                    $t.gc_lower_flat(cx, ty, _core_tys, _out)?;
                 )*
                 Ok(())
             }
@@ -3702,7 +3674,7 @@ macro_rules! impl_component_ty_for_tuples {
                 cx: &mut GcLowerContext<'_, '_, U>,
                 ty: InterfaceType,
                 core_tys: &[WasmValType],
-                _boxed_products: bool,
+                is_overflow_single: bool,
                 _out: &mut Vec<GcLowered>,
             ) -> Result<()> {
                 let types = match ty {
@@ -3711,10 +3683,23 @@ macro_rules! impl_component_ty_for_tuples {
                 };
                 let ($($t,)*) = self;
                 let mut _types = types.iter();
+                if is_overflow_single {
+                    let arity = 0usize $(+ { let _ = stringify!($t); 1 })*;
+                    ensure!(
+                        arity == 1 && types.len() == 1 && core_tys.len() == 1,
+                        "GC overflow result must be a single value"
+                    );
+                    let _target = WasmStorageType::Val(core_tys[0]);
+                    $(
+                        let ty = *_types.next().unwrap_or_else(bad_type_info);
+                        _out.push($t.gc_lower_storage(cx, ty, &_target)?);
+                    )*
+                    return Ok(());
+                }
                 let mut _core = core_tys.iter();
                 $(
                     let ty = *_types.next().unwrap_or_else(bad_type_info);
-                    $t.gc_lower_flat(cx, ty, &mut _core, _boxed_products, _out)?;
+                    $t.gc_lower_flat(cx, ty, &mut _core, _out)?;
                 )*
                 ensure!(
                     _core.next().is_none(),
@@ -3787,18 +3772,9 @@ macro_rules! impl_component_ty_for_tuples {
             fn gc_lift_flat(
                 cx: &mut LiftContext<'_>,
                 ty: InterfaceType,
-                core_tys: &mut core::slice::Iter<'_, WasmValType>,
-                src: &mut core::slice::Iter<'_, ValRaw>,
-                boxed_products: bool,
+                _core_tys: &mut core::slice::Iter<'_, WasmValType>,
+                _src: &mut core::slice::Iter<'_, ValRaw>,
             ) -> Result<Self> {
-                if boxed_products {
-                    let core_ty = gc_next_core_ty(core_tys)?;
-                    let raw = *src
-                        .next()
-                        .ok_or_else(|| format_err!("missing ValRaw during GC tuple lift"))?;
-                    let storage = GcLiftStorage::from_flat_raw(core_ty, raw)?;
-                    return Self::gc_lift_storage(cx, ty, storage);
-                }
                 let types = match ty {
                     InterfaceType::Tuple(t) => &cx.types[t].types,
                     _ => bad_type_info(),
@@ -3808,9 +3784,8 @@ macro_rules! impl_component_ty_for_tuples {
                     $t::gc_lift_flat(
                         cx,
                         *_types.next().unwrap_or_else(bad_type_info),
-                        core_tys,
-                        src,
-                        false,
+                        _core_tys,
+                        _src,
                     )?,
                 )*))
             }
@@ -3819,7 +3794,7 @@ macro_rules! impl_component_ty_for_tuples {
                 cx: &mut LiftContext<'_>,
                 ty: InterfaceType,
                 core_tys: &[WasmValType],
-                _boxed_products: bool,
+                is_overflow_single: bool,
                 src: &[ValRaw],
             ) -> Result<Self> {
                 let types = match ty {
@@ -3829,13 +3804,32 @@ macro_rules! impl_component_ty_for_tuples {
                 let mut _types = types.iter();
                 let mut _core = core_tys.iter();
                 let mut _src = src.iter();
+                if is_overflow_single {
+                    let arity = 0usize $(+ { let _ = stringify!($t); 1 })*;
+                    ensure!(
+                        arity == 1 && types.len() == 1 && core_tys.len() == 1,
+                        "GC overflow result must be a single value"
+                    );
+                    let _ct = gc_next_core_ty(&mut _core)?;
+                    let _raw = *_src
+                        .next()
+                        .ok_or_else(|| format_err!("missing ValRaw during GC overflow result lift"))?;
+                    let _storage = GcLiftStorage::from_flat_raw(_ct, _raw)?;
+                    let mut _storage_opt = Some(_storage);
+                    return Ok(($(
+                        $t::gc_lift_storage(
+                            cx,
+                            *_types.next().unwrap_or_else(bad_type_info),
+                            _storage_opt.take().unwrap(),
+                        )?,
+                    )*));
+                }
                 let res = ($(
                     $t::gc_lift_flat(
                         cx,
                         *_types.next().unwrap_or_else(bad_type_info),
                         &mut _core,
                         &mut _src,
-                        _boxed_products,
                     )?,
                 )*);
                 ensure!(

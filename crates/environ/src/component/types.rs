@@ -1184,6 +1184,19 @@ pub struct TypeTuple {
     pub types: TryVec<InterfaceType>,
     /// Byte information about this type in the canonical ABI.
     pub abi: CanonicalAbiInfo,
+    /// Precomputed `#773` flat GC core value count when `<= MAX_FLAT_GC_RESULTS` (16),
+    /// or `None` when it overflows.
+    pub gc_flat_count: Option<u8>,
+}
+
+impl TypeTuple {
+    /// Returns the precomputed `#773` flat GC core value count if it is at most `max`.
+    #[inline]
+    pub fn gc_flat_count(&self, max: usize) -> Option<usize> {
+        self.gc_flat_count
+            .map(usize::from)
+            .filter(|&n| n <= max)
+    }
 }
 
 impl TryClone for TypeTuple {
@@ -1191,6 +1204,7 @@ impl TryClone for TypeTuple {
         Ok(TypeTuple {
             types: self.types.try_clone()?,
             abi: self.abi.clone(),
+            gc_flat_count: self.gc_flat_count,
         })
     }
 }

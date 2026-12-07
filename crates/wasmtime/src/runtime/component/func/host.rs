@@ -8,7 +8,6 @@ use crate::component::func::root_gc_async_result_struct;
 #[cfg_attr(not(feature = "gc"), allow(unused_imports))]
 use crate::component::func::{
     GcLiftStorage, GcLowerContext, LiftContext, LowerContext, MAX_FLAT_GC_RESULTS,
-    gc_flat_count_list, is_gc_overflow_params, is_legacy_boxed_products,
 };
 use crate::component::matching::InstanceType;
 use crate::component::storage::{slice_to_storage, slice_to_storage_mut};
@@ -362,12 +361,16 @@ where
 
     /// Performs the lifting operation to convert arguments from the canonical
     /// ABI in wasm memory/arguments into their Rust representation.
-    fn lift_params(cx: &mut LiftContext<'_>, ty: TypeFuncIndex, source: Source<'_>) -> Result<P>;
+    fn lift_params<'a>(
+        cx: &mut LiftContext<'a>,
+        ty: TypeFuncIndex,
+        source: Source<'_>,
+    ) -> Result<P>;
 
     /// Performs the lowering operation to convert the result from its Rust
     /// representation to the canonical ABI representation.
-    fn lower_result(
-        cx: &mut LowerContext<'_, T>,
+    fn lower_result<'a>(
+        cx: &mut LowerContext<'a, T>,
         ty: TypeFuncIndex,
         result: R,
         dst: Destination<'_>,
@@ -639,13 +642,7 @@ where
             #[cfg(feature = "gc")]
             {
                 let core_params = gc_lift_core_params(lift, ty);
-                let is_overflow = is_gc_overflow_params(
-                    lift.types,
-                    lift.engine(),
-                    &param_tys.types,
-                    core_params,
-                    max_flat_params,
-                );
+                let is_overflow = param_tys.gc_flat_count(max_flat_params).is_none();
                 if is_overflow {
                     let raw = unsafe { storage[0].assume_init_ref() };
                     let params = Self::lift_params(lift, ty, Source::GcOverflow(raw))?;
@@ -768,7 +765,7 @@ where
         (self.0)(store, params)
     }
 
-    fn lift_params(cx: &mut LiftContext<'_>, ty: TypeFuncIndex, src: Source<'_>) -> Result<P> {
+    fn lift_params<'a>(cx: &mut LiftContext<'a>, ty: TypeFuncIndex, src: Source<'_>) -> Result<P> {
         #[cfg_attr(not(feature = "gc"), allow(unused_variables))]
         let func_ty = ty;
         let ty = InterfaceType::Tuple(cx.types[ty].params);
@@ -776,14 +773,8 @@ where
             Source::Flat(storage) if cx.is_gc() => {
                 #[cfg(feature = "gc")]
                 {
-                    let core_params = gc_lift_core_params(cx, func_ty).to_vec();
-                    let param_tys = match ty {
-                        InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
-                        _ => unreachable!(),
-                    };
-                    let boxed_products =
-                        is_legacy_boxed_products(cx.types, cx.engine(), &param_tys, &core_params);
-                    P::gc_lift_named_list(cx, ty, &core_params, boxed_products, storage)
+                    let core_params = gc_lift_core_params(cx, func_ty);
+                    P::gc_lift_named_list(cx, ty, core_params, false, storage)
                 }
                 #[cfg(not(feature = "gc"))]
                 {
@@ -809,8 +800,8 @@ where
         }
     }
 
-    fn lower_result(
-        cx: &mut LowerContext<'_, T>,
+    fn lower_result<'a>(
+        cx: &mut LowerContext<'a, T>,
         ty: TypeFuncIndex,
         ret: R,
         dst: Destination<'_>,
@@ -828,20 +819,14 @@ where
             Destination::Memory(ptr) => ret.linear_lower_to_memory(cx, ty, ptr),
             #[cfg(feature = "gc")]
             Destination::Gc(storage) => {
-                let core_results = cx.core_func_type().results().to_vec();
-                let result_tys = match ty {
-                    InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
-                    _ => unreachable!(),
-                };
-                let is_overflow =
-                    gc_flat_count_list(cx.types, &result_tys, MAX_FLAT_GC_RESULTS).is_none();
-                let boxed_products = is_overflow
-                    || is_legacy_boxed_products(cx.types, cx.engine(), &result_tys, &core_results);
+                let core_results = cx.core_func_type().results();
+                let results_ty = &cx.types[fty.results];
+                let is_overflow = results_ty.gc_flat_count(MAX_FLAT_GC_RESULTS).is_none();
                 GcLowerContext::run_with_lower_context(
                     cx,
                     |gcx| {
                         let mut out = Vec::with_capacity(core_results.len());
-                        ret.gc_lower_named_list(gcx, ty, &core_results, boxed_products, &mut out)?;
+                        ret.gc_lower_named_list(gcx, ty, core_results, is_overflow, &mut out)?;
                         Ok(out)
                     },
                     storage,
@@ -921,18 +906,18 @@ where
         (self.0)(store, ty, params, offset)
     }
 
-    fn lift_params(
-        cx: &mut LiftContext<'_>,
+    fn lift_params<'a>(
+        cx: &mut LiftContext<'a>,
         ty: TypeFuncIndex,
         src: Source<'_>,
     ) -> Result<(ComponentFunc, Vec<Val>)> {
-        let param_tys = cx.types[cx.types[ty].params].types.try_clone()?;
+        let param_tys = &cx.types[cx.types[ty].params].types;
         let params = match src {
             Source::Flat(storage) if cx.is_gc() => {
                 #[cfg(feature = "gc")]
                 {
-                    let core_params = gc_lift_core_params(cx, ty).to_vec();
-                    Val::lift_gc_slice(cx, &param_tys, &core_params, storage)?
+                    let core_params = gc_lift_core_params(cx, ty);
+                    Val::lift_gc_slice(cx, param_tys, core_params, storage)?
                 }
                 #[cfg(not(feature = "gc"))]
                 {
@@ -978,15 +963,16 @@ where
         Ok((ComponentFunc::from(ty, &cx.instance_type()), params))
     }
 
-    fn lower_result(
-        cx: &mut LowerContext<'_, T>,
+    fn lower_result<'a>(
+        cx: &mut LowerContext<'a, T>,
         ty: TypeFuncIndex,
         result_vals: Vec<Val>,
         dst: Destination<'_>,
     ) -> Result<()> {
         let fty = &cx.types[ty];
         let param_tys_len = cx.types[fty.params].types.len();
-        let result_tys = cx.types[fty.results].types.try_clone()?;
+        let results_ty = &cx.types[fty.results];
+        let result_tys = &results_ty.types;
         let result_vals = &result_vals[param_tys_len..];
         match dst {
             Destination::Flat(storage) => {
@@ -1004,8 +990,7 @@ where
             }
             #[cfg(feature = "gc")]
             Destination::Gc(storage) => {
-                let core_results = cx.core_func_type().results().to_vec();
-                Val::lower_gc_results(cx, &result_tys, result_vals, &core_results, storage)?;
+                Val::lower_gc_results(cx, results_ty, result_vals, storage)?;
             }
             #[cfg(all(feature = "component-model-async", feature = "gc"))]
             Destination::GcAsyncResult(out_struct) => {
@@ -1029,7 +1014,7 @@ where
 
 #[cfg(feature = "gc")]
 fn gc_lift_core_params<'a>(
-    lift: &'a LiftContext<'_>,
+    lift: &LiftContext<'a>,
     ty: TypeFuncIndex,
 ) -> &'a [wasmtime_environ::WasmValType] {
     let core_params = lift.core_func_type().params();

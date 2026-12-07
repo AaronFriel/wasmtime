@@ -52,6 +52,8 @@ pub struct LowerContext<'a, T: 'static> {
 
     /// Whether to allow `options.realloc` to be used when lowering.
     allow_realloc: bool,
+
+    canonical_options: &'a CanonicalOptions,
 }
 
 #[doc(hidden)]
@@ -75,6 +77,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             types: component.types(),
             instance,
             allow_realloc: true,
+            canonical_options: &component.env_component().options[options],
         }
     }
 
@@ -99,6 +102,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             types: component.types(),
             instance,
             allow_realloc: false,
+            canonical_options: &component.env_component().options[options],
         }
     }
 
@@ -118,8 +122,8 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     }
 
     /// Returns the canonical options that are being used during lowering.
-    pub fn options(&self) -> &CanonicalOptions {
-        &self.instance().component().env_component().options[self.options]
+    pub fn options(&self) -> &'a CanonicalOptions {
+        self.canonical_options
     }
 
     /// Returns the `OptionsIndex` being used during lowering.
@@ -145,7 +149,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// Returns the core Wasm function type for the current canonical options.
     #[inline]
     #[cfg_attr(not(feature = "gc"), allow(dead_code))]
-    pub(crate) fn core_func_type(&self) -> &WasmFuncType {
+    pub(crate) fn core_func_type(&self) -> &'a WasmFuncType {
         self.types.module_types()[self.options().core_type]
             .composite_type
             .inner
@@ -441,6 +445,8 @@ pub struct LiftContext<'a> {
     /// This is decremented for strings/lists, for example, to cap the size of
     /// data the host allocates on behalf of the guest.
     hostcall_fuel: usize,
+
+    canonical_options: &'a CanonicalOptions,
 }
 
 #[doc(hidden)]
@@ -477,6 +483,7 @@ impl<'a> LiftContext<'a> {
             store.lift_context_parts(instance_handle);
         let (component, instance) = instance.component_and_self();
         let engine = component.engine();
+        let canonical_options = &component.env_component().options[options];
 
         Ok(LiftContext {
             store_id,
@@ -494,12 +501,13 @@ impl<'a> LiftContext<'a> {
             handle_counter,
             host_resource_data,
             hostcall_fuel,
+            canonical_options,
         })
     }
 
     /// Returns the canonical options that are being used during lifting.
-    pub fn options(&self) -> &CanonicalOptions {
-        &self.instance.component().env_component().options[self.options]
+    pub fn options(&self) -> &'a CanonicalOptions {
+        self.canonical_options
     }
 
     /// Returns the `OptionsIndex` being used during lifting.
@@ -531,7 +539,7 @@ impl<'a> LiftContext<'a> {
     /// Returns the core Wasm function type for the current canonical options.
     #[inline]
     #[cfg_attr(not(feature = "gc"), allow(dead_code))]
-    pub(crate) fn core_func_type(&self) -> &WasmFuncType {
+    pub(crate) fn core_func_type(&self) -> &'a WasmFuncType {
         self.types.module_types()[self.options().core_type]
             .composite_type
             .inner
@@ -549,7 +557,7 @@ impl<'a> LiftContext<'a> {
 
     #[inline]
     #[cfg_attr(not(feature = "gc"), allow(dead_code))]
-    pub(crate) fn core_gc_result_types(&self) -> &[wasmtime_environ::WasmValType] {
+    pub(crate) fn core_gc_result_types(&self) -> &'a [wasmtime_environ::WasmValType] {
         let ft = self.core_func_type();
         if self.use_params_as_gc_results {
             ft.params()
@@ -689,6 +697,26 @@ impl<'a> LiftContext<'a> {
     #[inline]
     pub fn validate_scope_exit(&mut self) -> Result<()> {
         self.resource_tables().validate_scope_exit()
+    }
+
+    /// Returns remaining hostcall fuel for this context.
+    #[inline]
+    #[cfg_attr(
+        not(all(feature = "gc", feature = "component-model-async")),
+        allow(dead_code)
+    )]
+    pub(crate) fn remaining_hostcall_fuel(&self) -> usize {
+        self.hostcall_fuel
+    }
+
+    /// Sets remaining hostcall fuel for this context across chunked operations.
+    #[inline]
+    #[cfg_attr(
+        not(all(feature = "gc", feature = "component-model-async")),
+        allow(dead_code)
+    )]
+    pub(crate) fn set_remaining_hostcall_fuel(&mut self, fuel: usize) {
+        self.hostcall_fuel = fuel;
     }
 
     /// Consumes `amt` units of fuel, typically a number of bytes, from this

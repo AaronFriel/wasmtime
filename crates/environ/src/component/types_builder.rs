@@ -612,9 +612,15 @@ impl ComponentTypesBuilder {
                 .iter()
                 .map(|ty| self.component_types.canonical_abi(ty)),
         );
+        let gc_flat_count = gc_flat_count_list(
+            &self.component_types,
+            &types,
+            crate::component::MAX_FLAT_GC_RESULTS,
+        );
         self.add_tuple_type(TypeTuple {
             types: types.into(),
             abi,
+            gc_flat_count,
         })
     }
 
@@ -1372,5 +1378,67 @@ impl TypeInformation {
         self.handles = Handles::join(key_info.handles, value_info.handles);
         self.has_string = key_info.has_string || value_info.has_string;
         self.needs_realloc = true;
+    }
+}
+
+fn gc_flat_count_list(
+    types: &ComponentTypes,
+    tys: &[InterfaceType],
+    max: usize,
+) -> Option<u8> {
+    let mut acc = 0usize;
+    for ty in tys {
+        gc_flat_count_into(types, ty, max, &mut acc)?;
+    }
+    u8::try_from(acc).ok()
+}
+
+fn gc_flat_count_into(
+    types: &ComponentTypes,
+    ty: &InterfaceType,
+    max: usize,
+    acc: &mut usize,
+) -> Option<()> {
+    let mut bump = |n: usize| -> Option<()> {
+        *acc = acc.checked_add(n)?;
+        if *acc > max { None } else { Some(()) }
+    };
+    match ty {
+        InterfaceType::Bool
+        | InterfaceType::S8
+        | InterfaceType::U8
+        | InterfaceType::S16
+        | InterfaceType::U16
+        | InterfaceType::S32
+        | InterfaceType::U32
+        | InterfaceType::S64
+        | InterfaceType::U64
+        | InterfaceType::Float32
+        | InterfaceType::Float64
+        | InterfaceType::Char
+        | InterfaceType::String
+        | InterfaceType::List(_)
+        | InterfaceType::FixedLengthList(_)
+        | InterfaceType::Map(_)
+        | InterfaceType::Variant(_)
+        | InterfaceType::Enum(_)
+        | InterfaceType::Option(_)
+        | InterfaceType::Result(_)
+        | InterfaceType::Flags(_)
+        | InterfaceType::Own(_)
+        | InterfaceType::Borrow(_)
+        | InterfaceType::Future(_)
+        | InterfaceType::Stream(_)
+        | InterfaceType::ErrorContext(_) => bump(1),
+        InterfaceType::Record(i) => {
+            for field in types[*i].fields.iter() {
+                gc_flat_count_into(types, &field.ty, max, acc)?;
+            }
+            Some(())
+        }
+        InterfaceType::Tuple(i) => {
+            let n = usize::from(types[*i].gc_flat_count?);
+            bump(n)
+        }
     }
 }
