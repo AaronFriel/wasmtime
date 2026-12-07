@@ -12,9 +12,13 @@ repository = "https://github.com/bytecodealliance/wasmtime"
 [lints]
 workspace = true
 
+[features]
+default = []
+valgrind = ["dep:valgrind-requests"]
+
 [dependencies]
 criterion = { workspace = true }
 
-# Doesn't build on many other OSes.
+# Doesn't build on many other OSes (or Linux hosts without libclang).
 [target.'cfg(target_os = "linux")'.dependencies]
-valgrind-requests = { workspace = true }
+valgrind-requests = { workspace = true, optional = true }
