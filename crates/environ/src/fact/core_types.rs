@@ -33,6 +33,10 @@ pub struct CoreTypes {
 
     /// The inverse of `rec_groups`.
     module_types: HashMap<u32, ModuleInternedTypeIndex>,
+
+    /// Intern'd module-private mutable scratch array types used to construct
+    /// immutable guest array types in pure Wasm before copying.
+    scratch_arrays: HashMap<StorageType, u32>,
 }
 
 impl CoreTypes {
@@ -46,6 +50,27 @@ impl CoreTypes {
             .ty()
             .function(params.iter().copied(), results.iter().copied());
         self.intern.insert((params.to_vec(), results.to_vec()), idx);
+        idx
+    }
+
+    /// Return a module-private final mutable `(array (mut storage))` type for
+    /// constructing immutable GC arrays dynamically in FACT.
+    pub fn scratch_array(&mut self, storage: StorageType) -> u32 {
+        // Widen non-nullable ref storage types to nullable in the scratch
+        // array so `array.new_default` validates for every element type.
+        let scratch_storage = match storage {
+            StorageType::Val(ValType::Ref(r)) if !r.nullable => StorageType::Val(ValType::Ref(RefType {
+                nullable: true,
+                heap_type: r.heap_type,
+            })),
+            other => other,
+        };
+        if let Some(&idx) = self.scratch_arrays.get(&scratch_storage) {
+            return idx;
+        }
+        let idx = self.push_ty();
+        self.section.ty().array(&scratch_storage, true);
+        self.scratch_arrays.insert(scratch_storage, idx);
         idx
     }
 
@@ -163,7 +188,12 @@ impl CoreTypes {
         }
     }
 
-    fn field_type(&self, types: &ModuleTypes, ty: &WasmFieldType, ctx: &RecGroupCtx) -> FieldType {
+    pub(super) fn field_type(
+        &self,
+        types: &ModuleTypes,
+        ty: &WasmFieldType,
+        ctx: &RecGroupCtx,
+    ) -> FieldType {
         FieldType {
             element_type: match &ty.element_type {
                 WasmStorageType::I8 => StorageType::I8,

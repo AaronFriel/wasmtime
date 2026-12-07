@@ -483,6 +483,9 @@ pub enum Trampoline {
     FutureTransfer,
     StreamTransfer,
     ErrorContextTransfer,
+    GcArrayCopy {
+        dst_ty: ModuleInternedTypeIndex,
+    },
     Trap(Trap),
     HostcallFuel,
     EnterSyncCall,
@@ -1206,6 +1209,7 @@ impl LinearizeDfg<'_> {
             Trampoline::FutureTransfer => info::Trampoline::FutureTransfer,
             Trampoline::StreamTransfer => info::Trampoline::StreamTransfer,
             Trampoline::ErrorContextTransfer => info::Trampoline::ErrorContextTransfer,
+            Trampoline::GcArrayCopy { dst_ty } => info::Trampoline::GcArrayCopy { dst_ty: *dst_ty },
             Trampoline::Trap(trap) => info::Trampoline::Trap(*trap),
             Trampoline::HostcallFuel => info::Trampoline::HostcallFuel,
             Trampoline::EnterSyncCall => info::Trampoline::EnterSyncCall,

@@ -1138,6 +1138,14 @@ pub enum Trampoline {
     /// component does not invalidate the handle in the original component.
     ErrorContextTransfer,
 
+    /// An intrinsic used by FACT-generated adapters to allocate an immutable
+    /// destination GC array of type `dst_ty` and copy elements from a mutable
+    /// scratch array.
+    GcArrayCopy {
+        /// The destination array's module-interned GC type index.
+        dst_ty: ModuleInternedTypeIndex,
+    },
+
     /// An intrinsic used by FACT-generated modules to trap with the specified
     /// code.
     Trap(Trap),
@@ -1280,6 +1288,7 @@ impl Trampoline {
             FutureTransfer => format!("future-transfer"),
             StreamTransfer => format!("stream-transfer"),
             ErrorContextTransfer => format!("error-context-transfer"),
+            GcArrayCopy { dst_ty } => format!("gc-array-copy[{}]", dst_ty.as_u32()),
             Trap(trap) => format!("trap-{}", *trap as u8),
             HostcallFuel => format!("hostcall-fuel"),
             EnterSyncCall => format!("enter-sync-call"),
