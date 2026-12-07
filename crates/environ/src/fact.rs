@@ -1235,14 +1235,28 @@ impl Options {
                 | InterfaceType::Record(_)
                 | InterfaceType::List(_)
                 | InterfaceType::FixedLengthList(_)
-                | InterfaceType::String => Lowering::GcRef,
+                | InterfaceType::String
+                | InterfaceType::Option(_) => Lowering::GcRef,
+
+                InterfaceType::Variant(v) => {
+                    if types[*v].cases.iter().any(|(_, c)| c.is_some()) {
+                        Lowering::GcRef
+                    } else {
+                        Lowering::Scalars(flat.memory32)
+                    }
+                }
+                InterfaceType::Result(r) => {
+                    let r = &types[*r];
+                    if r.ok.is_some() || r.err.is_some() {
+                        Lowering::GcRef
+                    } else {
+                        Lowering::Scalars(flat.memory32)
+                    }
+                }
 
                 // These also lower to a reference, but FACT cannot translate
                 // them yet.
-                InterfaceType::Variant(_)
-                | InterfaceType::Map(_)
-                | InterfaceType::Option(_)
-                | InterfaceType::Result(_)
+                InterfaceType::Map(_)
                 | InterfaceType::Own(_)
                 | InterfaceType::Borrow(_)
                 | InterfaceType::Future(_)

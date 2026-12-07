@@ -3835,6 +3835,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.convert_variant(src, &src_info, dst, &dst_info, iter);
     }
 
+    fn gc_variant_rec_group(&mut self, base_ty: u32) -> Vec<u32> {
+        let types = self.types.module_types_builder().types();
+        let base_mod_ty = self.module.core_types.module_type_of(base_ty);
+        self.module
+            .core_types
+            .rec_group(types, types.rec_group_of(base_mod_ty))
+            .to_vec()
+    }
+
     fn translate_enum(
         &mut self,
         src_ty: TypeEnumIndex,
@@ -3992,27 +4001,56 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_info: &VariantInfo,
         src_cases: impl ExactSizeIterator<Item = VariantCase<'c>>,
     ) {
+        let cases: Vec<_> = src_cases.collect();
+        let src_has_payload = cases.iter().any(|c| c.src_ty.is_some());
+        let dst_has_payload = cases.iter().any(|c| c.dst_ty.is_some());
+        let src_is_gc_variant =
+            matches!(src.opts().data_model, DataModel::Gc {}) && src_has_payload;
+        let dst_is_gc_variant =
+            matches!(dst.opts().data_model, DataModel::Gc {}) && dst_has_payload;
+
+        let (src_gc, src_nested_local) = if src_is_gc_variant {
+            let (local, ty) = self.extract_gc_array_src(src);
+            let base_ty = struct_type_index(ty);
+            let group = self.gc_variant_rec_group(base_ty);
+            (Some((local.idx, base_ty, group)), Some(local))
+        } else {
+            (None, None)
+        };
+
+        let dst_gc = if dst_is_gc_variant {
+            let ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+            let base_ty = struct_type_index(ref_ty);
+            let group = self.gc_variant_rec_group(base_ty);
+            Some((ref_ty, group))
+        } else {
+            None
+        };
+
         // The outermost block is special since it has the result type of the
         // translation here. That will depend on the `dst`.
-        let outer_block_ty = match dst {
-            Destination::Stack(dst_flat, _) => match dst_flat.len() {
-                0 => BlockType::Empty,
-                1 => BlockType::Result(dst_flat[0]),
-                _ => {
-                    let ty = self.module.core_types.function(&[], &dst_flat);
-                    BlockType::FunctionType(ty)
-                }
-            },
-            Destination::Memory(_) => BlockType::Empty,
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
+        let outer_block_ty = if let Some((ref_ty, _)) = &dst_gc {
+            BlockType::Result(ValType::Ref(*ref_ty))
+        } else {
+            match dst {
+                Destination::Stack(dst_flat, _) => match dst_flat.len() {
+                    0 => BlockType::Empty,
+                    1 => BlockType::Result(dst_flat[0]),
+                    _ => {
+                        let ty = self.module.core_types.function(&[], &dst_flat);
+                        BlockType::FunctionType(ty)
+                    }
+                },
+                Destination::Memory(_) => BlockType::Empty,
+                Destination::Struct(_) | Destination::Array(_) => BlockType::Result(ValType::I32),
+                Destination::GcRef(_) => unreachable!("payload-bearing GC variant handled above"),
             }
         };
         self.instruction(Block(outer_block_ty));
 
         // After the outermost block generate a new block for each of the
         // remaining cases.
-        let src_cases_len = src_cases.len();
+        let src_cases_len = cases.len();
         for _ in 0..src_cases_len - 1 {
             self.instruction(Block(BlockType::Empty));
         }
@@ -4025,14 +4063,25 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.instruction(Block(BlockType::Empty));
 
         // Load the discriminant
-        match src {
-            Source::Stack(s) => self.stack_get(&s.slice(0..1), ValType::I32),
-            Source::Memory(mem) => match src_info.size {
-                DiscriminantSize::Size1 => self.i32_load8u(mem),
-                DiscriminantSize::Size2 => self.i32_load16u(mem),
-                DiscriminantSize::Size4 => self.i32_load(mem),
-            },
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+        if let Some((src_local, src_base_ty, _)) = &src_gc {
+            self.struct_get_u(&GcStruct {
+                opts: src.opts(),
+                local: Some(*src_local),
+                ty: *src_base_ty,
+                field: 0,
+            });
+        } else {
+            match src {
+                Source::Stack(s) => self.stack_get(&s.slice(0..1), ValType::I32),
+                Source::Memory(mem) => match src_info.size {
+                    DiscriminantSize::Size1 => self.i32_load8u(mem),
+                    DiscriminantSize::Size2 => self.i32_load16u(mem),
+                    DiscriminantSize::Size4 => self.i32_load(mem),
+                },
+                Source::Struct(s) => self.struct_get_u(s),
+                Source::Array(a) => self.array_get_u(a),
+                Source::GcRef(_) => unreachable!("payload-bearing GC variant handled above"),
+            }
         }
 
         // Generate the `br_table` for the discriminant. Each case has an
@@ -4052,7 +4101,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // and the last case in the outermost block. This matches the order
         // of the jump targets in the `br_table` instruction.
         let src_cases_len = u32::try_from(src_cases_len).unwrap();
-        for case in src_cases {
+        for case in cases {
             let VariantCase {
                 src_i,
                 src_ty,
@@ -4060,54 +4109,105 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 dst_ty,
             } = case;
 
-            // Translate the discriminant here, noting that `dst_i` may be
-            // different than `src_i`.
-            self.push_dst_addr(dst);
-            self.instruction(I32Const(dst_i as i32));
-            match dst {
-                Destination::Stack(stack, _) => self.stack_set(&stack[..1], ValType::I32),
-                Destination::Memory(mem) => match dst_info.size {
-                    DiscriminantSize::Size1 => self.i32_store8(mem),
-                    DiscriminantSize::Size2 => self.i32_store16(mem),
-                    DiscriminantSize::Size4 => self.i32_store(mem),
-                },
-                Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                    todo!("CM+GC")
+            let (src_payload_opt, case_local) = if let Some((src_local, _, src_group)) = &src_gc {
+                let src_case_ty = src_group[1 + usize::try_from(src_i).unwrap()];
+                self.instruction(LocalGet(*src_local));
+                self.instruction(RefCastNonNull(HeapType::Concrete(src_case_ty)));
+                if src_ty.is_some() {
+                    let local = self.local_set_new_tmp(ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(src_case_ty),
+                    }));
+                    let s = Source::Struct(GcStruct {
+                        opts: src.opts(),
+                        local: Some(local.idx),
+                        ty: src_case_ty,
+                        field: 1,
+                    });
+                    (Some(s), Some(local))
+                } else {
+                    self.instruction(Drop);
+                    (None, None)
                 }
-            }
+            } else if src_ty.is_some() {
+                (Some(src.payload_src(self.types, src_info, src_ty)), None)
+            } else {
+                (None, None)
+            };
 
-            let src_payload = src.payload_src(self.types, src_info, src_ty);
-            let dst_payload = dst.payload_dst(self.types, dst_info, dst_ty);
-
-            // Translate the payload of this case using the various types from
-            // the dst/src.
-            match (src_ty, dst_ty) {
-                (Some(src_ty), Some(dst_ty)) => {
-                    self.translate(src_ty, &src_payload, dst_ty, &dst_payload);
+            if let Some((_, dst_group)) = &dst_gc {
+                let dst_case_ty = dst_group[1 + usize::try_from(dst_i).unwrap()];
+                self.instruction(I32Const(dst_i as i32));
+                match (src_payload_opt.as_ref(), src_ty, dst_ty) {
+                    (Some(src_payload), Some(src_ty), Some(dst_ty)) => {
+                        let dst_payload = Destination::Struct(GcStruct {
+                            opts: dst.opts(),
+                            local: None,
+                            ty: dst_case_ty,
+                            field: 1,
+                        });
+                        self.translate(src_ty, src_payload, dst_ty, &dst_payload);
+                    }
+                    (_, None, None) => {}
+                    _ => unimplemented!(),
                 }
-                (None, None) => {}
-                _ => unimplemented!(),
-            }
+                self.instruction(StructNew(dst_case_ty));
+            } else {
+                // Translate the discriminant here, noting that `dst_i` may be
+                // different than `src_i`.
+                self.push_dst_addr(dst);
+                self.instruction(I32Const(dst_i as i32));
+                match dst {
+                    Destination::Stack(stack, _) => self.stack_set(&stack[..1], ValType::I32),
+                    Destination::Memory(mem) => match dst_info.size {
+                        DiscriminantSize::Size1 => self.i32_store8(mem),
+                        DiscriminantSize::Size2 => self.i32_store16(mem),
+                        DiscriminantSize::Size4 => self.i32_store(mem),
+                    },
+                    Destination::Struct(_) | Destination::Array(_) => {
+                        // Packed discriminant value remains on stack for parent struct/array.
+                    }
+                    Destination::GcRef(_) => {
+                        unreachable!("payload-bearing GC variant handled above")
+                    }
+                }
 
-            // If the results of this translation were placed on the stack then
-            // the stack values may need to be padded with more zeros due to
-            // this particular case being possibly smaller than the entire
-            // variant. That's handled here by pushing remaining zeros after
-            // accounting for the discriminant pushed as well as the results of
-            // this individual payload.
-            if let Destination::Stack(payload_results, _) = dst_payload {
-                if let Destination::Stack(dst_results, _) = dst {
-                    let remaining = &dst_results[1..][payload_results.len()..];
-                    for ty in remaining {
-                        match ty {
-                            ValType::I32 => self.instruction(I32Const(0)),
-                            ValType::I64 => self.instruction(I64Const(0)),
-                            ValType::F32 => self.instruction(F32Const(0.0.into())),
-                            ValType::F64 => self.instruction(F64Const(0.0.into())),
-                            _ => unreachable!(),
+                let dst_payload = dst.payload_dst(self.types, dst_info, dst_ty);
+
+                // Translate the payload of this case using the various types from
+                // the dst/src.
+                match (src_payload_opt.as_ref(), src_ty, dst_ty) {
+                    (Some(src_payload), Some(src_ty), Some(dst_ty)) => {
+                        self.translate(src_ty, src_payload, dst_ty, &dst_payload);
+                    }
+                    (_, None, None) => {}
+                    _ => unimplemented!(),
+                }
+
+                // If the results of this translation were placed on the stack then
+                // the stack values may need to be padded with more zeros due to
+                // this particular case being possibly smaller than the entire
+                // variant. That's handled here by pushing remaining zeros after
+                // accounting for the discriminant pushed as well as the results of
+                // this individual payload.
+                if let Destination::Stack(payload_results, _) = dst_payload {
+                    if let Destination::Stack(dst_results, _) = dst {
+                        let remaining = &dst_results[1..][payload_results.len()..];
+                        for ty in remaining {
+                            match ty {
+                                ValType::I32 => self.instruction(I32Const(0)),
+                                ValType::I64 => self.instruction(I64Const(0)),
+                                ValType::F32 => self.instruction(F32Const(0.0.into())),
+                                ValType::F64 => self.instruction(F64Const(0.0.into())),
+                                _ => unreachable!(),
+                            }
                         }
                     }
                 }
+            }
+
+            if let Some(local) = case_local {
+                self.free_temp_local(local);
             }
 
             // Branch to the outermost block. Note that this isn't needed for
@@ -4116,6 +4216,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.instruction(Br(src_cases_len - src_i - 1));
             }
             self.instruction(End); // end this case's block
+        }
+
+        if let Some(local) = src_nested_local {
+            self.free_temp_local(local);
         }
     }
 
@@ -5879,7 +5983,14 @@ impl<'a> Source<'a> {
                 };
                 Source::Memory(mem)
             }
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+            Source::Struct(_) | Source::Array(_) => match case {
+                None => Source::Stack(Stack {
+                    locals: &[],
+                    opts: self.opts(),
+                }),
+                Some(_) => unreachable!("payload-bearing GC variant uses Source::GcRef"),
+            },
+            Source::GcRef(_) => unreachable!("payload-bearing GC variant uses Source::GcRef"),
         }
     }
 
@@ -6016,8 +6127,12 @@ impl<'a> Destination<'a> {
                 };
                 Destination::Memory(mem)
             }
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
+            Destination::Struct(_) | Destination::Array(_) => match case {
+                None => Destination::Stack(&[], self.opts()),
+                Some(_) => unreachable!("payload-bearing GC variant uses Destination::GcRef"),
+            },
+            Destination::GcRef(_) => {
+                unreachable!("payload-bearing GC variant uses Destination::GcRef")
             }
         }
     }
