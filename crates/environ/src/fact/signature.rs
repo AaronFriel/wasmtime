@@ -264,7 +264,10 @@ impl ComponentTypesBuilder {
             (_, _) => {
                 let mut dst = Vec::new();
                 for ty in tys {
-                    for ty in self.flat_val_types(opts, &ty)? {
+                    for ty in self
+                        .flat_val_types(opts, &ty)
+                        .expect("linear lowering cannot produce GcRef")?
+                    {
                         if dst.len() >= max {
                             return None;
                         }
@@ -280,16 +283,22 @@ impl ComponentTypesBuilder {
     ///
     /// Works one type at a time, so it cannot describe a GC-lowered
     /// reference; see `Options::lowering`.
-    pub(super) fn flat_val_types(&self, opts: &Options, ty: &InterfaceType) -> Option<Vec<ValType>> {
+    pub(super) fn flat_val_types(
+        &self,
+        opts: &Options,
+        ty: &InterfaceType,
+    ) -> crate::error::Result<Option<Vec<ValType>>> {
         match opts.lowering(ty, self) {
-            Lowering::Scalars(flat) => Some(flat.iter().map(|ty| (*ty).into()).collect()),
+            Lowering::Scalars(flat) => Ok(Some(flat.iter().map(|ty| (*ty).into()).collect())),
 
             // `flatten_types` routes GC parameter and result lists to
             // `gc_flat_types`, so only a `SignaturePart::Neither` helper lands
-            // here, which no GC-supported type reaches today.
-            Lowering::GcRef => todo!("CM+GC: helper function for a reference-lowered type"),
+            // here for a reference-lowered type.
+            Lowering::GcRef => {
+                crate::error::bail!("unsupported CM+GC helper signature for type {ty:?}")
+            }
 
-            Lowering::Memory => None,
+            Lowering::Memory => Ok(None),
         }
     }
 

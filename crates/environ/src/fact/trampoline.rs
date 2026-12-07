@@ -86,7 +86,7 @@ struct Compiler<'a, 'b> {
     emit_resource_call: bool,
 }
 
-pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
+pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) -> Result<()> {
     fn compiler<'a, 'b>(
         module: &'b mut Module<'a>,
         adapter: &AdapterData,
@@ -135,7 +135,7 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
         let (mut compiler, _, _) = compiler(module, adapter);
         compiler.trap(Trap::CannotEnterComponent);
         compiler.finish();
-        return;
+        return Ok(());
     }
 
     // This closure compiles a function to be exported to the host which host to
@@ -143,7 +143,7 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
     //
     // This allows the host to delay copying the parameters until the callee
     // signals readiness by clearing its backpressure flag.
-    let async_start_adapter = |module: &mut Module| {
+    let async_start_adapter = |module: &mut Module| -> Result<FunctionId> {
         let sig = module.types.async_start_signature(
             &mut module.core_types,
             &adapter.lower,
@@ -156,9 +156,9 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
         ));
 
         Compiler::new(module, result, sig.params.len() as u32, false)
-            .compile_async_start_adapter(adapter, &sig);
+            .compile_async_start_adapter(adapter, &sig)?;
 
-        result
+        Ok(result)
     };
 
     // This closure compiles a function to be exported by the adapter module and
@@ -169,7 +169,7 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
     // `task.return` intrinsic, the host will need to copy the results from
     // callee to caller when that intrinsic is called rather than when the
     // callee task fully completes (which may happen much later).
-    let async_return_adapter = |module: &mut Module| {
+    let async_return_adapter = |module: &mut Module| -> Result<FunctionId> {
         let sig = module.types.async_return_signature(
             &mut module.core_types,
             &adapter.lower,
@@ -182,9 +182,9 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
         ));
 
         Compiler::new(module, result, sig.params.len() as u32, false)
-            .compile_async_return_adapter(adapter, &sig);
+            .compile_async_return_adapter(adapter, &sig)?;
 
-        result
+        Ok(result)
     };
 
     let lower_async = adapter.lower.options.async_;
@@ -193,8 +193,7 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
         // We can adapt sync->sync case with only minimal use of intrinsics,
         // e.g. resource enter and exit calls as needed.
         let (compiler, lower_sig, lift_sig) = compiler(module, adapter);
-        compiler.compile_sync_to_sync_adapter(adapter, &lower_sig, &lift_sig);
-        return;
+        return compiler.compile_sync_to_sync_adapter(adapter, &lower_sig, &lift_sig);
     }
 
     assert!(module.tunables.concurrency_support);
@@ -203,7 +202,7 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
     // where GC values would need rooting, and bakes in the linear memory
     // flat param/result limits, which a GC-lowered function cannot spill past.
     if adapter.lower.options.data_model.is_gc() || adapter.lift.options.data_model.is_gc() {
-        todo!("CM+GC: the component-model-async ABI does not support the GC data model");
+        bail!("CM+GC: the component-model-async ABI does not support the GC data model");
     }
 
     // All other cases are mediated by the host: the caller and/or callee use
@@ -228,10 +227,10 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
     // rather than in linear memory, the host stores them in a task-local
     // location until `async-start` is called, and similarly stores the results
     // until the caller is resumed.
-    let start = async_start_adapter(module);
-    let return_ = async_return_adapter(module);
+    let start = async_start_adapter(module)?;
+    let return_ = async_return_adapter(module)?;
     let (compiler, lower_sig, lift_sig) = compiler(module, adapter);
-    compiler.compile_host_mediated_adapter(adapter, start, return_, &lower_sig, &lift_sig);
+    compiler.compile_host_mediated_adapter(adapter, start, return_, &lower_sig, &lift_sig)
 }
 
 /// Compiles a helper function as specified by the `Helper` configuration.
@@ -240,7 +239,11 @@ pub(super) fn compile(module: &mut Module<'_>, adapter: &AdapterData) {
 /// some prior function which enqueues a helper to get translated later. This
 /// translation function will perform one type translation as specified by
 /// `Helper` which can either be in the stack or memory for each side.
-pub(super) fn compile_helper(module: &mut Module<'_>, result: FunctionId, helper: Helper) {
+pub(super) fn compile_helper(
+    module: &mut Module<'_>,
+    result: FunctionId,
+    helper: Helper,
+) -> Result<()> {
     let mut nlocals = 0;
     let src_flat;
     let src = match helper.src.loc {
@@ -317,8 +320,9 @@ pub(super) fn compile_helper(module: &mut Module<'_>, result: FunctionId, helper
         // responsible for emitting these intrinsic calls.
         emit_resource_call: false,
     };
-    compiler.translate(&helper.src.ty, &src, &helper.dst.ty, &dst);
+    compiler.translate(&helper.src.ty, &src, &helper.dst.ty, &dst)?;
     compiler.finish();
+    Ok(())
 }
 
 /// Possible ways that a interface value is represented in the core wasm
@@ -507,7 +511,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         return_: FunctionId,
         lower_sig: &Signature,
         lift_sig: &Signature,
-    ) {
+    ) -> Result<()> {
         let async_caller = adapter.lower.options.async_;
         let start_call = self.module.import_start_call(
             &adapter.name,
@@ -549,7 +553,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.instruction(I32Const(flags));
         self.instruction(Call(start_call.as_u32()));
 
-        self.finish()
+        self.finish();
+        Ok(())
     }
 
     /// Invokes the `prepare_call` builtin with the provided parameters for this
@@ -643,7 +648,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
     ///
     /// This allows the host to delay copying the parameters until the callee
     /// signals readiness by clearing its backpressure flag.
-    fn compile_async_start_adapter(mut self, adapter: &AdapterData, sig: &Signature) {
+    fn compile_async_start_adapter(
+        mut self,
+        adapter: &AdapterData,
+        sig: &Signature,
+    ) -> Result<()> {
         // Note that unlike `compile_sync_to_sync_adapter` no exception
         // barrier is emitted here: this function is invoked by the host, so
         // an exception thrown by any guest code it calls (e.g. `realloc`)
@@ -659,12 +668,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let saved = self
             .translate_params_may_call_lift_realloc(adapter)
             .then(|| self.clear_may_leave(adapter.lift.flags));
-        self.translate_params(adapter, &param_locals);
+        self.translate_params(adapter, &param_locals)?;
         if let Some(saved) = saved {
             self.restore_may_leave(adapter.lift.flags, saved);
         }
 
         self.finish();
+        Ok(())
     }
 
     /// Compiles a function to be exported by the adapter module and called by
@@ -675,7 +685,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
     /// `task.return` intrinsic, the host will need to copy the results from
     /// callee to caller when that intrinsic is called rather than when the
     /// callee task fully completes (which may happen much later).
-    fn compile_async_return_adapter(mut self, adapter: &AdapterData, sig: &Signature) {
+    fn compile_async_return_adapter(
+        mut self,
+        adapter: &AdapterData,
+        sig: &Signature,
+    ) -> Result<()> {
         // As with `compile_async_start_adapter`, no exception barrier is
         // emitted here: the host invokes this function and already catches
         // exceptions unwinding out of it.
@@ -699,12 +713,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // `async-return` function if the results exceed `MAX_FLAT_RESULTS` or
         // the import is lowered async, in which case `translate_results` will
         // use that pointer to store the results.
-        self.translate_results(adapter, &param_locals, &param_locals);
+        self.translate_results(adapter, &param_locals, &param_locals)?;
         if let Some(saved) = saved {
             self.restore_may_leave(adapter.lower.flags, saved);
         }
 
-        self.finish()
+        self.finish();
+        Ok(())
     }
 
     /// Compile an adapter function supporting a sync-lowered import to a
@@ -718,7 +733,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         adapter: &AdapterData,
         lower_sig: &Signature,
         lift_sig: &Signature,
-    ) {
+    ) -> Result<()> {
         self.enter_exception_barrier(&lower_sig.results);
 
         // Check the instance flags required for this trampoline.
@@ -823,7 +838,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .enumerate()
             .map(|(i, ty)| (i as u32, *ty))
             .collect::<Vec<_>>();
-        self.translate_params(adapter, &param_locals);
+        self.translate_params(adapter, &param_locals)?;
         if let Some(saved) = saved_lift_may_leave {
             self.restore_may_leave(adapter.lift.flags, saved);
         }
@@ -881,10 +896,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // translation can't call the caller's `realloc`.
         if self.translate_results_may_call_lower_realloc(adapter) {
             self.set_may_leave_false(adapter.lower.flags);
-            self.translate_results(adapter, &param_locals, &result_locals);
+            self.translate_results(adapter, &param_locals, &result_locals)?;
             self.restore_may_leave(adapter.lower.flags, saved_lower_may_leave);
         } else {
-            self.translate_results(adapter, &param_locals, &result_locals);
+            self.translate_results(adapter, &param_locals, &result_locals)?;
             self.free_temp_local(saved_lower_may_leave);
         }
 
@@ -914,7 +929,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
 
         self.exit_exception_barrier();
 
-        self.finish()
+        self.finish();
+        Ok(())
     }
 
     /// The maximum number of flat parameters a lifted function receives on the
@@ -963,7 +979,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
         tys.iter().any(|ty| self.types.ty_needs_realloc(ty))
     }
 
-    fn translate_params(&mut self, adapter: &AdapterData, param_locals: &[(u32, ValType)]) {
+    fn translate_params(
+        &mut self,
+        adapter: &AdapterData,
+        param_locals: &[(u32, ValType)],
+    ) -> Result<()> {
         let src_tys = self.types[adapter.lower.ty].params;
         let src_tys = self.types[src_tys]
             .types
@@ -1038,7 +1058,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         TempLocal::new(addr, ty),
                         &abi,
                         Trap::MemoryOutOfBounds,
-                    ))
+                    )?)
                 }
             }
         };
@@ -1061,27 +1081,32 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     let abi = CanonicalAbiInfo::record(
                         dst_tys.iter().map(|t| self.types.canonical_abi(t)),
                     );
-                    Destination::Memory(self.malloc_abi(lift_opts, &abi, Trap::MemoryOutOfBounds))
+                    Destination::Memory(self.malloc_abi(
+                        lift_opts,
+                        &abi,
+                        Trap::MemoryOutOfBounds,
+                    )?)
                 }
             }
         };
 
         let srcs: Vec<_> = match &src {
             Source::GcRef(_) => src
-                .aggregate_field_srcs(self.types, src_tys.iter().copied())
+                .aggregate_field_srcs(self.types, src_tys.iter().copied())?
+                .into_iter()
                 .collect(),
             _ => src
-                .record_field_srcs(self.types, src_tys.iter().copied())
+                .record_field_srcs(self.types, src_tys.iter().copied())?
+                .into_iter()
                 .collect(),
         };
         let (dsts, dst_struct): (Vec<_>, Option<u32>) = match &dst {
             Destination::GcRef(_) => {
-                let (iter, ty) = dst.aggregate_field_dsts(self.types, dst_tys.iter().copied());
-                (iter.collect(), ty)
+                let (iter, ty) = dst.aggregate_field_dsts(self.types, dst_tys.iter().copied())?;
+                (iter, ty)
             }
             _ => (
-                dst.record_field_dsts(self.types, dst_tys.iter().copied())
-                    .collect(),
+                dst.record_field_dsts(self.types, dst_tys.iter().copied())?,
                 None,
             ),
         };
@@ -1090,7 +1115,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .zip(src_tys.iter())
             .zip(dsts.into_iter().zip(dst_tys.iter()))
         {
-            self.translate(src_ty, &src, dst_ty, &dst);
+            self.translate(src_ty, &src, dst_ty, &dst)?;
         }
 
         if let Some(ty) = dst_struct {
@@ -1104,6 +1129,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             self.instruction(LocalGet(mem.addr.idx));
             self.free_temp_local(mem.addr);
         }
+        Ok(())
     }
 
     fn translate_results(
@@ -1111,7 +1137,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         adapter: &AdapterData,
         param_locals: &[(u32, ValType)],
         result_locals: &[(u32, ValType)],
-    ) {
+    ) -> Result<()> {
         let src_tys = self.types[adapter.lift.ty].results;
         let src_tys = self.types[src_tys]
             .types
@@ -1180,7 +1206,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         TempLocal::new(addr, ty),
                         &abi,
                         Trap::MemoryOutOfBounds,
-                    ))
+                    )?)
                 }
             }
         };
@@ -1212,39 +1238,36 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         TempLocal::new(addr, ty),
                         &abi,
                         Trap::MemoryOutOfBounds,
-                    ))
+                    )?)
                 }
             }
         };
 
         if src_tys.is_empty() {
-            return;
+            return Ok(());
         }
         let srcs: Vec<_> = match &src {
             Source::GcRef(r) => {
                 assert_eq!(src_tys.len(), 1);
                 vec![Source::GcRef(*r)]
             }
-            _ => src
-                .record_field_srcs(self.types, src_tys.iter().copied())
-                .collect(),
+            _ => src.record_field_srcs(self.types, src_tys.iter().copied())?,
         };
         let dsts: Vec<_> = match &dst {
             Destination::GcRef(r) => {
                 assert_eq!(dst_tys.len(), 1);
                 vec![Destination::GcRef(*r)]
             }
-            _ => dst
-                .record_field_dsts(self.types, dst_tys.iter().copied())
-                .collect(),
+            _ => dst.record_field_dsts(self.types, dst_tys.iter().copied())?,
         };
         for ((src, src_ty), (dst, dst_ty)) in srcs
             .into_iter()
             .zip(src_tys.iter())
             .zip(dsts.into_iter().zip(dst_tys.iter()))
         {
-            self.translate(src_ty, &src, dst_ty, &dst);
+            self.translate(src_ty, &src, dst_ty, &dst)?;
         }
+        Ok(())
     }
 
     fn translate(
@@ -1253,7 +1276,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         if let Source::Memory(mem) = src {
             self.assert_aligned(src_ty, mem);
         }
@@ -1367,37 +1390,37 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Some(n) => {
                 self.fuel = n;
                 match src_ty {
-                    InterfaceType::Bool => self.translate_bool(src, dst_ty, dst),
-                    InterfaceType::U8 => self.translate_u8(src, dst_ty, dst),
-                    InterfaceType::S8 => self.translate_s8(src, dst_ty, dst),
-                    InterfaceType::U16 => self.translate_u16(src, dst_ty, dst),
-                    InterfaceType::S16 => self.translate_s16(src, dst_ty, dst),
-                    InterfaceType::U32 => self.translate_u32(src, dst_ty, dst),
-                    InterfaceType::S32 => self.translate_s32(src, dst_ty, dst),
-                    InterfaceType::U64 => self.translate_u64(src, dst_ty, dst),
-                    InterfaceType::S64 => self.translate_s64(src, dst_ty, dst),
-                    InterfaceType::Float32 => self.translate_f32(src, dst_ty, dst),
-                    InterfaceType::Float64 => self.translate_f64(src, dst_ty, dst),
-                    InterfaceType::Char => self.translate_char(src, dst_ty, dst),
-                    InterfaceType::String => self.translate_string(src, dst_ty, dst),
-                    InterfaceType::List(t) => self.translate_list(*t, src, dst_ty, dst),
-                    InterfaceType::Map(t) => self.translate_map(*t, src, dst_ty, dst),
-                    InterfaceType::Record(t) => self.translate_record(*t, src, dst_ty, dst),
-                    InterfaceType::Flags(f) => self.translate_flags(*f, src, dst_ty, dst),
-                    InterfaceType::Tuple(t) => self.translate_tuple(*t, src, dst_ty, dst),
-                    InterfaceType::Variant(v) => self.translate_variant(*v, src, dst_ty, dst),
-                    InterfaceType::Enum(t) => self.translate_enum(*t, src, dst_ty, dst),
-                    InterfaceType::Option(t) => self.translate_option(*t, src, dst_ty, dst),
-                    InterfaceType::Result(t) => self.translate_result(*t, src, dst_ty, dst),
-                    InterfaceType::Own(t) => self.translate_own(*t, src, dst_ty, dst),
-                    InterfaceType::Borrow(t) => self.translate_borrow(*t, src, dst_ty, dst),
-                    InterfaceType::Future(t) => self.translate_future(*t, src, dst_ty, dst),
-                    InterfaceType::Stream(t) => self.translate_stream(*t, src, dst_ty, dst),
+                    InterfaceType::Bool => self.translate_bool(src, dst_ty, dst)?,
+                    InterfaceType::U8 => self.translate_u8(src, dst_ty, dst)?,
+                    InterfaceType::S8 => self.translate_s8(src, dst_ty, dst)?,
+                    InterfaceType::U16 => self.translate_u16(src, dst_ty, dst)?,
+                    InterfaceType::S16 => self.translate_s16(src, dst_ty, dst)?,
+                    InterfaceType::U32 => self.translate_u32(src, dst_ty, dst)?,
+                    InterfaceType::S32 => self.translate_s32(src, dst_ty, dst)?,
+                    InterfaceType::U64 => self.translate_u64(src, dst_ty, dst)?,
+                    InterfaceType::S64 => self.translate_s64(src, dst_ty, dst)?,
+                    InterfaceType::Float32 => self.translate_f32(src, dst_ty, dst)?,
+                    InterfaceType::Float64 => self.translate_f64(src, dst_ty, dst)?,
+                    InterfaceType::Char => self.translate_char(src, dst_ty, dst)?,
+                    InterfaceType::String => self.translate_string(src, dst_ty, dst)?,
+                    InterfaceType::List(t) => self.translate_list(*t, src, dst_ty, dst)?,
+                    InterfaceType::Map(t) => self.translate_map(*t, src, dst_ty, dst)?,
+                    InterfaceType::Record(t) => self.translate_record(*t, src, dst_ty, dst)?,
+                    InterfaceType::Flags(f) => self.translate_flags(*f, src, dst_ty, dst)?,
+                    InterfaceType::Tuple(t) => self.translate_tuple(*t, src, dst_ty, dst)?,
+                    InterfaceType::Variant(v) => self.translate_variant(*v, src, dst_ty, dst)?,
+                    InterfaceType::Enum(t) => self.translate_enum(*t, src, dst_ty, dst)?,
+                    InterfaceType::Option(t) => self.translate_option(*t, src, dst_ty, dst)?,
+                    InterfaceType::Result(t) => self.translate_result(*t, src, dst_ty, dst)?,
+                    InterfaceType::Own(t) => self.translate_own(*t, src, dst_ty, dst)?,
+                    InterfaceType::Borrow(t) => self.translate_borrow(*t, src, dst_ty, dst)?,
+                    InterfaceType::Future(t) => self.translate_future(*t, src, dst_ty, dst)?,
+                    InterfaceType::Stream(t) => self.translate_stream(*t, src, dst_ty, dst)?,
                     InterfaceType::ErrorContext(t) => {
-                        self.translate_error_context(*t, src, dst_ty, dst)
+                        self.translate_error_context(*t, src, dst_ty, dst)?
                     }
                     InterfaceType::FixedLengthList(t) => {
-                        self.translate_fixed_length_list(*t, src, dst_ty, dst);
+                        self.translate_fixed_length_list(*t, src, dst_ty, dst)?;
                     }
                 }
             }
@@ -1485,7 +1508,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         let stack_tys = if opts.data_model.is_gc() {
                             tys.to_vec()
                         } else {
-                            self.types.flat_val_types(opts, dst_ty).unwrap()
+                            self.types.flat_val_types(opts, dst_ty)?.unwrap()
                         };
                         HelperLocation::Stack(stack_tys)
                     }
@@ -1556,6 +1579,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 }
             }
         }
+        Ok(())
     }
 
     fn push_mem_addr(&mut self, mem: &Memory<'_>) {
@@ -1566,7 +1590,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
-    fn translate_bool(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_bool(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::Bool));
         self.push_dst_addr(dst);
@@ -1580,7 +1609,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
             Source::Struct(s) => self.struct_get_u(s),
             Source::Array(a) => self.array_get_u(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for bool"),
         }
         self.instruction(Select);
 
@@ -1588,17 +1617,28 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Destination::Memory(mem) => self.i32_store8(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for bool"),
         }
+        Ok(())
     }
 
-    fn translate_u8(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_u8(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::U8));
-        self.convert_u8_mask(src, dst, 0xff);
+        self.convert_u8_mask(src, dst, 0xff)
     }
 
-    fn convert_u8_mask(&mut self, src: &Source<'_>, dst: &Destination<'_>, mask: u8) {
+    fn convert_u8_mask(
+        &mut self,
+        src: &Source<'_>,
+        dst: &Destination<'_>,
+        mask: u8,
+    ) -> Result<()> {
         self.push_dst_addr(dst);
         let mut needs_mask = true;
         match src {
@@ -1617,7 +1657,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.array_get_u(a);
                 needs_mask = mask != 0xff;
             }
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u8"),
         }
         if needs_mask {
             self.instruction(I32Const(i32::from(mask)));
@@ -1627,11 +1667,17 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Destination::Memory(mem) => self.i32_store8(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for u8"),
         }
+        Ok(())
     }
 
-    fn translate_s8(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_s8(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::S8));
         self.push_dst_addr(dst);
@@ -1643,23 +1689,34 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
             Source::Struct(s) => self.struct_get_s(s),
             Source::Array(a) => self.array_get_s(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for s8"),
         }
         match dst {
             Destination::Memory(mem) => self.i32_store8(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for s8"),
         }
+        Ok(())
     }
 
-    fn translate_u16(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_u16(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::U16));
-        self.convert_u16_mask(src, dst, 0xffff);
+        self.convert_u16_mask(src, dst, 0xffff)
     }
 
-    fn convert_u16_mask(&mut self, src: &Source<'_>, dst: &Destination<'_>, mask: u16) {
+    fn convert_u16_mask(
+        &mut self,
+        src: &Source<'_>,
+        dst: &Destination<'_>,
+        mask: u16,
+    ) -> Result<()> {
         self.push_dst_addr(dst);
         let mut needs_mask = true;
         match src {
@@ -1678,7 +1735,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.array_get_u(a);
                 needs_mask = mask != 0xffff;
             }
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u16"),
         }
         if needs_mask {
             self.instruction(I32Const(i32::from(mask)));
@@ -1688,11 +1745,17 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Destination::Memory(mem) => self.i32_store16(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for u16"),
         }
+        Ok(())
     }
 
-    fn translate_s16(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_s16(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::S16));
         self.push_dst_addr(dst);
@@ -1704,30 +1767,41 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
             Source::Struct(s) => self.struct_get_s(s),
             Source::Array(a) => self.array_get_s(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for s16"),
         }
         match dst {
             Destination::Memory(mem) => self.i32_store16(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for s16"),
         }
+        Ok(())
     }
 
-    fn translate_u32(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_u32(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::U32));
         self.convert_u32_mask(src, dst, 0xffffffff)
     }
 
-    fn convert_u32_mask(&mut self, src: &Source<'_>, dst: &Destination<'_>, mask: u32) {
+    fn convert_u32_mask(
+        &mut self,
+        src: &Source<'_>,
+        dst: &Destination<'_>,
+        mask: u32,
+    ) -> Result<()> {
         self.push_dst_addr(dst);
         match src {
             Source::Memory(mem) => self.i32_load(mem),
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u32"),
         }
         if mask != 0xffffffff {
             self.instruction(I32Const(mask as i32));
@@ -1737,11 +1811,17 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Destination::Memory(mem) => self.i32_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for u32"),
         }
+        Ok(())
     }
 
-    fn translate_s32(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_s32(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::S32));
         self.push_dst_addr(dst);
@@ -1750,17 +1830,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for s32"),
         }
         match dst {
             Destination::Memory(mem) => self.i32_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for s32"),
         }
+        Ok(())
     }
 
-    fn translate_u64(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_u64(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::U64));
         self.push_dst_addr(dst);
@@ -1769,17 +1855,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::I64),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u64"),
         }
         match dst {
             Destination::Memory(mem) => self.i64_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I64),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for u64"),
         }
+        Ok(())
     }
 
-    fn translate_s64(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_s64(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::S64));
         self.push_dst_addr(dst);
@@ -1788,17 +1880,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::I64),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for s64"),
         }
         match dst {
             Destination::Memory(mem) => self.i64_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I64),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for s64"),
         }
+        Ok(())
     }
 
-    fn translate_f32(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_f32(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::Float32));
         self.push_dst_addr(dst);
@@ -1807,17 +1905,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::F32),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for f32"),
         }
         match dst {
             Destination::Memory(mem) => self.f32_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::F32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for f32"),
         }
+        Ok(())
     }
 
-    fn translate_f64(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_f64(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         // TODO: subtyping
         assert!(matches!(dst_ty, InterfaceType::Float64));
         self.push_dst_addr(dst);
@@ -1826,24 +1930,30 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Stack(stack) => self.stack_get(stack, ValType::F64),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for f64"),
         }
         match dst {
             Destination::Memory(mem) => self.f64_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::F64),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for f64"),
         }
+        Ok(())
     }
 
-    fn translate_char(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_char(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         assert!(matches!(dst_ty, InterfaceType::Char));
         match src {
             Source::Memory(mem) => self.i32_load(mem),
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for char"),
         }
         let local = self.local_set_new_tmp(ValType::I32);
 
@@ -1888,13 +1998,19 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for char"),
         }
 
         self.free_temp_local(local);
+        Ok(())
     }
 
-    fn translate_string(&mut self, src: &Source<'_>, dst_ty: &InterfaceType, dst: &Destination) {
+    fn translate_string(
+        &mut self,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         assert!(matches!(dst_ty, InterfaceType::String));
         let src_opts = src.opts();
         let dst_opts = dst.opts();
@@ -1917,14 +2033,14 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     &AllocSize::Local(src_str.len.idx),
                     1,
                     Trap::StringOutOfBounds,
-                );
+                )?;
                 match dst_opts.string_encoding {
                     StringEncoding::Utf8 => {
-                        self.string_copy(&src_str, FE::Utf8, dst_opts, FE::Utf8)
+                        self.string_copy(&src_str, FE::Utf8, dst_opts, FE::Utf8)?
                     }
-                    StringEncoding::Utf16 => self.string_utf8_to_utf16(&src_str, dst_opts),
+                    StringEncoding::Utf16 => self.string_utf8_to_utf16(&src_str, dst_opts)?,
                     StringEncoding::CompactUtf16 => {
-                        self.string_to_compact(&src_str, FE::Utf8, dst_opts)
+                        self.string_to_compact(&src_str, FE::Utf8, dst_opts)?
                     }
                 }
             }
@@ -1936,16 +2052,16 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     &AllocSize::DoubleLocal(src_str.len.idx),
                     2,
                     Trap::StringOutOfBounds,
-                );
+                )?;
                 match dst_opts.string_encoding {
                     StringEncoding::Utf8 => {
-                        self.string_deflate_to_utf8(&src_str, FE::Utf16, dst_opts)
+                        self.string_deflate_to_utf8(&src_str, FE::Utf16, dst_opts)?
                     }
                     StringEncoding::Utf16 => {
-                        self.string_copy(&src_str, FE::Utf16, dst_opts, FE::Utf16)
+                        self.string_copy(&src_str, FE::Utf16, dst_opts, FE::Utf16)?
                     }
                     StringEncoding::CompactUtf16 => {
-                        self.string_to_compact(&src_str, FE::Utf16, dst_opts)
+                        self.string_to_compact(&src_str, FE::Utf16, dst_opts)?
                     }
                 }
             }
@@ -1975,17 +2091,17 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     &AllocSize::DoubleLocal(src_str.len.idx),
                     2,
                     Trap::StringOutOfBounds,
-                );
+                )?;
 
                 let s1 = match dst_opts.string_encoding {
                     StringEncoding::Utf8 => {
-                        self.string_deflate_to_utf8(&src_str, FE::Utf16, dst_opts)
+                        self.string_deflate_to_utf8(&src_str, FE::Utf16, dst_opts)?
                     }
                     StringEncoding::Utf16 => {
-                        self.string_copy(&src_str, FE::Utf16, dst_opts, FE::Utf16)
+                        self.string_copy(&src_str, FE::Utf16, dst_opts, FE::Utf16)?
                     }
                     StringEncoding::CompactUtf16 => {
-                        self.string_compact_utf16_to_compact(&src_str, dst_opts)
+                        self.string_compact_utf16_to_compact(&src_str, dst_opts)?
                     }
                 };
 
@@ -1999,20 +2115,20 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     &AllocSize::Local(src_str.len.idx),
                     2,
                     Trap::StringOutOfBounds,
-                );
+                )?;
 
                 // In the latin1 block the `src_len` local is already the number
                 // of code units, so the string transcoding is all that needs to
                 // happen.
                 let s2 = match dst_opts.string_encoding {
                     StringEncoding::Utf16 => {
-                        self.string_copy(&src_str, FE::Latin1, dst_opts, FE::Utf16)
+                        self.string_copy(&src_str, FE::Latin1, dst_opts, FE::Utf16)?
                     }
                     StringEncoding::Utf8 => {
-                        self.string_deflate_to_utf8(&src_str, FE::Latin1, dst_opts)
+                        self.string_deflate_to_utf8(&src_str, FE::Latin1, dst_opts)?
                     }
                     StringEncoding::CompactUtf16 => {
-                        self.string_copy(&src_str, FE::Latin1, dst_opts, FE::Latin1)
+                        self.string_copy(&src_str, FE::Latin1, dst_opts, FE::Latin1)?
                     }
                 };
                 // Set our `s2` generated locals to the `s2` generated locals
@@ -2034,6 +2150,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.free_temp_local(src_str.len);
         self.free_temp_local(dst_str.ptr);
         self.free_temp_local(dst_str.len);
+        Ok(())
     }
 
     fn load_linear_string_src<'c>(
@@ -2101,7 +2218,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
-    fn translate_gc_string(&mut self, src: &Source<'_>, dst: &Destination) {
+    fn translate_gc_string(&mut self, src: &Source<'_>, dst: &Destination) -> Result<()> {
         let src_opts = src.opts();
         let dst_opts = dst.opts();
 
@@ -2144,7 +2261,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             &AllocSize::Local(src_str.len.idx),
                             1,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.consume_hostcall_fuel(&src_str, FE::Utf8);
                         emit_from_linear(self, FE::Utf8);
                     }
@@ -2155,7 +2272,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             &AllocSize::DoubleLocal(src_str.len.idx),
                             2,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.consume_hostcall_fuel(&src_str, FE::Utf16);
                         emit_from_linear(self, FE::Utf16);
                     }
@@ -2175,7 +2292,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             &AllocSize::DoubleLocal(src_str.len.idx),
                             2,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.consume_hostcall_fuel(&src_str, FE::Utf16);
                         emit_from_linear(self, FE::Utf16);
 
@@ -2186,7 +2303,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             &AllocSize::Local(src_str.len.idx),
                             2,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.consume_hostcall_fuel(&src_str, FE::Latin1);
                         emit_from_linear(self, FE::Latin1);
                         self.instruction(End);
@@ -2229,7 +2346,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             AllocSize::Local(dst_byte_len.idx),
                             1,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.instruction(LocalGet(dst_mem.addr.idx));
                         self.instruction(LocalSet(dst_ptr.idx));
                         self.free_temp_local(dst_mem.addr);
@@ -2242,7 +2359,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             AllocSize::Local(dst_byte_len.idx),
                             2,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.instruction(LocalGet(dst_mem.addr.idx));
                         self.instruction(LocalSet(dst_ptr.idx));
                         self.free_temp_local(dst_mem.addr);
@@ -2267,7 +2384,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             AllocSize::Local(dst_byte_len.idx),
                             2,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.instruction(LocalGet(dst_mem.addr.idx));
                         self.instruction(LocalSet(dst_ptr.idx));
                         self.free_temp_local(dst_mem.addr);
@@ -2289,7 +2406,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             AllocSize::Local(dst_byte_len.idx),
                             2,
                             Trap::StringOutOfBounds,
-                        );
+                        )?;
                         self.instruction(LocalGet(dst_mem.addr.idx));
                         self.instruction(LocalSet(dst_ptr.idx));
                         self.free_temp_local(dst_mem.addr);
@@ -2318,6 +2435,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
             (DataModel::LinearMemory(_), DataModel::LinearMemory(_)) => unreachable!(),
         }
+        Ok(())
     }
 
     /// Resets the hostcall fuel remaining for the strings in `tys` to the
@@ -2398,24 +2516,26 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src_enc: FE,
         dst_opts: &'c Options,
         dst_enc: FE,
-    ) -> WasmString<'c> {
+    ) -> Result<WasmString<'c>> {
         assert!(dst_enc.width() >= src_enc.width());
 
         // Validate the string's length is in-bounds. Note that `dst_enc` is
         // specifically used here since it's the larger of the two encodings.
         // The code-unit size of the src/dst is going to be the same so this is
         // the encoding to validate.
-        self.validate_string_length(src, dst_enc);
+        self.validate_string_length(src, dst_enc)?;
 
         let src_mem_opts = {
             match &src.opts.data_model {
-                DataModel::Gc {} => todo!("CM+GC"),
+                DataModel::Gc {} => bail!("CM+GC: linear-memory string copy cannot use GC source"),
                 DataModel::LinearMemory(opts) => opts,
             }
         };
         let dst_mem_opts = {
             match &dst_opts.data_model {
-                DataModel::Gc {} => todo!("CM+GC"),
+                DataModel::Gc {} => {
+                    bail!("CM+GC: linear-memory string copy cannot use GC destination")
+                }
                 DataModel::LinearMemory(opts) => opts,
             }
         };
@@ -2439,7 +2559,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 AllocSize::Local(dst_byte_len.idx),
                 dst_enc.align().into(),
                 Trap::StringOutOfBounds,
-            );
+            )?;
             WasmString {
                 ptr: dst_mem.addr,
                 len: dst_len,
@@ -2457,7 +2577,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             assert_eq!(dst_enc, FE::Utf16);
             Transcode::Latin1ToUtf16
         };
-        let transcode = self.transcoder(src, &dst, op);
+        let transcode = self.transcoder(src, &dst, op)?;
         self.instruction(LocalGet(src.ptr.idx));
         self.instruction(LocalGet(src.len.idx));
         self.instruction(LocalGet(dst.ptr.idx));
@@ -2465,7 +2585,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
 
         self.free_temp_local(dst_byte_len);
 
-        dst
+        Ok(dst)
     }
 
     // Corresponding function for `store_string_to_utf8` in the spec.
@@ -2485,17 +2605,19 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &WasmString<'_>,
         src_enc: FE,
         dst_opts: &'c Options,
-    ) -> WasmString<'c> {
+    ) -> Result<WasmString<'c>> {
         let src_mem_opts = match &src.opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory string deflate cannot use GC source"),
             DataModel::LinearMemory(opts) => opts,
         };
         let dst_mem_opts = match &dst_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => {
+                bail!("CM+GC: linear-memory string deflate cannot use GC destination")
+            }
             DataModel::LinearMemory(opts) => opts,
         };
 
-        self.validate_string_length(src, src_enc);
+        self.validate_string_length(src, src_enc)?;
 
         // Optimistically assume that the code unit length of the source is
         // all that's needed in the destination. Perform that allocation
@@ -2514,7 +2636,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 AllocSize::Local(dst_byte_len.idx),
                 1,
                 Trap::StringOutOfBounds,
-            );
+            )?;
             WasmString {
                 ptr: dst_mem.addr,
                 len: dst_len,
@@ -2528,7 +2650,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             FE::Utf16 => Transcode::Utf16ToUtf8,
             FE::Utf8 => unreachable!(),
         };
-        let transcode = self.transcoder(src, &dst, op);
+        let transcode = self.transcoder(src, &dst, op)?;
         self.instruction(LocalGet(src.ptr.idx));
         self.instruction(LocalGet(src.len.idx));
         self.instruction(LocalGet(dst.ptr.idx));
@@ -2553,7 +2675,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             FE::Utf16 => 3,
             _ => unreachable!(),
         };
-        self.validate_string_length_u8(src, factor);
+        self.validate_string_length_u8(src, factor)?;
         self.convert_src_len_to_dst(
             src.len.idx,
             src.opts.data_model.unwrap_memory().ptr(),
@@ -2573,7 +2695,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(new_byte_len.idx),
             1,
             Trap::StringOutOfBounds,
-        );
+        )?;
         self.instruction(LocalGet(new_byte_len.idx));
         self.instruction(LocalSet(dst_byte_len.idx));
         self.free_temp_local(new_byte_len);
@@ -2634,7 +2756,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(dst.len.idx),
             1,
             Trap::StringOutOfBounds,
-        );
+        )?;
         self.instruction(End);
 
         // If the first transcode was enough then assert that the returned
@@ -2655,7 +2777,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.free_temp_local(src_len_tmp);
         self.free_temp_local(dst_byte_len);
 
-        dst
+        Ok(dst)
     }
 
     // Corresponds to the `store_utf8_to_utf16` function in the spec.
@@ -2676,17 +2798,19 @@ impl<'a, 'b> Compiler<'a, 'b> {
         &mut self,
         src: &WasmString<'_>,
         dst_opts: &'c Options,
-    ) -> WasmString<'c> {
+    ) -> Result<WasmString<'c>> {
         let src_mem_opts = match &src.opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory utf8->utf16 cannot use GC source"),
             DataModel::LinearMemory(opts) => opts,
         };
         let dst_mem_opts = match &dst_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => {
+                bail!("CM+GC: linear-memory utf8->utf16 cannot use GC destination")
+            }
             DataModel::LinearMemory(opts) => opts,
         };
 
-        self.validate_string_length(src, FE::Utf16);
+        self.validate_string_length(src, FE::Utf16)?;
         self.convert_src_len_to_dst(
             src.len.idx,
             src_mem_opts.ptr(),
@@ -2702,7 +2826,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 AllocSize::Local(dst_byte_len.idx),
                 2,
                 Trap::StringOutOfBounds,
-            );
+            )?;
             WasmString {
                 ptr: dst_mem.addr,
                 len: dst_len,
@@ -2710,7 +2834,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
         };
 
-        let transcode = self.transcoder(src, &dst, Transcode::Utf8ToUtf16);
+        let transcode = self.transcoder(src, &dst, Transcode::Utf8ToUtf16)?;
         self.instruction(LocalGet(src.ptr.idx));
         self.instruction(LocalGet(src.len.idx));
         self.instruction(LocalGet(dst.ptr.idx));
@@ -2735,12 +2859,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::DoubleLocal(dst.len.idx),
             2,
             Trap::StringOutOfBounds,
-        );
+        )?;
         self.instruction(End); // end of shrink-to-fit
 
         self.free_temp_local(dst_byte_len);
 
-        dst
+        Ok(dst)
     }
 
     // Corresponds to `store_probably_utf16_to_latin1_or_utf16` in the spec.
@@ -2760,17 +2884,19 @@ impl<'a, 'b> Compiler<'a, 'b> {
         &mut self,
         src: &WasmString<'_>,
         dst_opts: &'c Options,
-    ) -> WasmString<'c> {
+    ) -> Result<WasmString<'c>> {
         let src_mem_opts = match &src.opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory compact utf16 cannot use GC source"),
             DataModel::LinearMemory(opts) => opts,
         };
         let dst_mem_opts = match &dst_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => {
+                bail!("CM+GC: linear-memory compact utf16 cannot use GC destination")
+            }
             DataModel::LinearMemory(opts) => opts,
         };
 
-        self.validate_string_length(src, FE::Utf16);
+        self.validate_string_length(src, FE::Utf16)?;
         self.convert_src_len_to_dst(src.len.idx, src_mem_opts.ptr(), dst_mem_opts.ptr());
         let dst_len = self.local_tee_new_tmp(dst_mem_opts.ptr());
         self.ptr_uconst(dst_mem_opts, 1);
@@ -2782,7 +2908,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 AllocSize::Local(dst_byte_len.idx),
                 2,
                 Trap::StringOutOfBounds,
-            );
+            )?;
             WasmString {
                 ptr: dst_mem.addr,
                 len: dst_len,
@@ -2797,7 +2923,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         );
         let src_byte_len = self.local_set_new_tmp(src_mem_opts.ptr());
 
-        let transcode = self.transcoder(src, &dst, Transcode::Utf16ToCompactProbablyUtf16);
+        let transcode = self.transcoder(src, &dst, Transcode::Utf16ToCompactProbablyUtf16)?;
         self.instruction(LocalGet(src.ptr.idx));
         self.instruction(LocalGet(src.len.idx));
         self.instruction(LocalGet(dst.ptr.idx));
@@ -2833,12 +2959,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(dst.len.idx),
             2,
             Trap::StringOutOfBounds,
-        );
+        )?;
 
         self.free_temp_local(dst_byte_len);
         self.free_temp_local(src_byte_len);
 
-        dst
+        Ok(dst)
     }
 
     // Corresponds to `store_string_to_latin1_or_utf16` in the spec.
@@ -2852,17 +2978,19 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &WasmString<'_>,
         src_enc: FE,
         dst_opts: &'c Options,
-    ) -> WasmString<'c> {
+    ) -> Result<WasmString<'c>> {
         let src_mem_opts = match &src.opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory string_to_compact cannot use GC source"),
             DataModel::LinearMemory(opts) => opts,
         };
         let dst_mem_opts = match &dst_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => {
+                bail!("CM+GC: linear-memory string_to_compact cannot use GC destination")
+            }
             DataModel::LinearMemory(opts) => opts,
         };
 
-        self.validate_string_length(src, src_enc);
+        self.validate_string_length(src, src_enc)?;
 
         self.convert_src_len_to_dst(src.len.idx, src_mem_opts.ptr(), dst_mem_opts.ptr());
         let dst_len = self.local_tee_new_tmp(dst_mem_opts.ptr());
@@ -2873,7 +3001,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 AllocSize::Local(dst_byte_len.idx),
                 2,
                 Trap::StringOutOfBounds,
-            );
+            )?;
             WasmString {
                 ptr: dst_mem.addr,
                 len: dst_len,
@@ -2889,8 +3017,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
             FE::Utf16 => (Transcode::Utf16ToLatin1, Transcode::Utf16ToCompactUtf16),
             FE::Latin1 => unreachable!(),
         };
-        let transcode_latin1 = self.transcoder(src, &dst, latin1);
-        let transcode_utf16 = self.transcoder(src, &dst, utf16);
+        let transcode_latin1 = self.transcoder(src, &dst, latin1)?;
+        let transcode_utf16 = self.transcoder(src, &dst, utf16)?;
         self.instruction(LocalGet(src.ptr.idx));
         self.instruction(LocalGet(src.len.idx));
         self.instruction(LocalGet(dst.ptr.idx));
@@ -2919,7 +3047,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(dst.len.idx),
             2,
             Trap::StringOutOfBounds,
-        );
+        )?;
         self.instruction(End);
 
         // In this block the latin1 encoding failed. The host transcode
@@ -2931,7 +3059,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
 
         // For utf8 validate that the inflated size is still within bounds.
         if src_enc.width() == 1 {
-            self.validate_string_length_u8(src, 2);
+            self.validate_string_length_u8(src, 2)?;
         }
 
         // Reallocate the buffer with twice the source code units in byte
@@ -2947,7 +3075,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(new_byte_len.idx),
             2,
             Trap::StringOutOfBounds,
-        );
+        )?;
         self.instruction(LocalGet(new_byte_len.idx));
         self.instruction(LocalSet(dst_byte_len.idx));
         self.free_temp_local(new_byte_len);
@@ -2989,7 +3117,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::DoubleLocal(dst.len.idx),
             2,
             Trap::StringOutOfBounds,
-        );
+        )?;
         self.instruction(End);
 
         // Tag the returned pointer as utf16
@@ -3003,17 +3131,18 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.free_temp_local(src_len_tmp);
         self.free_temp_local(dst_byte_len);
 
-        dst
+        Ok(dst)
     }
 
-    fn validate_string_length(&mut self, src: &WasmString<'_>, dst: FE) {
-        self.validate_string_length_u8(src, dst.width());
+    fn validate_string_length(&mut self, src: &WasmString<'_>, dst: FE) -> Result<()> {
+        self.validate_string_length_u8(src, dst.width())?;
         self.consume_hostcall_fuel(src, dst);
+        Ok(())
     }
 
-    fn validate_string_length_u8(&mut self, s: &WasmString<'_>, dst: u8) {
+    fn validate_string_length_u8(&mut self, s: &WasmString<'_>, dst: u8) -> Result<()> {
         let mem_opts = match &s.opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory string length check cannot use GC"),
             DataModel::LinearMemory(opts) => opts,
         };
 
@@ -3026,6 +3155,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.instruction(If(BlockType::Empty));
         self.trap(Trap::StringOutOfBounds);
         self.instruction(End);
+        Ok(())
     }
 
     fn transcoder(
@@ -3033,10 +3163,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &WasmString<'_>,
         dst: &WasmString<'_>,
         op: Transcode,
-    ) -> FuncIndex {
+    ) -> Result<FuncIndex> {
         match (src.opts.data_model, dst.opts.data_model) {
             (DataModel::Gc {}, _) | (_, DataModel::Gc {}) => {
-                todo!("CM+GC")
+                bail!("CM+GC: linear-memory transcoder cannot use GC data model")
             }
             (
                 DataModel::LinearMemory(LinearMemoryOptions {
@@ -3047,13 +3177,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     memory: Some((dst_mem, dst_ty)),
                     realloc: _,
                 }),
-            ) => self.module.import_transcoder(Transcoder {
+            ) => Ok(self.module.import_transcoder(Transcoder {
                 from_memory: src_mem,
                 from_memory64: src_ty.idx_type == IndexType::I64,
                 to_memory: dst_mem,
                 to_memory64: dst_ty.idx_type == IndexType::I64,
                 op,
-            }),
+            })),
             (DataModel::LinearMemory(LinearMemoryOptions { memory: None, .. }), _)
             | (_, DataModel::LinearMemory(LinearMemoryOptions { memory: None, .. })) => {
                 unreachable!()
@@ -3077,13 +3207,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src_element_align: u32,
         dst_element_size: u32,
         dst_element_align: u32,
-    ) -> SequenceTranslation<'c> {
+    ) -> Result<SequenceTranslation<'c>> {
         let src_mem_opts = match &src.opts().data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: sequence translation cannot use GC source"),
             DataModel::LinearMemory(opts) => opts,
         };
         let dst_mem_opts = match &dst.opts().data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: sequence translation cannot use GC destination"),
             DataModel::LinearMemory(opts) => opts,
         };
 
@@ -3104,7 +3234,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.ptr_load(mem);
                 self.ptr_load(&mem.bump(src_mem_opts.ptr_size().into()));
             }
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => {
+                bail!("CM+GC: linear-memory sequence translation cannot use GC source")
+            }
         }
         let src_len = self.local_set_new_tmp(src_mem_opts.ptr());
         let src_ptr = self.local_set_new_tmp(src_mem_opts.ptr());
@@ -3133,7 +3265,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(src_byte_len.idx),
             src_element_align,
             Trap::ListOutOfBounds,
-        );
+        )?;
 
         // Here `realloc` is invoked (in a `malloc`-like fashion) to allocate
         // space for the sequence in the destination memory. This will also
@@ -3144,7 +3276,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             AllocSize::Local(dst_byte_len.idx),
             dst_element_align,
             Trap::ListOutOfBounds,
-        );
+        )?;
 
         self.free_temp_local(src_byte_len);
         self.free_temp_local(dst_byte_len);
@@ -3178,7 +3310,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             None
         };
 
-        SequenceTranslation {
+        Ok(SequenceTranslation {
             src_len,
             src_mem,
             dst_mem,
@@ -3187,7 +3319,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             src_mem_opts,
             dst_mem_opts,
             loop_state,
-        }
+        })
     }
 
     /// Shared epilogue for translating list-like sequences.
@@ -3195,7 +3327,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
     /// If a loop was opened, emits: decrement remaining, BrIf to loop
     /// head, End loop, End block, and frees iteration locals. Then stores
     /// the ptr/len pair into the destination and frees all temporaries.
-    fn end_translate_sequence(&mut self, seq: SequenceTranslation<'_>, dst: &Destination) {
+    fn end_translate_sequence(
+        &mut self,
+        seq: SequenceTranslation<'_>,
+        dst: &Destination,
+    ) -> Result<()> {
         if let Some(loop_state) = seq.loop_state {
             // Update the remaining count, falling through to break out if
             // it's zero now.
@@ -3237,13 +3373,14 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.ptr_store(&mem.bump(seq.dst_mem_opts.ptr_size().into()));
             }
             Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
+                bail!("CM+GC: linear-memory sequence translation cannot write GC destination")
             }
         }
 
         self.free_temp_local(seq.src_len);
         self.free_temp_local(seq.src_mem.addr);
         self.free_temp_local(seq.dst_mem.addr);
+        Ok(())
     }
 
     fn translate_list(
@@ -3252,7 +3389,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_element_ty = &self.types[src_ty].element;
         let dst_element_ty = match dst_ty {
             InterfaceType::List(r) => &self.types[*r].element,
@@ -3276,7 +3413,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let (src_size, src_align) = self.types.size_align(src_mem_opts, src_element_ty);
         let (dst_size, dst_align) = self.types.size_align(dst_mem_opts, dst_element_ty);
 
-        let seq = self.begin_translate_sequence(src, dst, src_size, src_align, dst_size, dst_align);
+        let seq =
+            self.begin_translate_sequence(src, dst, src_size, src_align, dst_size, dst_align)?;
 
         if let Some(ref loop_state) = seq.loop_state {
             let element_src = Source::Memory(Memory {
@@ -3289,7 +3427,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 offset: 0,
                 addr: TempLocal::new(loop_state.cur_dst_ptr.idx, loop_state.cur_dst_ptr.ty),
             });
-            self.translate(src_element_ty, &element_src, dst_element_ty, &element_dst);
+            self.translate(src_element_ty, &element_src, dst_element_ty, &element_dst)?;
 
             if src_size > 0 {
                 self.instruction(LocalGet(loop_state.cur_src_ptr.idx));
@@ -3305,7 +3443,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
         }
 
-        self.end_translate_sequence(seq, dst);
+        self.end_translate_sequence(seq, dst)
     }
 
     /// Translates a map from one component's memory to another.
@@ -3319,13 +3457,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_mem_opts = match &src.opts().data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: `map` is not supported with the GC data model"),
             DataModel::LinearMemory(opts) => opts,
         };
         let dst_mem_opts = match &dst.opts().data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: `map` is not supported with the GC data model"),
             DataModel::LinearMemory(opts) => opts,
         };
 
@@ -3373,7 +3511,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             src_entry_align,
             dst_tuple_size,
             dst_entry_align,
-        );
+        )?;
 
         if let Some(ref loop_state) = seq.loop_state {
             let key_src = Source::Memory(Memory {
@@ -3386,7 +3524,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 offset: 0,
                 addr: TempLocal::new(loop_state.cur_dst_ptr.idx, dst_mem_opts.ptr()),
             });
-            self.translate(&src_map_ty.key, &key_src, &dst_map_ty.key, &key_dst);
+            self.translate(&src_map_ty.key, &key_src, &dst_map_ty.key, &key_dst)?;
 
             let value_src = Source::Memory(Memory {
                 opts: seq.src_opts,
@@ -3398,7 +3536,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 offset: dst_value_offset,
                 addr: TempLocal::new(loop_state.cur_dst_ptr.idx, dst_mem_opts.ptr()),
             });
-            self.translate(&src_map_ty.value, &value_src, &dst_map_ty.value, &value_dst);
+            self.translate(&src_map_ty.value, &value_src, &dst_map_ty.value, &value_dst)?;
 
             // Advance past value + trailing padding to the next entry
             if src_tuple_size > 0 {
@@ -3415,7 +3553,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
         }
 
-        self.end_translate_sequence(seq, dst);
+        self.end_translate_sequence(seq, dst)
     }
 
     fn calculate_list_byte_len(
@@ -3533,7 +3671,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::Record(r) => &self.types[*r],
@@ -3561,7 +3699,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     if let Some(local) = src_local {
                         self.free_temp_local(local);
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -3571,7 +3709,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // fields' names
         let mut src_fields = HashMap::new();
         for (i, src) in src
-            .aggregate_field_srcs(self.types, src_ty.fields.iter().map(|f| f.ty))
+            .aggregate_field_srcs(self.types, src_ty.fields.iter().map(|f| f.ty))?
+            .into_iter()
             .enumerate()
         {
             let field = &src_ty.fields[i];
@@ -3587,11 +3726,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
         //
         // TODO: should that lookup be fallible with subtyping?
         let (dsts, dst_struct) =
-            dst.aggregate_field_dsts(self.types, dst_ty.fields.iter().map(|f| f.ty));
-        for (i, dst) in dsts.enumerate() {
+            dst.aggregate_field_dsts(self.types, dst_ty.fields.iter().map(|f| f.ty))?;
+        for (i, dst) in dsts.into_iter().enumerate() {
             let field = &dst_ty.fields[i];
             let (src, src_ty) = &src_fields[&field.name];
-            self.translate(src_ty, src, &field.ty, &dst);
+            self.translate(src_ty, src, &field.ty, &dst)?;
         }
 
         if let Some(ty) = dst_struct {
@@ -3601,6 +3740,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         if let Some(local) = src_local {
             self.free_temp_local(local);
         }
+        Ok(())
     }
 
     fn translate_flags(
@@ -3609,7 +3749,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::Flags(r) => &self.types[*r],
@@ -3629,11 +3769,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
             FlagsSize::Size0 => {}
             FlagsSize::Size1 => {
                 let mask = if cnt == 8 { 0xff } else { (1 << cnt) - 1 };
-                self.convert_u8_mask(src, dst, mask);
+                self.convert_u8_mask(src, dst, mask)?;
             }
             FlagsSize::Size2 => {
                 let mask = if cnt == 16 { 0xffff } else { (1 << cnt) - 1 };
-                self.convert_u16_mask(src, dst, mask);
+                self.convert_u16_mask(src, dst, mask)?;
             }
             FlagsSize::Size4Plus(1) => {
                 let mask = if cnt % 32 != 0 {
@@ -3641,22 +3781,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 } else {
                     0xffffffff
                 };
-                self.convert_u32_mask(src, dst, mask);
+                self.convert_u32_mask(src, dst, mask)?;
             }
             FlagsSize::Size4Plus(n) => {
-                let srcs = src.record_field_srcs(self.types, (0..n).map(|_| InterfaceType::U32));
-                let dsts = dst.record_field_dsts(self.types, (0..n).map(|_| InterfaceType::U32));
+                let srcs = src.record_field_srcs(self.types, (0..n).map(|_| InterfaceType::U32))?;
+                let dsts = dst.record_field_dsts(self.types, (0..n).map(|_| InterfaceType::U32))?;
                 let n = usize::from(n);
-                for (i, (src, dst)) in srcs.zip(dsts).enumerate() {
+                for (i, (src, dst)) in srcs.into_iter().zip(dsts.into_iter()).enumerate() {
                     let mask = if i == n - 1 && (cnt % 32 != 0) {
                         (1 << (cnt % 32)) - 1
                     } else {
                         0xffffffff
                     };
-                    self.convert_u32_mask(&src, &dst, mask);
+                    self.convert_u32_mask(&src, &dst, mask)?;
                 }
             }
         }
+        Ok(())
     }
 
     fn translate_tuple(
@@ -3665,7 +3806,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::Tuple(t) => &self.types[*t],
@@ -3697,17 +3838,20 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     if let Some(local) = src_local {
                         self.free_temp_local(local);
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
 
-        let srcs = src
-            .aggregate_field_srcs(self.types, src_ty.types.iter().copied())
-            .zip(src_ty.types.iter());
-        let (dsts, dst_struct) = dst.aggregate_field_dsts(self.types, dst_ty.types.iter().copied());
-        for ((src, src_ty), (dst, dst_ty)) in srcs.zip(dsts.zip(dst_ty.types.iter())) {
-            self.translate(src_ty, &src, dst_ty, &dst);
+        let srcs = src.aggregate_field_srcs(self.types, src_ty.types.iter().copied())?;
+        let (dsts, dst_struct) =
+            dst.aggregate_field_dsts(self.types, dst_ty.types.iter().copied())?;
+        for ((src, src_ty), (dst, dst_ty)) in srcs
+            .into_iter()
+            .zip(src_ty.types.iter())
+            .zip(dsts.into_iter().zip(dst_ty.types.iter()))
+        {
+            self.translate(src_ty, &src, dst_ty, &dst)?;
         }
 
         if let Some(ty) = dst_struct {
@@ -3717,6 +3861,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         if let Some(local) = src_local {
             self.free_temp_local(local);
         }
+        Ok(())
     }
 
     /// If `src` is a struct field or array element holding a whole GC object,
@@ -3769,7 +3914,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::FixedLengthList(t) => &self.types[*t],
@@ -3795,11 +3940,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
             // Generate custom code for memory to memory copy
             (Source::Memory(src_mem), Destination::Memory(dst_mem)) => {
                 let src_mem_opts = match &src_mem.opts.data_model {
-                    DataModel::Gc {} => todo!("CM+GC"),
+                    DataModel::Gc {} => {
+                        bail!("CM+GC: linear-memory fixed-length list cannot use GC source")
+                    }
                     DataModel::LinearMemory(opts) => opts,
                 };
                 let dst_mem_opts = match &dst_mem.opts.data_model {
-                    DataModel::Gc {} => todo!("CM+GC"),
+                    DataModel::Gc {} => {
+                        bail!("CM+GC: linear-memory fixed-length list cannot use GC destination")
+                    }
                     DataModel::LinearMemory(opts) => opts,
                 };
                 let src_element_bytes = self.types.size_align(src_mem_opts, &src_ty.element).0;
@@ -3838,7 +3987,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     offset: 0,
                     addr: TempLocal::new(cur_dst_ptr.idx, cur_dst_ptr.ty),
                 });
-                self.translate(&src_ty.element, &element_src, &dst_ty.element, &element_dst);
+                self.translate(&src_ty.element, &element_src, &dst_ty.element, &element_dst)?;
 
                 // Update the two loop pointers
                 self.instruction(LocalGet(cur_src_ptr.idx));
@@ -3866,7 +4015,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.free_temp_local(cur_dst_ptr);
                 self.free_temp_local(cur_src_ptr);
                 self.free_temp_local(remaining);
-                return;
+                return Ok(());
             }
             // for the non-memory-to-memory case fall back to using generic tuple translation
             (_, _) => {
@@ -3876,14 +4025,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         && dst_ty.size as usize <= MAX_FLAT_PARAMS
                 );
                 let srcs =
-                    src.record_field_srcs(self.types, (0..src_ty.size).map(|_| src_ty.element));
+                    src.record_field_srcs(self.types, (0..src_ty.size).map(|_| src_ty.element))?;
                 let dsts =
-                    dst.record_field_dsts(self.types, (0..dst_ty.size).map(|_| dst_ty.element));
-                for (src, dst) in srcs.zip(dsts) {
-                    self.translate(&src_ty.element, &src, &dst_ty.element, &dst);
+                    dst.record_field_dsts(self.types, (0..dst_ty.size).map(|_| dst_ty.element))?;
+                for (src, dst) in srcs.into_iter().zip(dsts.into_iter()) {
+                    self.translate(&src_ty.element, &src, &dst_ty.element, &dst)?;
                 }
             }
         }
+        Ok(())
     }
 
     fn translate_variant(
@@ -3892,7 +4042,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::Variant(t) => &self.types[*t],
@@ -3922,7 +4072,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     dst_ty: dst_case_ty.as_ref(),
                 }
             });
-        self.convert_variant(src, &src_info, dst, &dst_info, iter);
+        self.convert_variant(src, &src_info, dst, &dst_info, iter)
     }
 
     fn gc_variant_rec_group(&mut self, base_ty: u32) -> Vec<u32> {
@@ -3940,7 +4090,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::Enum(t) => &self.types[*t],
@@ -3967,7 +4117,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             },
             Source::Struct(s) => self.struct_get_u(s),
             Source::Array(a) => self.array_get_u(a),
-            Source::GcRef(_) => todo!("CM+GC"),
+            Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for enum"),
         }
         let tmp = self.local_tee_new_tmp(ValType::I32);
 
@@ -3996,11 +4146,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Destination::Struct(_) | Destination::Array(_) => {
                 self.local_get_tmp(&tmp);
             }
-            Destination::GcRef(_) => {
-                todo!("CM+GC")
-            }
+            Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for enum"),
         }
         self.free_temp_local(tmp);
+        Ok(())
     }
 
     fn translate_option(
@@ -4009,7 +4158,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty].ty;
         let dst_ty = match dst_ty {
             InterfaceType::Option(t) => &self.types[*t].ty,
@@ -4041,7 +4190,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 },
             ]
             .into_iter(),
-        );
+        )
     }
 
     fn translate_result(
@@ -4050,7 +4199,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let src_ty = &self.types[src_ty];
         let dst_ty = match dst_ty {
             InterfaceType::Result(t) => &self.types[*t],
@@ -4080,7 +4229,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 },
             ]
             .into_iter(),
-        );
+        )
     }
 
     fn convert_variant<'c>(
@@ -4090,7 +4239,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst: &Destination,
         dst_info: &VariantInfo,
         src_cases: impl ExactSizeIterator<Item = VariantCase<'c>>,
-    ) {
+    ) -> Result<()> {
         let cases: Vec<_> = src_cases.collect();
         let src_has_payload = cases.iter().any(|c| c.src_ty.is_some());
         let dst_has_payload = cases.iter().any(|c| c.dst_ty.is_some());
@@ -4236,7 +4385,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             ty: dst_case_ty,
                             field: 1,
                         });
-                        self.translate(src_ty, src_payload, dst_ty, &dst_payload);
+                        self.translate(src_ty, src_payload, dst_ty, &dst_payload)?;
                     }
                     (_, None, None) => {}
                     _ => unimplemented!(),
@@ -4268,7 +4417,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 // the dst/src.
                 match (src_payload_opt.as_ref(), src_ty, dst_ty) {
                     (Some(src_payload), Some(src_ty), Some(dst_ty)) => {
-                        self.translate(src_ty, src_payload, dst_ty, &dst_payload);
+                        self.translate(src_ty, src_payload, dst_ty, &dst_payload)?;
                     }
                     (_, None, None) => {}
                     _ => unimplemented!(),
@@ -4311,6 +4460,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         if let Some(local) = src_nested_local {
             self.free_temp_local(local);
         }
+        Ok(())
     }
 
     fn translate_future(
@@ -4319,13 +4469,16 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
+        if src.opts().data_model.is_gc() || dst.opts().data_model.is_gc() {
+            bail!("CM+GC: `future` is not supported with the GC data model");
+        }
         let dst_ty = match dst_ty {
             InterfaceType::Future(t) => *t,
             _ => panic!("expected a `Future`"),
         };
         let transfer = self.module.import_future_transfer();
-        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer)
     }
 
     fn translate_stream(
@@ -4334,13 +4487,16 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
+        if src.opts().data_model.is_gc() || dst.opts().data_model.is_gc() {
+            bail!("CM+GC: `stream` is not supported with the GC data model");
+        }
         let dst_ty = match dst_ty {
             InterfaceType::Stream(t) => *t,
             _ => panic!("expected a `Stream`"),
         };
         let transfer = self.module.import_stream_transfer();
-        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer)
     }
 
     fn translate_error_context(
@@ -4349,13 +4505,16 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
+        if src.opts().data_model.is_gc() || dst.opts().data_model.is_gc() {
+            bail!("CM+GC: `error-context` is not supported with the GC data model");
+        }
         let dst_ty = match dst_ty {
             InterfaceType::ErrorContext(t) => *t,
             _ => panic!("expected an `ErrorContext`"),
         };
         let transfer = self.module.import_error_context_transfer();
-        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer)
     }
 
     fn translate_own(
@@ -4364,7 +4523,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let dst_ty = match dst_ty {
             InterfaceType::Own(t) => *t,
             _ => panic!("expected an `Own`"),
@@ -4381,9 +4540,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 dst_ty.as_u32(),
                 dst,
             );
+            Ok(())
         } else {
             let transfer = self.module.import_resource_transfer_own();
-            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer)
         }
     }
 
@@ -4393,7 +4553,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src: &Source<'_>,
         dst_ty: &InterfaceType,
         dst: &Destination,
-    ) {
+    ) -> Result<()> {
         let dst_ty = match dst_ty {
             InterfaceType::Borrow(t) => *t,
             _ => panic!("expected an `Borrow`"),
@@ -4411,9 +4571,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     0,
                     dst,
                 );
+                Ok(())
             } else {
                 let transfer = self.module.import_resource_transfer_borrow_to_owner(src_ty);
-                self.translate_handle_types(src, &[], dst, transfer);
+                self.translate_handle_types(src, &[], dst, transfer)
             }
         } else {
             let dst_gc = dst.opts().data_model.is_gc();
@@ -4427,9 +4588,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     dst_ty.as_u32(),
                     dst,
                 );
+                Ok(())
             } else {
                 let transfer = self.module.import_resource_transfer_borrow();
-                self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+                self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer)
             }
         }
     }
@@ -4489,12 +4651,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_ty: Option<u32>,
         dst: &Destination,
         transfer: FuncIndex,
-    ) {
+    ) -> Result<()> {
         let types: &[u32] = match dst_ty {
             Some(dst_ty) => &[src_ty, dst_ty],
             None => &[src_ty],
         };
-        self.translate_handle_types(src, types, dst, transfer);
+        self.translate_handle_types(src, types, dst, transfer)
     }
 
     /// As [`Self::translate_handle`], except that `types` gives exactly the
@@ -4505,12 +4667,14 @@ impl<'a, 'b> Compiler<'a, 'b> {
         types: &[u32],
         dst: &Destination,
         transfer: FuncIndex,
-    ) {
+    ) -> Result<()> {
         self.push_dst_addr(dst);
         match src {
             Source::Memory(mem) => self.i32_load(mem),
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => {
+                bail!("CM+GC: linear-memory handle transfer cannot use GC source")
+            }
         }
         for ty in types {
             self.instruction(I32Const(*ty as i32));
@@ -4523,8 +4687,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
             // leave the transferred `i32` rep on the operand stack for the enclosing
             // `struct.new` / `array.set`.
             Destination::Struct(_) | Destination::Array(_) => {}
-            Destination::GcRef(_) => todo!("CM+GC"),
+            Destination::GcRef(_) => {
+                bail!("CM+GC: linear-memory handle transfer cannot write GC ref destination")
+            }
         }
+        Ok(())
     }
 
     /// Loads the `may_leave` flag for the given instance, traps with `trap` if
@@ -4611,9 +4778,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
         opts: &'c Options,
         abi: &CanonicalAbiInfo,
         oob_trap: Trap,
-    ) -> Memory<'c> {
+    ) -> Result<Memory<'c>> {
         match &opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory malloc_abi cannot use GC options"),
             DataModel::LinearMemory(mem_opts) => {
                 let (size, align) = mem_opts.sizealign(abi);
                 let size = AllocSize::Const(size);
@@ -4633,9 +4800,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
         size: AllocSize,
         align: u32,
         oob_trap: Trap,
-    ) -> Memory<'c> {
+    ) -> Result<Memory<'c>> {
         match &opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory malloc cannot use GC options"),
             DataModel::LinearMemory(mem_opts) => {
                 let realloc = mem_opts.realloc.unwrap();
                 self.ptr_uconst(mem_opts, 0);
@@ -4662,9 +4829,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
         size: AllocSize,
         align: u32,
         oob_trap: Trap,
-    ) {
+    ) -> Result<()> {
         match &opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => bail!("CM+GC: linear-memory realloc cannot use GC options"),
             DataModel::LinearMemory(mem_opts) => {
                 let realloc = mem_opts.realloc.unwrap();
                 self.instruction(LocalGet(ptr.idx));
@@ -4686,9 +4853,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
         addr: TempLocal,
         abi: &CanonicalAbiInfo,
         oob_trap: Trap,
-    ) -> Memory<'c> {
+    ) -> Result<Memory<'c>> {
         match &opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => {
+                bail!("CM+GC: linear-memory memory_operand_abi cannot use GC options")
+            }
             DataModel::LinearMemory(mem_opts) => {
                 let (size, align) = mem_opts.sizealign(abi);
                 self.memory_operand(opts, addr, AllocSize::Const(size), align, oob_trap)
@@ -4705,13 +4874,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
         size: AllocSize,
         align: u32,
         oob_trap: Trap,
-    ) -> Memory<'c> {
-        self.validate_guest_pointer(opts, &addr, &size, align, oob_trap);
-        Memory {
+    ) -> Result<Memory<'c>> {
+        self.validate_guest_pointer(opts, &addr, &size, align, oob_trap)?;
+        Ok(Memory {
             addr,
             opts,
             offset: 0,
-        }
+        })
     }
 
     /// Validates that the guest pointer `addr` is in-bounds for `size` amount
@@ -4728,9 +4897,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
         size: &AllocSize,
         align: u32,
         oob_trap: Trap,
-    ) {
+    ) -> Result<()> {
         let mem_opts = match &opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
+            DataModel::Gc {} => {
+                bail!("CM+GC: linear-memory pointer validation cannot use GC options")
+            }
             DataModel::LinearMemory(mem_opts) => mem_opts,
         };
 
@@ -4792,6 +4963,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.instruction(End);
         self.trap(oob_trap);
         self.instruction(End);
+        Ok(())
     }
 
     /// Generates a new local in this function of the `ty` specified,
@@ -5576,11 +5748,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     fn interface_types_zero_copy_match(&self, src: &InterfaceType, dst: &InterfaceType) -> bool {
-        // Only lossless fixed-width integers and immutable aggregates composed
-        // of them may skip canonical lowering. `bool`/`char`/`string`/`flags`/
-        // `enum`/`variant`/`option`/`result`/`fixed-length list`/handles and
-        // `f32`/`f64` (which require NaN canonicalization) must always run the
-        // canonical lowering path.
+        // Only lossless fixed-width integers and immutable flat aggregates
+        // composed of them may skip canonical lowering. Nested `list<T>` inside
+        // records/tuples/lists is excluded so every inner list still runs its
+        // `MAX_LIST_BYTE_LENGTH` check (while the inner list itself can still
+        // zero-copy). `bool`/`char`/`string`/`flags`/`enum`/`variant`/`option`/
+        // `result`/`fixed-length list`/handles and `f32`/`f64` (which require
+        // NaN canonicalization) must always run the canonical lowering path.
         match (src, dst) {
             (InterfaceType::U8, InterfaceType::U8)
             | (InterfaceType::S8, InterfaceType::S8)
@@ -5606,13 +5780,24 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         x.name == y.name && self.interface_types_zero_copy_match(&x.ty, &y.ty)
                     })
             }
-            (InterfaceType::List(a), InterfaceType::List(b)) => self
-                .interface_types_zero_copy_match(
-                    &self.types[*a].element,
-                    &self.types[*b].element,
-                ),
             _ => false,
         }
+    }
+
+    fn interface_types_bulk_copy_match(&self, src: &InterfaceType, dst: &InterfaceType) -> bool {
+        matches!(
+            (src, dst),
+            (InterfaceType::U8, InterfaceType::U8)
+                | (InterfaceType::S8, InterfaceType::S8)
+                | (InterfaceType::U16, InterfaceType::U16)
+                | (InterfaceType::S16, InterfaceType::S16)
+                | (InterfaceType::U32, InterfaceType::U32)
+                | (InterfaceType::S32, InterfaceType::S32)
+                | (InterfaceType::U64, InterfaceType::U64)
+                | (InterfaceType::S64, InterfaceType::S64)
+                | (InterfaceType::Float32, InterfaceType::Float32)
+                | (InterfaceType::Float64, InterfaceType::Float64)
+        )
     }
 
     fn gc_type_is_deeply_immutable(&self, root_mod_ty: ModuleInternedTypeIndex) -> bool {
@@ -5653,29 +5838,72 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_element_ty: &InterfaceType,
         dst: &Destination,
         fixed_len: Option<u32>,
-    ) {
+    ) -> Result<()> {
         if fixed_len.is_none()
-            && self.module.tunables.cm_gc_zero_copy
             && matches!(src.opts().data_model, DataModel::Gc {})
             && matches!(dst.opts().data_model, DataModel::Gc {})
-            && self.interface_types_zero_copy_match(src_element_ty, dst_element_ty)
         {
-            let src_ref_ty = self.extract_gc_array_src_ref_ty(src);
-            let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
-            if self.gc_array_is_immutable_match(src_ref_ty, dst_ref_ty) {
-                let (src_arr_local, _) = self.extract_gc_array_src(src);
-                let (_, _, _, _, src_field) = self.gc_array_type_details(src_ref_ty);
-                self.instruction(LocalGet(src_arr_local.idx));
-                self.instruction(ArrayLen);
-                let len_local = self.local_set_new_tmp(ValType::I32);
-                self.check_gc_list_byte_len(len_local.idx, &src_field.element_type);
-                self.free_temp_local(len_local);
-                self.instruction(LocalGet(src_arr_local.idx));
-                if src_ref_ty.nullable {
-                    self.instruction(RefAsNonNull);
+            if self.module.tunables.cm_gc_zero_copy
+                && self.interface_types_zero_copy_match(src_element_ty, dst_element_ty)
+            {
+                let src_ref_ty = self.extract_gc_array_src_ref_ty(src);
+                let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+                if self.gc_array_is_immutable_match(src_ref_ty, dst_ref_ty) {
+                    let (src_arr_local, _) = self.extract_gc_array_src(src);
+                    let (_, _, _, _, src_field) = self.gc_array_type_details(src_ref_ty);
+                    self.instruction(LocalGet(src_arr_local.idx));
+                    self.instruction(ArrayLen);
+                    let len_local = self.local_set_new_tmp(ValType::I32);
+                    self.check_gc_list_byte_len(len_local.idx, &src_field.element_type);
+                    self.free_temp_local(len_local);
+                    self.instruction(LocalGet(src_arr_local.idx));
+                    if src_ref_ty.nullable {
+                        self.instruction(RefAsNonNull);
+                    }
+                    self.free_temp_local(src_arr_local);
+                    return Ok(());
                 }
-                self.free_temp_local(src_arr_local);
-                return;
+            }
+
+            if self.interface_types_bulk_copy_match(src_element_ty, dst_element_ty) {
+                let src_ref_ty = self.extract_gc_array_src_ref_ty(src);
+                let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+                let (src_arr_ty, _, _, _, src_field) = self.gc_array_type_details(src_ref_ty);
+                let (dst_arr_ty, dst_mod_ty, _, _, dst_field) =
+                    self.gc_array_type_details(dst_ref_ty);
+                if src_field.element_type == dst_field.element_type {
+                    let (src_arr_local, _) = self.extract_gc_array_src(src);
+                    self.instruction(LocalGet(src_arr_local.idx));
+                    self.instruction(ArrayLen);
+                    let len_local = self.local_set_new_tmp(ValType::I32);
+                    self.check_gc_list_byte_len(len_local.idx, &src_field.element_type);
+
+                    let non_null_dst_ref = RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(dst_arr_ty),
+                    };
+                    self.instruction(LocalGet(len_local.idx));
+                    self.instruction(I32Eqz);
+                    self.instruction(If(BlockType::Result(ValType::Ref(non_null_dst_ref))));
+                    self.instruction(ArrayNewFixed {
+                        array_type_index: dst_arr_ty,
+                        array_size: 0,
+                    });
+                    self.instruction(Else);
+                    self.instruction(LocalGet(src_arr_local.idx));
+                    if src_ref_ty.nullable {
+                        self.instruction(RefAsNonNull);
+                    }
+                    let copy_fn =
+                        self.module
+                            .import_gc_array_copy(src_arr_ty, dst_arr_ty, dst_mod_ty);
+                    self.instruction(Call(copy_fn.as_u32()));
+                    self.instruction(End);
+
+                    self.free_temp_local(len_local);
+                    self.free_temp_local(src_arr_local);
+                    return Ok(());
+                }
             }
         }
         // Fast/special unrolled paths when the linear-memory side is flattened
@@ -5699,7 +5927,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         nullable: false,
                         heap_type: HeapType::Concrete(work_arr_ty),
                     }));
-                    let srcs = src.record_field_srcs(self.types, (0..n).map(|_| *src_element_ty));
+                    let srcs = src.record_field_srcs(self.types, (0..n).map(|_| *src_element_ty))?;
                     for (i, elem_src) in (0..n).zip(srcs) {
                         self.instruction(LocalGet(work_arr_local.idx));
                         self.instruction(I32Const(i as i32));
@@ -5711,7 +5939,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             packed: dst_packed,
                             elem_ref_ty: dst_elem_ref_ty,
                         });
-                        self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst);
+                        self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
                         self.instruction(ArraySet(work_arr_ty));
                     }
                     self.instruction(LocalGet(work_arr_local.idx));
@@ -5723,7 +5951,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     }
                     self.free_temp_local(work_arr_local);
                 }
-                return;
+                return Ok(());
             }
 
             if matches!(dst.opts().data_model, DataModel::LinearMemory(_))
@@ -5740,7 +5968,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.trap(Trap::ListOutOfBounds);
                 self.instruction(End);
 
-                let dsts = dst.record_field_dsts(self.types, (0..n).map(|_| *dst_element_ty));
+                let dsts = dst.record_field_dsts(self.types, (0..n).map(|_| *dst_element_ty))?;
                 for (i, elem_dst) in (0..n).zip(dsts) {
                     let elem_src = Source::Array(GcArray {
                         opts: src.opts(),
@@ -5750,10 +5978,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         packed: src_packed,
                         elem_ref_ty: src_elem_ref_ty,
                     });
-                    self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst);
+                    self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
                 }
                 self.free_temp_local(src_arr_local);
-                return;
+                return Ok(());
             }
         }
 
@@ -5833,7 +6061,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             AllocSize::Local(src_byte_len.idx),
                             src_elem_align,
                             Trap::ListOutOfBounds,
-                        );
+                        )?;
                         self.free_temp_local(src_byte_len);
 
                         let len_local = if src_mem_opts.memory64() {
@@ -5955,7 +6183,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     packed: dst_packed,
                     elem_ref_ty: dst_elem_ref_ty,
                 });
-                self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst);
+                self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
                 self.instruction(ArraySet(work_arr_ty));
 
                 if let ListSrc::Memory {
@@ -6021,7 +6249,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             AllocSize::Local(dst_byte_len.idx),
                             dst_elem_align,
                             Trap::ListOutOfBounds,
-                        );
+                        )?;
                         self.free_temp_local(dst_byte_len);
                         self.instruction(LocalGet(dst_mem.addr.idx));
                         let cur_dst = self.local_set_new_tmp(dst_mem_opts.ptr());
@@ -6075,7 +6303,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         offset: 0,
                         addr: TempLocal::new(cur_dst_ptr.idx, cur_dst_ptr.ty),
                     });
-                    self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst);
+                    self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
 
                     if dst_elem_size > 0 {
                         self.instruction(LocalGet(cur_dst_ptr.idx));
@@ -6137,6 +6365,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 }
             }
         }
+        Ok(())
     }
 
     fn i32_store8(&mut self, mem: &Memory) {
@@ -6197,14 +6426,15 @@ impl<'a> Source<'a> {
         &'b self,
         types: &'b ComponentTypesBuilder,
         fields: impl IntoIterator<Item = InterfaceType> + 'b,
-    ) -> impl Iterator<Item = Source<'a>> + 'b
+    ) -> Result<Vec<Source<'a>>>
     where
         'a: 'b,
     {
         let mut offset = 0;
         fields
             .into_iter()
-            .map(move |ty| self.field_src(&mut offset, types, &ty))
+            .map(|ty| self.field_src(&mut offset, types, &ty))
+            .collect()
     }
 
     /// Advances `offset` past the field.
@@ -6213,9 +6443,9 @@ impl<'a> Source<'a> {
         offset: &mut u32,
         types: &ComponentTypesBuilder,
         ty: &InterfaceType,
-    ) -> Source<'a> {
+    ) -> Result<Source<'a>> {
         match self {
-            Source::Memory(mem) => Source::Memory(next_field_offset(offset, types, ty, mem)),
+            Source::Memory(mem) => Ok(Source::Memory(next_field_offset(offset, types, ty, mem))),
             Source::Stack(stack) => {
                 let cnt = u32::try_from(stack.opts.flat_count(ty, types)).unwrap();
                 *offset += cnt;
@@ -6225,29 +6455,31 @@ impl<'a> Source<'a> {
                 if matches!(stack.opts.data_model, DataModel::Gc {})
                     && matches!(ty, InterfaceType::Tuple(_) | InterfaceType::Record(_))
                 {
-                    Source::Stack(stack)
+                    Ok(Source::Stack(stack))
                 } else {
                     match stack.opts.lowering(ty, types) {
                         // A GC-lowered non-flattened type occupies one slot, holding
                         // a reference to the object rather than its fields.
                         Lowering::GcRef => {
                             let (local, ty) = stack.locals[0];
-                            Source::GcRef(GcRefSrc {
+                            Ok(Source::GcRef(GcRefSrc {
                                 opts: stack.opts,
                                 local,
                                 ty: gc_ref_type(ty),
-                            })
+                            }))
                         }
-                        Lowering::Scalars(_) | Lowering::Memory => Source::Stack(stack),
+                        Lowering::Scalars(_) | Lowering::Memory => Ok(Source::Stack(stack)),
                     }
                 }
             }
             Source::Struct(s) => {
                 let field = *offset;
                 *offset += 1;
-                Source::Struct(GcStruct { field, ..*s })
+                Ok(Source::Struct(GcStruct { field, ..*s }))
             }
-            Source::GcRef(_) | Source::Array(_) => todo!("CM+GC"),
+            Source::GcRef(_) | Source::Array(_) => {
+                bail!("CM+GC: unexpected GC container source for record field")
+            }
         }
     }
 
@@ -6260,25 +6492,28 @@ impl<'a> Source<'a> {
         &'b self,
         types: &'b ComponentTypesBuilder,
         fields: impl IntoIterator<Item = InterfaceType> + 'b,
-    ) -> impl Iterator<Item = Source<'a>> + 'b
+    ) -> Result<Vec<Source<'a>>>
     where
         'a: 'b,
     {
         let mut offset = 0;
-        fields.into_iter().map(move |ty| match self {
-            // The aggregate's fields are the referenced struct's fields.
-            Source::GcRef(r) => {
-                let field = offset;
-                offset += 1;
-                Source::Struct(GcStruct {
-                    opts: r.opts,
-                    local: Some(r.local),
-                    ty: struct_type_index(r.ty),
-                    field,
-                })
-            }
-            _ => self.field_src(&mut offset, types, &ty),
-        })
+        fields
+            .into_iter()
+            .map(|ty| match self {
+                // The aggregate's fields are the referenced struct's fields.
+                Source::GcRef(r) => {
+                    let field = offset;
+                    offset += 1;
+                    Ok(Source::Struct(GcStruct {
+                        opts: r.opts,
+                        local: Some(r.local),
+                        ty: struct_type_index(r.ty),
+                        field,
+                    }))
+                }
+                _ => self.field_src(&mut offset, types, &ty),
+            })
+            .collect()
     }
 
     /// Returns the corresponding discriminant source and payload source f
@@ -6332,7 +6567,7 @@ impl<'a> Destination<'a> {
         &'b self,
         types: &'b ComponentTypesBuilder,
         fields: I,
-    ) -> impl Iterator<Item = Destination<'b>> + use<'b, I>
+    ) -> Result<Vec<Destination<'b>>>
     where
         'a: 'b,
         I: IntoIterator<Item = InterfaceType> + 'b,
@@ -6340,7 +6575,8 @@ impl<'a> Destination<'a> {
         let mut offset = 0;
         fields
             .into_iter()
-            .map(move |ty| self.field_dst(&mut offset, types, &ty))
+            .map(|ty| self.field_dst(&mut offset, types, &ty))
+            .collect()
     }
 
     /// Same as `Source::aggregate_field_srcs` but for destinations.
@@ -6351,10 +6587,7 @@ impl<'a> Destination<'a> {
         &'b self,
         types: &'b ComponentTypesBuilder,
         fields: I,
-    ) -> (
-        impl Iterator<Item = Destination<'b>> + use<'b, I>,
-        Option<u32>,
-    )
+    ) -> Result<(Vec<Destination<'b>>, Option<u32>)>
     where
         'a: 'b,
         I: IntoIterator<Item = InterfaceType> + 'b,
@@ -6364,21 +6597,24 @@ impl<'a> Destination<'a> {
             _ => None,
         };
         let mut offset = 0;
-        let iter = fields.into_iter().map(move |ty| match self {
-            // As in `Source::aggregate_field_srcs`.
-            Destination::GcRef(r) => {
-                let field = offset;
-                offset += 1;
-                Destination::Struct(GcStruct {
-                    opts: r.opts,
-                    local: None,
-                    ty: struct_type_index(r.ty),
-                    field,
-                })
-            }
-            _ => self.field_dst(&mut offset, types, &ty),
-        });
-        (iter, gc_struct_ty)
+        let dsts = fields
+            .into_iter()
+            .map(|ty| match self {
+                // As in `Source::aggregate_field_srcs`.
+                Destination::GcRef(r) => {
+                    let field = offset;
+                    offset += 1;
+                    Ok(Destination::Struct(GcStruct {
+                        opts: r.opts,
+                        local: None,
+                        ty: struct_type_index(r.ty),
+                        field,
+                    }))
+                }
+                _ => self.field_dst(&mut offset, types, &ty),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((dsts, gc_struct_ty))
     }
 
     /// Advances `offset` past the field.
@@ -6387,13 +6623,13 @@ impl<'a> Destination<'a> {
         offset: &mut u32,
         types: &ComponentTypesBuilder,
         ty: &InterfaceType,
-    ) -> Destination<'b>
+    ) -> Result<Destination<'b>>
     where
         'a: 'b,
     {
         match self {
             Destination::Memory(mem) => {
-                Destination::Memory(next_field_offset(offset, types, ty, mem))
+                Ok(Destination::Memory(next_field_offset(offset, types, ty, mem)))
             }
             Destination::Stack(s, opts) => {
                 let cnt = u32::try_from(opts.flat_count(ty, types)).unwrap();
@@ -6404,26 +6640,28 @@ impl<'a> Destination<'a> {
                 if matches!(opts.data_model, DataModel::Gc {})
                     && matches!(ty, InterfaceType::Tuple(_) | InterfaceType::Record(_))
                 {
-                    Destination::Stack(s, opts)
+                    Ok(Destination::Stack(s, opts))
                 } else {
                     match opts.lowering(ty, types) {
                         // As in `field_src`, except a `borrow<R>` lowered to its
                         // owning GC instance expects its `i32` representation
                         // rather than `(ref extern)`.
                         Lowering::GcRef => match s[0] {
-                            ValType::Ref(ty) => Destination::GcRef(GcRefDst { opts, ty }),
-                            _ => Destination::Stack(s, opts),
+                            ValType::Ref(ty) => Ok(Destination::GcRef(GcRefDst { opts, ty })),
+                            _ => Ok(Destination::Stack(s, opts)),
                         },
-                        Lowering::Scalars(_) | Lowering::Memory => Destination::Stack(s, opts),
+                        Lowering::Scalars(_) | Lowering::Memory => Ok(Destination::Stack(s, opts)),
                     }
                 }
             }
             Destination::Struct(s) => {
                 let field = *offset;
                 *offset += 1;
-                Destination::Struct(GcStruct { field, ..*s })
+                Ok(Destination::Struct(GcStruct { field, ..*s }))
             }
-            Destination::GcRef(_) | Destination::Array(_) => todo!("CM+GC"),
+            Destination::GcRef(_) | Destination::Array(_) => {
+                bail!("CM+GC: unexpected GC container destination for record field")
+            }
         }
     }
 

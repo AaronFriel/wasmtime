@@ -11,14 +11,15 @@ use crate::generators::{self, CompilerStrategy, InstanceAllocationStrategy};
 use crate::oracles::log_wasm;
 use arbitrary::{Arbitrary, Unstructured};
 use std::any::Any;
-use std::fmt::Debug;
+use std::fmt::{Debug, Write as _};
 use std::ops::ControlFlow;
 use wasmtime::component::{
     self, Accessor, Component, ComponentNamedList, Lift, Linker, Lower, Val,
 };
 use wasmtime::{AsContextMut, Enabled, Engine, Result, Store, StoreContextMut};
 use wasmtime_test_util::component_fuzz::{
-    Declarations, EXPORT_FUNCTION, IMPORT_FUNCTION, MAX_TYPE_DEPTH, TestCase, Type,
+    Declarations, EXPORT_FUNCTION, IMPORT_FUNCTION, LiftAbi, LowerAbi, MAX_TYPE_DEPTH,
+    StringEncoding, TestCase, Type,
 };
 
 /// Minimum length of an arbitrary list value generated for a test case
@@ -166,6 +167,14 @@ fn arbitrary_val(
 }
 
 fn store<T>(input: &mut Unstructured<'_>, val: T) -> arbitrary::Result<Store<T>> {
+    store_with_gc(input, val, None)
+}
+
+fn store_with_gc<T>(
+    input: &mut Unstructured<'_>,
+    val: T,
+    gc_zero_copy: Option<bool>,
+) -> arbitrary::Result<Store<T>> {
     crate::init_fuzzing();
 
     let mut config = input.arbitrary::<generators::Config>()?;
@@ -177,6 +186,12 @@ fn store<T>(input: &mut Unstructured<'_>, val: T) -> arbitrary::Result<Store<T>>
     config.module_config.component_model_async = true;
     config.module_config.component_model_async_stackful = true;
     config.module_config.component_model_map = true;
+    if gc_zero_copy.is_some() {
+        config.module_config.config.gc_enabled = true;
+        config.module_config.function_references_enabled = true;
+        config.module_config.component_model_gc = true;
+        config.module_config.component_model_fixed_length_lists = true;
+    }
     if config.wasmtime.compiler_strategy == CompilerStrategy::Winch {
         config.wasmtime.compiler_strategy = CompilerStrategy::CraneliftNative;
     }
@@ -233,12 +248,12 @@ fn store<T>(input: &mut Unstructured<'_>, val: T) -> arbitrary::Result<Store<T>>
     // to gc_heap_reservation).
     config.wasmtime.make_internally_consistent();
 
-    let engine = Engine::new(
-        config
-            .to_wasmtime()
-            .debug_adapter_modules(input.arbitrary()?),
-    )
-    .unwrap();
+    let mut wasm_config = config.to_wasmtime();
+    wasm_config.debug_adapter_modules(input.arbitrary()?);
+    if let Some(zero_copy) = gc_zero_copy {
+        wasm_config.wasm_component_model_gc_zero_copy(zero_copy);
+    }
+    let engine = Engine::new(&wasm_config).unwrap();
     let mut store = Store::new(&engine, val);
     config.configure_store_epoch_and_fuel(&mut store);
     Ok(store)
@@ -352,6 +367,10 @@ where
 pub fn dynamic_component_api_target(input: &mut arbitrary::Unstructured) -> arbitrary::Result<()> {
     crate::init_fuzzing();
 
+    if input.arbitrary()? {
+        return gc_component_api_target(input);
+    }
+
     let mut types = Vec::new();
     let mut type_fuel = 500;
 
@@ -448,6 +467,456 @@ pub fn dynamic_component_api_target(input: &mut arbitrary::Unstructured) -> arbi
     })
 }
 
+#[derive(Copy, Clone, Debug, Arbitrary)]
+enum GcFuzzMode {
+    GcToGc,
+    GcToLinear,
+    LinearToGc,
+}
+
+fn contains_unsupported_gc_type(ty: &Type) -> bool {
+    match ty {
+        Type::Map(_, _) => true,
+        Type::List(elem) | Type::Option(elem) => contains_unsupported_gc_type(elem),
+        Type::Record(fields) => fields.iter().any(contains_unsupported_gc_type),
+        Type::Tuple(fields) => fields.iter().any(contains_unsupported_gc_type),
+        Type::Variant(cases) => cases
+            .iter()
+            .filter_map(|c| c.as_ref())
+            .any(contains_unsupported_gc_type),
+        Type::Result { ok, err } => {
+            ok.as_deref().is_some_and(contains_unsupported_gc_type)
+                || err.as_deref().is_some_and(contains_unsupported_gc_type)
+        }
+        _ => false,
+    }
+}
+
+struct GcCoreTypeBuilder {
+    defs: Vec<String>,
+}
+
+impl GcCoreTypeBuilder {
+    fn new() -> Self {
+        Self { defs: Vec::new() }
+    }
+
+    fn alloc_def(&mut self, body: impl FnOnce(&str) -> String) -> String {
+        let name = format!("$gcty_{}", self.defs.len());
+        let def = body(&name);
+        self.defs.push(def);
+        name
+    }
+
+    fn disc_storage(case_count: usize) -> &'static str {
+        if case_count <= 256 {
+            "i8"
+        } else if case_count <= 65536 {
+            "i16"
+        } else {
+            "i32"
+        }
+    }
+
+    fn storage_unpack(storage: &str) -> String {
+        match storage {
+            "i8" | "i16" | "i32" => "i32".to_string(),
+            "i64" => "i64".to_string(),
+            "f32" => "f32".to_string(),
+            "f64" => "f64".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    fn storage_type(&mut self, ty: &Type, enc: StringEncoding) -> String {
+        match ty {
+            Type::Bool | Type::S8 | Type::U8 => "i8".to_string(),
+            Type::S16 | Type::U16 => "i16".to_string(),
+            Type::S32 | Type::U32 | Type::Char => "i32".to_string(),
+            Type::S64 | Type::U64 => "i64".to_string(),
+            Type::Float32 => "f32".to_string(),
+            Type::Float64 => "f64".to_string(),
+            Type::Enum(n) => Self::disc_storage(*n as usize).to_string(),
+            Type::Flags(n) => {
+                if *n <= 8 {
+                    "i8".to_string()
+                } else if *n <= 16 {
+                    "i16".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            Type::String => match enc {
+                StringEncoding::Utf8 => {
+                    let name = self.alloc_def(|n| format!("(type {n} (array i8))"));
+                    format!("(ref {name})")
+                }
+                StringEncoding::Utf16 => {
+                    let name = self.alloc_def(|n| format!("(type {n} (array i16))"));
+                    format!("(ref {name})")
+                }
+                StringEncoding::Latin1OrUtf16 => "(ref array)".to_string(),
+            },
+            Type::List(elem) => {
+                let elem_storage = self.storage_type(elem, enc);
+                let name = self.alloc_def(|n| format!("(type {n} (array {elem_storage}))"));
+                format!("(ref {name})")
+            }
+            Type::Record(fields) => self.product_storage(fields.iter(), enc),
+            Type::Tuple(fields) => self.product_storage(fields.iter(), enc),
+            Type::Variant(cases) => {
+                let case_opts: Vec<_> = cases.iter().map(|c| c.as_ref()).collect();
+                self.variant_storage(&case_opts, enc)
+            }
+            Type::Option(inner) => self.variant_storage(&[None, Some(inner)], enc),
+            Type::Result { ok, err } => {
+                self.variant_storage(&[ok.as_deref(), err.as_deref()], enc)
+            }
+            Type::Map(_, _) => unreachable!("maps are filtered out before GC component synthesis"),
+        }
+    }
+
+    fn product_storage<'a>(
+        &mut self,
+        fields: impl Iterator<Item = &'a Type>,
+        enc: StringEncoding,
+    ) -> String {
+        let mut field_wat = String::new();
+        for f in fields {
+            let st = self.storage_type(f, enc);
+            write!(field_wat, " (field {st})").unwrap();
+        }
+        let name = self.alloc_def(|n| format!("(type {n} (struct{field_wat}))"));
+        format!("(ref {name})")
+    }
+
+    fn variant_storage(&mut self, cases: &[Option<&Type>], enc: StringEncoding) -> String {
+        let disc = Self::disc_storage(cases.len());
+        if cases.iter().all(|c| c.is_none()) {
+            return disc.to_string();
+        }
+        let payload_storages: Vec<Option<String>> = cases
+            .iter()
+            .map(|c| c.map(|ty| self.storage_type(ty, enc)))
+            .collect();
+        let idx = self.defs.len();
+        let base = format!("$gcv_base_{idx}");
+        let mut rec = format!("(rec\n  (type {base} (sub (struct (field {disc}))))");
+        for (i, payload) in payload_storages.into_iter().enumerate() {
+            let case_name = format!("$gcv_{idx}_{i}");
+            match payload {
+                Some(p) => {
+                    write!(
+                        rec,
+                        "\n  (type {case_name} (sub final {base} (struct (field {disc}) (field {p}))))"
+                    )
+                    .unwrap();
+                }
+                None => {
+                    write!(
+                        rec,
+                        "\n  (type {case_name} (sub final {base} (struct (field {disc}))))"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        rec.push(')');
+        self.defs.push(rec);
+        format!("(ref {base})")
+    }
+
+    fn flatten_gc(&mut self, ty: &Type, enc: StringEncoding, out: &mut Vec<String>) -> bool {
+        match ty {
+            Type::Record(fields) => fields.iter().all(|f| self.flatten_gc(f, enc, out)),
+            Type::Tuple(fields) => fields.iter().all(|f| self.flatten_gc(f, enc, out)),
+            other => {
+                if out.len() >= 16 {
+                    return false;
+                }
+                let st = self.storage_type(other, enc);
+                out.push(Self::storage_unpack(&st));
+                true
+            }
+        }
+    }
+
+    fn build_gc_subcomponent(
+        name: &str,
+        declarations: &Declarations,
+        case: &TestCase<'_>,
+        enc: StringEncoding,
+    ) -> String {
+        let mut builder = Self::new();
+        let mut flat_params = Vec::new();
+        let mut boxed_params = false;
+        for p in &case.params {
+            if !builder.flatten_gc(p, enc, &mut flat_params) {
+                boxed_params = true;
+                break;
+            }
+        }
+        if boxed_params {
+            let box_ty = builder.product_storage(case.params.iter().copied(), enc);
+            flat_params = vec![box_ty];
+        }
+
+        let flat_results = match case.result {
+            None => Vec::new(),
+            Some(r) => {
+                let mut v = Vec::new();
+                if !builder.flatten_gc(r, enc, &mut v) {
+                    let st = builder.storage_type(r, enc);
+                    v = vec![Self::storage_unpack(&st)];
+                }
+                v
+            }
+        };
+
+        let mut param_wat = String::new();
+        let mut get_wat = String::new();
+        for (i, ty) in flat_params.iter().enumerate() {
+            write!(param_wat, " (param {ty})").unwrap();
+            write!(get_wat, " (local.get {i})").unwrap();
+        }
+        let mut result_wat = String::new();
+        for ty in &flat_results {
+            write!(result_wat, " (result {ty})").unwrap();
+        }
+
+        let types_wat = builder.defs.join("\n        ");
+        let Declarations {
+            types,
+            params,
+            results,
+            ..
+        } = declarations;
+
+        format!(
+            r#"
+(component ${name}
+    {types}
+    (type $sig (func {params} {results}))
+    (import "{IMPORT_FUNCTION}" (func $f (type $sig)))
+    (core func $f_lower (canon lower (func $f) string-encoding={enc} gc))
+    (core module $m
+        {types_wat}
+        (import "" "{IMPORT_FUNCTION}" (func $f {param_wat} {result_wat}))
+        (func (export "{EXPORT_FUNCTION}") {param_wat} {result_wat}
+            {get_wat}
+            (call $f))
+    )
+    (core instance $i (instantiate $m
+        (with "" (instance (export "{IMPORT_FUNCTION}" (func $f_lower))))))
+    (func (export "{EXPORT_FUNCTION}") (type $sig)
+        (canon lift (core func $i "{EXPORT_FUNCTION}") string-encoding={enc} gc))
+)
+"#
+        )
+    }
+}
+
+fn build_linear_subcomponent(name: &str, module_body: &str, declarations: &Declarations, enc: StringEncoding) -> String {
+    let Declarations {
+        types,
+        params,
+        results,
+        ..
+    } = declarations;
+    format!(
+        r#"
+(component ${name}
+    {types}
+    (type $sig (func {params} {results}))
+    (import "{IMPORT_FUNCTION}" (func $f (type $sig)))
+    (core instance $libc (instantiate $libc))
+    (core func $f_lower (canon lower
+        (func $f)
+        (memory (core memory $libc "memory"))
+        (realloc (core func $libc "realloc"))
+        string-encoding={enc}
+    ))
+    (core module $m
+        (memory (import "libc" "memory") 1)
+        (func $realloc (import "libc" "realloc") (param i32 i32 i32 i32) (result i32))
+        {module_body}
+    )
+    (core instance $i (instantiate $m
+        (with "libc" (instance $libc))
+        (with "host" (instance (export "{IMPORT_FUNCTION}" (func $f_lower))))))
+    (func (export "{EXPORT_FUNCTION}") (type $sig)
+        (canon lift
+            (core func $i "{EXPORT_FUNCTION}")
+            (memory (core memory $libc "memory"))
+            (realloc (core func $libc "realloc"))
+            string-encoding={enc}))
+)
+"#
+    )
+}
+
+fn build_gc_fuzz_component(
+    declarations: &Declarations,
+    case: &TestCase<'_>,
+    mode: GcFuzzMode,
+) -> String {
+    let Declarations {
+        types,
+        type_instantiation_args,
+        params,
+        results,
+        caller_module,
+        callee_module,
+        options,
+    } = declarations;
+
+    let libc = r#"
+    (core module $libc
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 65536))
+        (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+            (local $ptr i32)
+            (local $end i32)
+            (local $pages i32)
+            (if (i32.eqz (local.get $new_sz)) (then (return (i32.const 0))))
+            (local.set $ptr (i32.and
+                (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1)))
+                (i32.xor (i32.sub (local.get $align) (i32.const 1)) (i32.const -1))))
+            (local.set $end (i32.add (local.get $ptr) (local.get $new_sz)))
+            (if (i32.gt_u (local.get $end) (i32.shl (memory.size) (i32.const 16)))
+                (then
+                    (local.set $pages (i32.shr_u
+                        (i32.add (i32.sub (local.get $end) (i32.shl (memory.size) (i32.const 16))) (i32.const 65535))
+                        (i32.const 16)))
+                    (if (i32.eq (memory.grow (local.get $pages)) (i32.const -1)) (then (unreachable)))))
+            (if (local.get $old_sz)
+                (then (memory.copy
+                    (local.get $ptr)
+                    (local.get $old)
+                    (if (result i32) (i32.lt_u (local.get $old_sz) (local.get $new_sz))
+                        (then (local.get $old_sz))
+                        (else (local.get $new_sz))))))
+            (global.set $bump (local.get $end))
+            (local.get $ptr))
+    )
+    "#;
+
+    let (c1, c2, need_libc) = match mode {
+        GcFuzzMode::GcToGc => (
+            GcCoreTypeBuilder::build_gc_subcomponent("callee", declarations, case, options.callee_encoding),
+            GcCoreTypeBuilder::build_gc_subcomponent("caller", declarations, case, options.caller_encoding),
+            false,
+        ),
+        GcFuzzMode::GcToLinear => (
+            build_linear_subcomponent("callee", callee_module, declarations, options.callee_encoding),
+            GcCoreTypeBuilder::build_gc_subcomponent("caller", declarations, case, options.caller_encoding),
+            true,
+        ),
+        GcFuzzMode::LinearToGc => (
+            GcCoreTypeBuilder::build_gc_subcomponent("callee", declarations, case, options.callee_encoding),
+            build_linear_subcomponent("caller", caller_module, declarations, options.caller_encoding),
+            true,
+        ),
+    };
+    let libc_def = if need_libc { libc } else { "" };
+
+    format!(
+        r#"
+(component
+    {libc_def}
+    {types}
+    (type $host_sig (func {params} {results}))
+    (import "{IMPORT_FUNCTION}" (func $f (type $host_sig)))
+    {c1}
+    {c2}
+    (instance $c1 (instantiate $callee
+        {type_instantiation_args}
+        (with "{IMPORT_FUNCTION}" (func $f))))
+    (instance $c2 (instantiate $caller
+        {type_instantiation_args}
+        (with "{IMPORT_FUNCTION}" (func $c1 "{EXPORT_FUNCTION}"))))
+    (export "{EXPORT_FUNCTION}" (func $c2 "{EXPORT_FUNCTION}"))
+)
+"#
+    )
+}
+
+/// Fuzz CM+GC component lifting/lowering (`Host <-> GC`, `GC <-> GC`, and mixed
+/// `Linear <-> GC`) with `cm_gc_zero_copy` toggled cleanly across arbitrary types.
+pub fn gc_component_api_target(input: &mut arbitrary::Unstructured) -> arbitrary::Result<()> {
+    crate::init_fuzzing();
+
+    let mut types = Vec::new();
+    let mut type_fuel = 500;
+    for _ in 0..5 {
+        let ty = Type::generate(input, MAX_TYPE_DEPTH, &mut type_fuel)?;
+        if !contains_unsupported_gc_type(&ty) {
+            types.push(ty);
+        }
+    }
+
+    let mut case = TestCase::generate(&types, input)?;
+    case.options.guest_caller_async = false;
+    case.options.guest_callee_async = false;
+    case.options.host_async = false;
+    case.options.caller_lift_abi = LiftAbi::Sync;
+    case.options.callee_lift_abi = LiftAbi::Sync;
+    case.options.caller_lower_abi = LowerAbi::Sync;
+    case.options.callee_lower_abi = LowerAbi::Sync;
+
+    let zero_copy = input.arbitrary()?;
+    let mode: GcFuzzMode = input.arbitrary()?;
+    let mut store = store_with_gc(input, (Vec::new(), None), Some(zero_copy))?;
+    let engine = store.engine();
+    let declarations = case.declarations();
+    let wat = build_gc_fuzz_component(&declarations, &case, mode);
+    log_wasm(wat.as_bytes());
+    let component = Component::new(&engine, wat.as_bytes()).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker
+        .root()
+        .func_new(
+            IMPORT_FUNCTION,
+            |mut cx: StoreContextMut<'_, (Vec<Val>, Option<Vec<Val>>)>, _, params, results| {
+                log::trace!("gc received params {params:?}");
+                let (expected_args, expected_results) = cx.data_mut();
+            assert_eq!(params.len(), expected_args.len());
+            for (expected, actual) in expected_args.iter().zip(params) {
+                assert_eq!(expected, actual);
+            }
+            results.clone_from_slice(&expected_results.take().unwrap());
+            Ok(())
+        })
+        .unwrap();
+
+    block_on(async {
+        let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
+        let func = instance.get_func(&mut store, EXPORT_FUNCTION).unwrap();
+        let ty = func.ty(&store);
+
+        let mut iters = 0..MAX_ITERS;
+        while iters.next().is_some() && input.arbitrary()? {
+            let mut fuel = 10_000;
+            let params = ty
+                .params()
+                .map(|(_, ty)| arbitrary_val(&ty, &mut fuel, input))
+                .collect::<arbitrary::Result<Vec<_>>>()?;
+            let results = ty
+                .results()
+                .map(|ty| arbitrary_val(&ty, &mut fuel, input))
+                .collect::<arbitrary::Result<Vec<_>>>()?;
+
+            *store.data_mut() = (params.clone(), Some(results.clone()));
+            let mut actual = vec![Val::Bool(false); results.len()];
+            func.call_async(&mut store, &params, &mut actual)
+                .await
+                .unwrap();
+            assert_eq!(actual, results);
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +926,11 @@ mod tests {
     #[test]
     fn dynamic_component_api_smoke_test() {
         test_n_times(50, |(), u| super::dynamic_component_api_target(u));
+    }
+
+    #[test]
+    fn gc_component_api_smoke_test() {
+        test_n_times(50, |(), u| super::gc_component_api_target(u));
     }
 
     #[test]

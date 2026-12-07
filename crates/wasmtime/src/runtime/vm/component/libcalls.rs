@@ -1826,26 +1826,17 @@ fn gc_array_copy(
                         .checked_mul(u64::from(array_layout.elem_size))
                         .ok_or_else(|| format_err!("GC array byte length overflow"))?,
                 )?;
-                let mut buf = [0u8; 4096];
-                let mut offset = 0u32;
-                let copy_res = (|| -> Result<()> {
-                    while offset < total_bytes {
-                        let chunk_len = (total_bytes - offset).min(buf.len() as u32);
-                        let n = usize::try_from(chunk_len)?;
-                        let slice = gc_store
-                            .gc_object_data(&src_gc_ref)?
-                            .slice(array_layout.base_size + offset, chunk_len)?;
-                        buf[..n].copy_from_slice(slice);
-                        gc_store
-                            .gc_object_data_mut(dst_arr.as_gc_ref())?
-                            .copy_from_slice(array_layout.base_size + offset, &buf[..n])?;
-                        offset += chunk_len;
+                if total_bytes > 0 {
+                    if let Err(e) = gc_store.copy_object_bytes(
+                        &src_gc_ref,
+                        array_layout.base_size,
+                        dst_arr.as_gc_ref(),
+                        array_layout.base_size,
+                        total_bytes,
+                    ) {
+                        let _ = gc_store.dealloc_uninit_array(dst_arr);
+                        return Err(e);
                     }
-                    Ok(())
-                })();
-                if let Err(e) = copy_res {
-                    let _ = gc_store.dealloc_uninit_array(dst_arr);
-                    return Err(e);
                 }
             } else {
                 let copy_refs_res: Result<()> = (|| {

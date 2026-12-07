@@ -596,7 +596,6 @@ fn bench_cm_gc_zero_copy_ab() -> Result<()> {
   (core type $c_rec20 (struct {struct_fields}))
   (core type $c_rec20_params (struct (field (ref $c_rec20))))
   (core type $sig_bytes (func (param (ref $u8_arr)) (result (ref $u8_arr))))
-  (core type $sig_f32s (func (param (ref $f32_arr)) (result (ref $f32_arr))))
   (core type $sig_rec (func (param (ref $c_rec20_params)) (result (ref $c_rec20))))
   (core func $l_bytes (canon lower (func $echo_bytes) gc (core-type $sig_bytes)))
   (core func $l_rec (canon lower (func $echo_rec) gc (core-type $sig_rec)))
@@ -739,5 +738,282 @@ fn bench_cm_gc_zero_copy_ab() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn codex8_nested_list_zero_copy_runs_inner_len_check() -> Result<()> {
+    let mut box_rec_fields = String::new();
+    let mut box_struct_fields = String::new();
+    let mut box_struct_args = String::new();
+    for i in 0..16 {
+        write!(box_rec_fields, "(field \"f{i}\" u32) ").unwrap();
+        box_struct_fields.push_str("(field i32) ");
+        write!(box_struct_args, "(i32.const {i}) ").unwrap();
+    }
+    write!(box_rec_fields, "(field \"buf\" (list u8))").unwrap();
+    box_struct_fields.push_str("(field (ref $u8_arr))");
+
+    let component = format!(
+        r#"
+(component
+  (component $Callee
+    (type $wrap' (record {box_rec_fields}))
+    (export $wrap "wrap" (type $wrap'))
+    (core module $m
+      (type $u8_arr (array i8))
+      (type $u8_arr2 (array (ref $u8_arr)))
+      (type $wrap (struct {box_struct_fields}))
+      (type $wrap_params (struct (field (ref $wrap))))
+      (func (export "echo-nested") (param (ref $u8_arr2)) (result (ref $u8_arr2))
+        local.get 0)
+      (func (export "echo-wrap") (param (ref $wrap_params)) (result (ref $wrap))
+        (struct.get $wrap_params 0 (local.get 0)))
+    )
+    (core instance $i (instantiate $m))
+    (func (export "echo-nested") (param "x" (list (list u8))) (result (list (list u8)))
+      (canon lift (core func $i "echo-nested") gc))
+    (func (export "echo-wrap") (param "x" $wrap) (result $wrap)
+      (canon lift (core func $i "echo-wrap") gc))
+  )
+
+  (instance $cal (instantiate $Callee))
+
+  (component $Caller
+    (type $wrap' (record {box_rec_fields}))
+    (import "wrap" (type $wrap (eq $wrap')))
+    (import "echo-nested" (func $echo_nested (param "x" (list (list u8))) (result (list (list u8)))))
+    (import "echo-wrap" (func $echo_wrap (param "x" $wrap) (result $wrap)))
+
+    (core module $m
+      (type $u8_arr (array i8))
+      (type $u8_arr2 (array (ref $u8_arr)))
+      (type $wrap (struct {box_struct_fields}))
+      (type $wrap_params (struct (field (ref $wrap))))
+      (import "" "echo-nested" (func $echo_nested (param (ref $u8_arr2)) (result (ref $u8_arr2))))
+      (import "" "echo-wrap" (func $echo_wrap (param (ref $wrap_params)) (result (ref $wrap))))
+
+      (func (export "check-nested") (result i32)
+        (local $inner (ref $u8_arr))
+        (local $outer (ref $u8_arr2))
+        (local $out_outer (ref $u8_arr2))
+        (local $out_inner (ref $u8_arr))
+        (local.set $inner (array.new_fixed $u8_arr 3 (i32.const 7) (i32.const 8) (i32.const 9)))
+        (local.set $outer (array.new_fixed $u8_arr2 1 (local.get $inner)))
+        (local.set $out_outer (call $echo_nested (local.get $outer)))
+        (local.set $out_inner (array.get $u8_arr2 (local.get $out_outer) (i32.const 0)))
+        (if (i32.ne (array.get_u $u8_arr (local.get $out_inner) (i32.const 1)) (i32.const 8))
+          (then (unreachable)))
+        ;; bit 0: outer ref.eq, bit 1: inner ref.eq
+        (i32.or
+          (ref.eq (local.get $outer) (local.get $out_outer))
+          (i32.shl (ref.eq (local.get $inner) (local.get $out_inner)) (i32.const 1))))
+
+      (func (export "check-wrap") (result i32)
+        (local $buf (ref $u8_arr))
+        (local $w (ref $wrap))
+        (local $out (ref $wrap))
+        (local $out_buf (ref $u8_arr))
+        (local.set $buf (array.new_fixed $u8_arr 2 (i32.const 11) (i32.const 22)))
+        (local.set $w (struct.new $wrap {box_struct_args} (local.get $buf)))
+        (local.set $out (call $echo_wrap (struct.new $wrap_params (local.get $w))))
+        (if (i32.ne (struct.get $wrap 0 (local.get $out)) (i32.const 0))
+          (then (unreachable)))
+        (local.set $out_buf (struct.get $wrap 16 (local.get $out)))
+        (if (i32.ne (array.get_u $u8_arr (local.get $out_buf) (i32.const 1)) (i32.const 22))
+          (then (unreachable)))
+        ;; bit 0: outer struct ref.eq, bit 1: inner buf ref.eq
+        (i32.or
+          (ref.eq (local.get $w) (local.get $out))
+          (i32.shl (ref.eq (local.get $buf) (local.get $out_buf)) (i32.const 1))))
+    )
+
+    (core func $l_nested (canon lower (func $echo_nested) gc))
+    (core func $l_wrap (canon lower (func $echo_wrap) gc))
+    (core instance $mi (instantiate $m
+      (with "" (instance
+        (export "echo-nested" (func $l_nested))
+        (export "echo-wrap" (func $l_wrap))))))
+    (func (export "check-nested") (result s32) (canon lift (core func $mi "check-nested") gc))
+    (func (export "check-wrap") (result s32) (canon lift (core func $mi "check-wrap") gc))
+  )
+
+  (instance $caller (instantiate $Caller
+    (with "wrap" (type $cal "wrap"))
+    (with "echo-nested" (func $cal "echo-nested"))
+    (with "echo-wrap" (func $cal "echo-wrap"))))
+  (export "check-nested" (func $caller "check-nested"))
+  (export "check-wrap" (func $caller "check-wrap"))
+)
+"#
+    );
+
+    for zero_copy in [false, true] {
+        let mut config = config();
+        config.wasm_gc(true);
+        config.wasm_function_references(true);
+        config.wasm_component_model_gc(true);
+        config.wasm_component_model_gc_zero_copy(zero_copy);
+        let engine = Engine::new(&config)?;
+        let parsed = Component::new(&engine, &component)?;
+        let linker = Linker::new(&engine);
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &parsed)?;
+
+        let check_nested = instance.get_typed_func::<(), (i32,)>(&mut store, "check-nested")?;
+        let check_wrap = instance.get_typed_func::<(), (i32,)>(&mut store, "check-wrap")?;
+        // Under zero_copy=true, outer `list<list<u8>>` and outer boxed `record { ..., buf: list<u8> }`
+        // must STILL walk their elements/fields (`bit 0 == 0`) so inner `MAX_LIST_BYTE_LENGTH`
+        // checks run, while the inner `list<u8>` itself preserves identity (`bit 1 == 1`).
+        let expected = if zero_copy { 0b10 } else { 0b00 };
+        assert_eq!(check_nested.call(&mut store, ())?, (expected,));
+        assert_eq!(check_wrap.call(&mut store, ())?, (expected,));
+    }
+    Ok(())
+}
+
+#[test]
+fn r4_bulk_memcpy_gc_list_copy_roundtrip() -> Result<()> {
+    let component = r#"
+(component
+  (component $Callee
+    (core module $m
+      (type $u8_arr (array i8))
+      (type $u32_arr (array i32))
+      (type $f64_arr (array f64))
+      (func (export "u8s") (param (ref $u8_arr)) (result (ref $u8_arr)) local.get 0)
+      (func (export "u32s") (param (ref $u32_arr)) (result (ref $u32_arr)) local.get 0)
+      (func (export "f64s") (param (ref $f64_arr)) (result (ref $f64_arr)) local.get 0)
+    )
+    (core instance $i (instantiate $m))
+    (func (export "u8s") (param "x" (list u8)) (result (list u8)) (canon lift (core func $i "u8s") gc))
+    (func (export "u32s") (param "x" (list u32)) (result (list u32)) (canon lift (core func $i "u32s") gc))
+    (func (export "f64s") (param "x" (list f64)) (result (list f64)) (canon lift (core func $i "f64s") gc))
+  )
+  (instance $cal (instantiate $Callee))
+  (component $Caller
+    (import "u8s" (func $u8s (param "x" (list u8)) (result (list u8))))
+    (import "u32s" (func $u32s (param "x" (list u32)) (result (list u32))))
+    (import "f64s" (func $f64s (param "x" (list f64)) (result (list f64))))
+    (core module $m
+      (type $u8_arr (array i8))
+      (type $u32_arr (array i32))
+      (type $f64_arr (array f64))
+      (import "" "u8s" (func $u8s (param (ref $u8_arr)) (result (ref $u8_arr))))
+      (import "" "u32s" (func $u32s (param (ref $u32_arr)) (result (ref $u32_arr))))
+      (import "" "f64s" (func $f64s (param (ref $f64_arr)) (result (ref $f64_arr))))
+      (func (export "run") (result i32)
+        (local $in8 (ref $u8_arr))
+        (local $out8 (ref $u8_arr))
+        (local $empty8 (ref $u8_arr))
+        (local $out_empty8 (ref $u8_arr))
+        (local $in32 (ref $u32_arr))
+        (local $out32 (ref $u32_arr))
+        (local $in64 (ref $f64_arr))
+        (local $out64 (ref $f64_arr))
+
+        (local.set $in8 (array.new_fixed $u8_arr 5 (i32.const 10) (i32.const 20) (i32.const 30) (i32.const 40) (i32.const 255)))
+        (local.set $out8 (call $u8s (local.get $in8)))
+        (if (ref.eq (local.get $in8) (local.get $out8)) (then (return (i32.const 1))))
+        (if (i32.ne (array.get_u $u8_arr (local.get $out8) (i32.const 0)) (i32.const 10)) (then (return (i32.const 2))))
+        (if (i32.ne (array.get_u $u8_arr (local.get $out8) (i32.const 4)) (i32.const 255)) (then (return (i32.const 3))))
+
+        (local.set $empty8 (array.new_fixed $u8_arr 0))
+        (local.set $out_empty8 (call $u8s (local.get $empty8)))
+        (if (i32.ne (array.len (local.get $out_empty8)) (i32.const 0)) (then (return (i32.const 4))))
+
+        (local.set $in32 (array.new_fixed $u32_arr 3 (i32.const 0x11223344) (i32.const -1) (i32.const 0x76543210)))
+        (local.set $out32 (call $u32s (local.get $in32)))
+        (if (ref.eq (local.get $in32) (local.get $out32)) (then (return (i32.const 5))))
+        (if (i32.ne (array.get $u32_arr (local.get $out32) (i32.const 0)) (i32.const 0x11223344)) (then (return (i32.const 6))))
+        (if (i32.ne (array.get $u32_arr (local.get $out32) (i32.const 1)) (i32.const -1)) (then (return (i32.const 7))))
+        (if (i32.ne (array.get $u32_arr (local.get $out32) (i32.const 2)) (i32.const 0x76543210)) (then (return (i32.const 8))))
+
+        (local.set $in64 (array.new_fixed $f64_arr 2 (f64.const 1.5) (f64.const -2.25)))
+        (local.set $out64 (call $f64s (local.get $in64)))
+        (if (ref.eq (local.get $in64) (local.get $out64)) (then (return (i32.const 9))))
+        (if (f64.ne (array.get $f64_arr (local.get $out64) (i32.const 0)) (f64.const 1.5)) (then (return (i32.const 10))))
+        (if (f64.ne (array.get $f64_arr (local.get $out64) (i32.const 1)) (f64.const -2.25)) (then (return (i32.const 11))))
+
+        (i32.const 0))
+    )
+    (core func $l_u8s (canon lower (func $u8s) gc))
+    (core func $l_u32s (canon lower (func $u32s) gc))
+    (core func $l_f64s (canon lower (func $f64s) gc))
+    (core instance $mi (instantiate $m
+      (with "" (instance
+        (export "u8s" (func $l_u8s))
+        (export "u32s" (func $l_u32s))
+        (export "f64s" (func $l_f64s))))))
+    (func (export "run") (result s32) (canon lift (core func $mi "run") gc))
+  )
+  (instance $caller (instantiate $Caller
+    (with "u8s" (func $cal "u8s"))
+    (with "u32s" (func $cal "u32s"))
+    (with "f64s" (func $cal "f64s"))))
+  (export "run" (func $caller "run"))
+)
+"#;
+
+    let mut config = config();
+    config.wasm_gc(true);
+    config.wasm_function_references(true);
+    config.wasm_component_model_gc(true);
+    config.wasm_component_model_gc_zero_copy(false);
+    let engine = Engine::new(&config)?;
+    let parsed = Component::new(&engine, component)?;
+    let linker = Linker::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &parsed)?;
+    let run = instance.get_typed_func::<(), (i32,)>(&mut store, "run")?;
+    assert_eq!(run.call(&mut store, ())?, (0,));
+    Ok(())
+}
+
+#[test]
+fn r6_guest_async_gc_adapter_returns_clean_error_no_panic() -> Result<()> {
+    let component = r#"
+(component
+  (component $Callee
+    (core module $m
+      (func (export "f") (param i32))
+    )
+    (core instance $i (instantiate $m))
+    (func (export "f") async (param "x" u32) (result u32)
+      (canon lift (core func $i "f") async))
+  )
+  (instance $cal (instantiate $Callee))
+  (component $Caller
+    (import "f" (func $f async (param "x" u32) (result u32)))
+    (core module $m
+      (import "" "f" (func $f (param i32) (result i32)))
+      (func (export "call") (result i32)
+        (call $f (i32.const 7)))
+    )
+    (core func $lf (canon lower (func $f) gc))
+    (core instance $mi (instantiate $m (with "" (instance (export "f" (func $lf))))))
+    (func (export "call") (result u32) (canon lift (core func $mi "call") gc))
+  )
+  (instance $caller (instantiate $Caller (with "f" (func $cal "f"))))
+  (export "call" (func $caller "call"))
+)
+"#;
+
+    let mut config = config();
+    config.wasm_gc(true);
+    config.wasm_function_references(true);
+    config.wasm_component_model_gc(true);
+    config.wasm_component_model_async(true);
+    config.wasm_component_model_async_stackful(true);
+    let engine = Engine::new(&config)?;
+    let err = match Component::new(&engine, component) {
+        Ok(_) => panic!("expected clean error for async+GC guest-to-guest adapter"),
+        Err(e) => e,
+    };
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("CM+GC") && msg.contains("async"),
+        "unexpected error for async+GC composition: {msg}"
+    );
     Ok(())
 }
