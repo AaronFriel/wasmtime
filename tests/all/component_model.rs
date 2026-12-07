@@ -16,6 +16,7 @@ mod dynamic;
 mod fixed_length_list;
 mod func;
 mod gc;
+mod gc_host;
 mod import;
 mod instance;
 mod linker;
