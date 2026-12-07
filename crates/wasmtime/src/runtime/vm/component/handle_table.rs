@@ -131,6 +131,8 @@ pub struct HandleTable {
     slots: TryVec<VMHandleTableSlot>,
     generations: TryVec<u64>,
     next_generation: u64,
+    #[cfg(feature = "gc")]
+    handle_refs: TryVec<Option<crate::OwnedRooted<crate::ExternRef>>>,
 }
 
 impl Default for HandleTable {
@@ -140,6 +142,8 @@ impl Default for HandleTable {
             slots: TryVec::new(),
             generations: TryVec::new(),
             next_generation: 1,
+            #[cfg(feature = "gc")]
+            handle_refs: TryVec::new(),
         }
     }
 }
@@ -206,6 +210,10 @@ impl HandleTable {
         *slot = to_fill;
         let table_idx = self.handle_index_to_table_index(idx).unwrap();
         self.generations[table_idx] = 0;
+        #[cfg(feature = "gc")]
+        {
+            self.handle_refs[table_idx] = None;
+        }
         self.next = idx - 1;
         Ok(())
     }
@@ -221,6 +229,73 @@ impl HandleTable {
             }
         });
         slot.ok_or_else(|| crate::format_err!("unknown handle index {idx}"))
+    }
+
+    /// Returns the cached `HandleRef` (`OwnedRooted<ExternRef>`) for live slot `idx`,
+    /// or `None` if no `HandleRef` has been created for this live slot yet.
+    /// Traps if `idx` is invalid or free.
+    #[cfg(feature = "gc")]
+    pub fn get_cached_handle_ref(
+        &self,
+        idx: u32,
+    ) -> Result<Option<crate::OwnedRooted<crate::ExternRef>>> {
+        let _ = self.get_handle_ref(idx)?;
+        let i = self.handle_index_to_table_index(idx).unwrap();
+        Ok(self.handle_refs[i].clone())
+    }
+
+    /// Returns the cached `HandleRef` for slot `idx`, or `None` if `idx == 0` or the
+    /// slot currently has no `HandleRef`. Traps if `idx` is out of bounds of this table.
+    #[cfg(feature = "gc")]
+    pub fn get_handle_ref_in_bounds(
+        &self,
+        idx: u32,
+    ) -> Result<Option<crate::OwnedRooted<crate::ExternRef>>> {
+        if idx == 0 {
+            return Ok(None);
+        }
+        let i = self
+            .handle_index_to_table_index(idx)
+            .ok_or_else(|| crate::format_err!("handle index {idx} out of bounds"))?;
+        if i >= self.slots.len() {
+            bail!("handle index {idx} out of bounds");
+        }
+        Ok(self.handle_refs[i].clone())
+    }
+
+    /// Caches `handle_ref` on live slot `idx`, verifying `expected_gen` and that
+    /// no `HandleRef` was already attached to this slot.
+    #[cfg(feature = "gc")]
+    pub fn set_cached_handle_ref(
+        &mut self,
+        idx: u32,
+        expected_gen: u64,
+        handle_ref: crate::OwnedRooted<crate::ExternRef>,
+    ) -> Result<()> {
+        let live_gen = self.get_handle_ref(idx)?;
+        crate::ensure!(
+            live_gen == expected_gen,
+            "stale or dropped handle {idx}"
+        );
+        let i = self.handle_index_to_table_index(idx).unwrap();
+        crate::ensure!(
+            self.handle_refs[i].is_none(),
+            "handle {idx} already has a handle-ref"
+        );
+        self.handle_refs[i] = Some(handle_ref);
+        Ok(())
+    }
+
+    /// Returns the component resource table type if live slot `idx` is a resource handle.
+    #[cfg(feature = "gc")]
+    pub fn slot_resource_ty(&self, idx: u32) -> Result<Option<TypeResourceTableIndex>> {
+        let _ = self.get_handle_ref(idx)?;
+        let i = self.handle_index_to_table_index(idx).unwrap();
+        Ok(match &self.slots[i] {
+            VMHandleTableSlot::ResourceOwn { resource, .. }
+            | VMHandleTableSlot::ResourceBorrow { resource, .. } => resource.component_ty(),
+            _ => None,
+        })
     }
 
     fn handle_index_to_table_index(&self, idx: u32) -> Option<usize> {
@@ -645,10 +720,19 @@ impl HandleTableInsertion<'_> {
                 bail!("cannot allocate another handle: store handle limit exceeded");
             }
             table.generations.push(0)?;
+            #[cfg(feature = "gc")]
+            if let Err(e) = table.handle_refs.push(None) {
+                table.generations.pop();
+                return Err(e.into());
+            }
             if let Err(e) = table.slots.push(VMHandleTableSlot::Free {
                 next: next.checked_add(1).unwrap(),
             }) {
                 table.generations.pop();
+                #[cfg(feature = "gc")]
+                {
+                    table.handle_refs.pop();
+                }
                 return Err(e.into());
             }
             self.counter.used += 1;
@@ -663,6 +747,10 @@ impl HandleTableInsertion<'_> {
         let generation = table.next_generation;
         table.next_generation = table.next_generation.wrapping_add(1).max(1);
         table.generations[next as usize] = generation;
+        #[cfg(feature = "gc")]
+        {
+            table.handle_refs[next as usize] = None;
+        }
 
         Ok(next + 1)
     }

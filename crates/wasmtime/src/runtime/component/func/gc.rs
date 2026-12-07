@@ -799,27 +799,61 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
 }
 
 #[cfg(feature = "gc")]
+fn gc_get_or_box_table_handle<T: 'static>(
+    scope: &mut RootScope<StoreContextMut<'_, T>>,
+    instance: Instance,
+    runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
+    ty: Option<wasmtime_environ::component::TypeResourceTableIndex>,
+    index: u32,
+) -> Result<LoweredGcVal> {
+    if let Some(existing) =
+        instance.get_cached_handle_ref(scope.as_context_mut().0, runtime_instance, index)?
+    {
+        return Ok(LoweredGcVal::Extern(existing.to_rooted(&mut *scope)));
+    }
+    let store_id = scope.as_context_mut().0.id();
+    let generation = {
+        let store_opaque = scope.as_context_mut().0;
+        if let Some(ty) = ty {
+            instance.resource_handle_generation(store_opaque, ty, index)?
+        } else {
+            instance.handle_table_generation(store_opaque, runtime_instance, index)?
+        }
+    };
+    let handle_ref = crate::runtime::vm::component::ComponentHandleRef {
+        store_id,
+        instance_id: Some(instance.id()),
+        runtime_instance: if ty.is_some() {
+            None
+        } else {
+            Some(runtime_instance)
+        },
+        ty,
+        index,
+        generation,
+    };
+    let ext = ExternRef::new(&mut *scope, handle_ref)?;
+    let owned = ext.to_owned_rooted(&mut *scope)?;
+    instance.set_cached_handle_ref(
+        scope.as_context_mut().0,
+        runtime_instance,
+        index,
+        generation,
+        owned,
+    )?;
+    Ok(LoweredGcVal::Extern(ext))
+}
+
+#[cfg(feature = "gc")]
 pub(crate) fn gc_box_resource_handle<T: 'static>(
     scope: &mut RootScope<StoreContextMut<'_, T>>,
     instance: Instance,
     ty: wasmtime_environ::component::TypeResourceTableIndex,
     index: u32,
 ) -> Result<LoweredGcVal> {
-    let store_id = scope.as_context_mut().0.id();
-    let generation = {
-        let store_opaque = scope.as_context_mut().0;
-        instance.resource_handle_generation(store_opaque, ty, index)?
-    };
-    let handle_ref = crate::runtime::vm::component::ComponentHandleRef {
-        store_id,
-        instance_id: Some(instance.id()),
-        runtime_instance: None,
-        ty: Some(ty),
-        index,
-        generation,
-    };
-    match ExternRef::new(&mut *scope, handle_ref) {
-        Ok(ext) => Ok(LoweredGcVal::Extern(ext)),
+    let runtime_instance = instance.resource_handle_table_instance(scope.as_context_mut().0, ty);
+    match gc_get_or_box_table_handle(scope, instance, runtime_instance, Some(ty), index) {
+        Ok(val) => Ok(val),
         Err(e) => {
             let _ = instance.resource_drop(scope.as_context_mut().0, ty, index);
             Err(e)
@@ -883,20 +917,7 @@ pub(crate) fn gc_box_async_handle<T: 'static>(
     runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
     index: u32,
 ) -> Result<LoweredGcVal> {
-    let store_id = scope.as_context_mut().0.id();
-    let generation = {
-        let store_opaque = scope.as_context_mut().0;
-        instance.handle_table_generation(store_opaque, runtime_instance, index)?
-    };
-    let handle_ref = crate::runtime::vm::component::ComponentHandleRef {
-        store_id,
-        instance_id: Some(instance.id()),
-        runtime_instance: Some(runtime_instance),
-        ty: None,
-        index,
-        generation,
-    };
-    Ok(LoweredGcVal::Extern(ExternRef::new(&mut *scope, handle_ref)?))
+    gc_get_or_box_table_handle(scope, instance, runtime_instance, None, index)
 }
 
 #[cfg(all(feature = "gc", feature = "component-model-async"))]

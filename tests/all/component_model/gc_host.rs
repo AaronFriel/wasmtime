@@ -1159,6 +1159,7 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
   (import "suspend-work" (func $work async (param "s" string) (result string)))
 
   (core func $lower_work (canon lower (func $work) async gc))
+  (core func $lin_ws_new (canon waitable-set.new))
   (core func $ws_new (canon gc.waitable-set.new))
   (core func $ws_poll (canon gc.waitable-set.poll))
   (core func $ws_drop (canon gc.waitable-set.drop))
@@ -1173,6 +1174,7 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
     (type $out_box (struct (field (mut (ref null $bytes)))))
     (import "" "suspend-work" (func $work (param (ref $bytes) (ref $out_box)) (result i32 (ref null extern))))
     (import "" "task-return" (func $ret (param (ref $bytes) (ref $bytes))))
+    (import "" "lin-ws-new" (func $lin_ws_new (result i32)))
     (import "" "ws-new" (func $ws_new (result (ref extern))))
     (import "" "ws-poll" (func $ws_poll (param (ref extern)) (result i32 i32 (ref null extern))))
     (import "" "ws-drop" (func $ws_drop (param (ref extern))))
@@ -1183,12 +1185,16 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
     (import "" "href-get" (func $href_get (param i32) (result (ref null extern))))
 
     (global $g_ws (mut (ref null extern)) (ref.null extern))
+    (global $g_subtask (mut (ref null extern)) (ref.null extern))
     (global $g_sub_idx (mut i32) (i32.const 0))
     (global $g_out (mut (ref null $out_box)) (ref.null $out_box))
     (global $g_saved (mut (ref null $bytes)) (ref.null $bytes))
 
     (func (export "run") (param $msg (ref $bytes)) (result i32 (ref null extern))
       (local $ws (ref extern))
+      (local $ws_lin i32)
+      (local $ws_ref1 (ref extern))
+      (local $ws_ref2 (ref extern))
       (local $out (ref $out_box))
       (local $status i32)
       (local $subtask (ref null extern))
@@ -1202,28 +1208,42 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
       (if (i32.eqz (ref.is_null (call $href_get (i32.const 0))))
         (then (unreachable)))
 
+      ;; `#773` uniqueness: linear waitable-set handle starts with no HandleRef (`get` -> null),
+      ;; then `new` allocates a unique HandleRef that `get` returns (`bad-href-new-dup` tests dup trap).
+      (local.set $ws_lin (call $lin_ws_new))
+      (if (i32.eqz (ref.is_null (call $href_get (local.get $ws_lin))))
+        (then (unreachable)))
+      (local.set $ws_ref1 (call $href_new (local.get $ws_lin)))
+      (local.set $ws_ref2 (ref.as_non_null (call $href_get (local.get $ws_lin))))
+      (if (i32.ne (call $href_idx (local.get $ws_ref1)) (local.get $ws_lin))
+        (then (unreachable)))
+      (if (i32.ne (call $href_idx (local.get $ws_ref2)) (local.get $ws_lin))
+        (then (unreachable)))
+      (call $ws_drop (local.get $ws_ref1))
+
       (local.set $ws (call $ws_new))
       (local.set $out (struct.new $out_box (ref.null $bytes)))
       (global.set $g_ws (local.get $ws))
       (global.set $g_out (local.get $out))
       (global.set $g_saved (local.get $msg))
 
-      ;; Call suspending async import -> expects Status::Started (1) + non-null subtask handle.
+      ;; Call suspending async import -> expects packed `Status::Started | (subtaski << 4)` + HandleRef.
       (local.get $msg)
       (local.get $out)
       (call $work)
       (local.set $subtask)
       (local.set $status)
-      (if (i32.ne (local.get $status) (i32.const 1))
+      (if (i32.ne (i32.and (local.get $status) (i32.const 0xf)) (i32.const 1))
         (then (unreachable)))
       (local.set $sub_nn (ref.as_non_null (local.get $subtask)))
+      (global.set $g_subtask (local.get $sub_nn))
 
-      ;; Verify handle-ref.index / handle-ref.new / handle-ref.get round-trip.
+      ;; Verify packed `(status >> 4) == href_idx(subtask)` and `href_get` returns the handle.
       (local.set $raw_idx (call $href_idx (local.get $sub_nn)))
       (global.set $g_sub_idx (local.get $raw_idx))
       (if (i32.le_s (local.get $raw_idx) (i32.const 0))
         (then (unreachable)))
-      (if (i32.ne (call $href_idx (call $href_new (local.get $raw_idx))) (local.get $raw_idx))
+      (if (i32.ne (i32.shr_u (local.get $status) (i32.const 4)) (local.get $raw_idx))
         (then (unreachable)))
       (if (i32.ne (call $href_idx (ref.as_non_null (call $href_get (local.get $raw_idx)))) (local.get $raw_idx))
         (then (unreachable)))
@@ -1247,7 +1267,7 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
       (local $from_host (ref $bytes))
       (local $saved (ref $bytes))
 
-      ;; Expect EVENT_SUBTASK (1), Status::Returned (2), waitable index == $g_sub_idx.
+      ;; Expect EVENT_SUBTASK (1), Status::Returned (2), waitable idx == $g_sub_idx.
       (if (i32.ne (local.get $ev_code) (i32.const 1))
         (then (unreachable)))
       (if (i32.ne (local.get $ev_p1) (i32.const 2))
@@ -1272,6 +1292,16 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
 
     (func (export "bad-href-new")
       (drop (call $href_new (i32.const 0))))
+
+    (func (export "bad-href-new-dup")
+      (local $ws (ref extern))
+      (local $idx i32)
+      (local.set $ws (call $ws_new))
+      (local.set $idx (call $href_idx (local.get $ws)))
+      (drop (call $href_new (local.get $idx))))
+
+    (func (export "bad-href-get-oob")
+      (drop (call $href_get (i32.const 999))))
   )
 
   (core func $task_return (canon task.return (result (tuple string string)) gc))
@@ -1280,6 +1310,7 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
       (with "" (instance
         (export "suspend-work" (func $lower_work))
         (export "task-return" (func $task_return))
+        (export "lin-ws-new" (func $lin_ws_new))
         (export "ws-new" (func $ws_new))
         (export "ws-poll" (func $ws_poll))
         (export "ws-drop" (func $ws_drop))
@@ -1293,6 +1324,10 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
     (canon lift (core func $i "run") async (callback (core func $i "cb")) gc))
   (func (export "bad-href-new")
     (canon lift (core func $i "bad-href-new") gc))
+  (func (export "bad-href-new-dup")
+    (canon lift (core func $i "bad-href-new-dup") gc))
+  (func (export "bad-href-get-oob")
+    (canon lift (core func $i "bad-href-get-oob") gc))
 )
 "#;
 
@@ -1335,6 +1370,25 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
     assert!(
         format!("{err:#}").contains("unknown handle index 0"),
         "unexpected error for bad handle-ref.new(0): {err:#}"
+    );
+
+    // Verify duplicate `gc.handle-ref.new(idx)` and out-of-bounds `gc.handle-ref.get(999)` trap cleanly.
+    let mut store3 = Store::new(&engine, ());
+    let instance3 = linker.instantiate_async(&mut store3, &component).await?;
+    let bad_dup = instance3.get_typed_func::<(), ()>(&mut store3, "bad-href-new-dup")?;
+    let err_dup = bad_dup.call_async(&mut store3, ()).await.unwrap_err();
+    assert!(
+        format!("{err_dup:#}").contains("already has a handle-ref"),
+        "unexpected error for duplicate handle-ref.new: {err_dup:#}"
+    );
+
+    let mut store4 = Store::new(&engine, ());
+    let instance4 = linker.instantiate_async(&mut store4, &component).await?;
+    let bad_oob = instance4.get_typed_func::<(), ()>(&mut store4, "bad-href-get-oob")?;
+    let err_oob = bad_oob.call_async(&mut store4, ()).await.unwrap_err();
+    assert!(
+        format!("{err_oob:#}").contains("out of bounds"),
+        "unexpected error for OOB handle-ref.get: {err_oob:#}"
     );
 
     Ok(())
@@ -1501,6 +1555,7 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
   (core func $ws_drop (canon gc.waitable-set.drop))
   (core func $w_join (canon gc.waitable.join))
   (core func $subtask_drop (canon gc.subtask.drop))
+  (core func $href_idx (canon gc.handle-ref.index))
   (core func $fut_new (canon gc.future.new $str_fut))
   (core func $fut_read (canon future.read $str_fut async gc))
   (core func $fut_write (canon future.write $str_fut async gc))
@@ -1535,6 +1590,7 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
     (import "" "ws-drop" (func $ws_drop (param (ref extern))))
     (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
     (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
+    (import "" "href-idx" (func $href_idx (param (ref extern)) (result i32)))
     (import "" "fut-new" (func $fut_new (result (ref extern) (ref extern))))
     (import "" "fut-read" (func $fut_read (param (ref extern) (ref $out_str)) (result i32)))
     (import "" "fut-write" (func $fut_write (param (ref extern) (ref $bytes)) (result i32)))
@@ -1629,7 +1685,7 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
       (call $handoff)
       (local.set $sub_opt)
       (local.set $status)
-      (if (i32.eq (local.get $status) (i32.const 1))
+      (if (i32.eq (i32.and (local.get $status) (i32.const 0xf)) (i32.const 1))
         (then
           (local.set $sub (ref.as_non_null (local.get $sub_opt)))
           (call $w_join (local.get $sub) (local.get $ws))
@@ -1726,15 +1782,17 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
       (local.set $out (struct.new $out_u32 (i32.const 0)))
       (local.set $arr (array.new_fixed $str_arr 2 (local.get $a) (local.get $b)))
 
-      ;; Start host consumer import (async lowered -> returns Status::Started (1)).
+      ;; Start host consumer import (async lowered -> returns packed `Status::Started | (subtaski << 4)`).
       (local.get $sr)
       (local.get $out)
       (call $host_consume_s)
       (local.set $sub_opt)
       (local.set $status)
-      (if (i32.ne (local.get $status) (i32.const 1))
+      (if (i32.ne (i32.and (local.get $status) (i32.const 0xf)) (i32.const 1))
         (then (unreachable)))
       (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (if (i32.ne (i32.shr_u (local.get $status) (i32.const 4)) (call $href_idx (local.get $sub)))
+        (then (unreachable)))
       (call $w_join (local.get $sub) (local.get $ws))
 
       ;; Write 2 strings; blocks (-1) until host StreamConsumer reads them!
@@ -1747,16 +1805,24 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
             (local.set $ev_w)
             (local.set $ev_p1)
             (local.set $ev_code)
-            ;; EVENT_STREAM_WRITE == 3 -> drop writable end so StreamConsumer sees Dropped and returns!
+            ;; EVENT_STREAM_WRITE == 3 -> verify waitable HandleRef idx, then drop writable end.
             (if (i32.eq (local.get $ev_code) (i32.const 3))
               (then
+                (if (i32.ne
+                      (call $href_idx (ref.as_non_null (local.get $ev_w)))
+                      (call $href_idx (local.get $sw)))
+                  (then (unreachable)))
                 (call $w_join (local.get $sw) (ref.null extern))
                 (call $s_drop_w (local.get $sw))
                 (local.set $saw_stream_write (i32.const 1))))
-            ;; EVENT_SUBTASK == 1 with Status::Returned == 2
+            ;; EVENT_SUBTASK == 1 with Status::Returned == 2 -> verify subtask HandleRef idx.
             (if (i32.eq (local.get $ev_code) (i32.const 1))
               (then
                 (if (i32.ne (local.get $ev_p1) (i32.const 2))
+                  (then (unreachable)))
+                (if (i32.ne
+                      (call $href_idx (ref.as_non_null (local.get $ev_w)))
+                      (call $href_idx (local.get $sub)))
                   (then (unreachable)))
                 (call $w_join (local.get $sub) (ref.null extern))
                 (call $subtask_drop (local.get $sub))
@@ -1802,6 +1868,7 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (export "ws-drop" (func $ws_drop))
         (export "w-join" (func $w_join))
         (export "subtask-drop" (func $subtask_drop))
+        (export "href-idx" (func $href_idx))
         (export "fut-new" (func $fut_new))
         (export "fut-read" (func $fut_read))
         (export "fut-write" (func $fut_write))

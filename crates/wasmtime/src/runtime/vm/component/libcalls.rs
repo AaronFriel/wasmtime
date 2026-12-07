@@ -2055,22 +2055,80 @@ pub(crate) mod gc_handles {
     use crate::runtime::vm::component::ComponentHandleRef;
     use core::any::Any;
 
-    fn alloc_and_expose_handle_ref(
+    fn alloc_handle_ref_rooted(
         store: &mut dyn VMStore,
         handle_ref: ComponentHandleRef,
-    ) -> Result<u32> {
+    ) -> Result<crate::OwnedRooted<crate::ExternRef>> {
         retry_gc_libcall(store, move |store| {
             let value: Box<dyn Any + Send + Sync> = Box::new(handle_ref);
-            let gc_store = store.require_gc_store_mut()?;
-            let ext = match gc_store.alloc_externref(value)? {
-                Ok(ext) => ext,
-                Err((_value, bytes_needed)) => {
-                    return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
+            let ext = {
+                let gc_store = store.require_gc_store_mut()?;
+                match gc_store.alloc_externref(value)? {
+                    Ok(ext) => ext,
+                    Err((_value, bytes_needed)) => {
+                        return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
+                    }
                 }
             };
-            let exposed = gc_store.expose_gc_ref_to_wasm(ext.into())?;
-            Ok(exposed.get())
+            let mut no_gc = crate::store::AutoAssertNoGc::new(store);
+            Ok(crate::OwnedRooted::new(&mut no_gc, ext.into())?)
         })
+    }
+
+    fn get_or_alloc_handle_ref_rooted(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        runtime_instance: RuntimeComponentInstanceIndex,
+        ty: Option<TypeResourceTableIndex>,
+        index: u32,
+    ) -> Result<crate::OwnedRooted<crate::ExternRef>> {
+        let generation = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            if let Some(existing) =
+                instance.get_cached_handle_ref(store_opaque, runtime_instance, index)?
+            {
+                return Ok(existing);
+            }
+            if let Some(ty) = ty {
+                instance.resource_handle_generation(store_opaque, ty, index)?
+            } else {
+                instance.handle_table_generation(store_opaque, runtime_instance, index)?
+            }
+        };
+        let store_id = store.id();
+        let owned = alloc_handle_ref_rooted(
+            store,
+            ComponentHandleRef {
+                store_id,
+                instance_id: Some(instance.id()),
+                runtime_instance: if ty.is_some() {
+                    None
+                } else {
+                    Some(runtime_instance)
+                },
+                ty,
+                index,
+                generation,
+            },
+        )?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        instance.set_cached_handle_ref(
+            store_opaque,
+            runtime_instance,
+            index,
+            generation,
+            owned.clone(),
+        )?;
+        Ok(owned)
+    }
+
+    fn expose_owned_externref(
+        store: &mut dyn VMStore,
+        owned: &crate::OwnedRooted<crate::ExternRef>,
+    ) -> Result<u32> {
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let mut no_gc = crate::store::AutoAssertNoGc::new(store_opaque);
+        owned._to_raw(&mut no_gc)
     }
 
     fn read_handle_ref(store: &mut crate::store::StoreOpaque, raw: u32) -> Result<ComponentHandleRef> {
@@ -2095,19 +2153,18 @@ pub(crate) mod gc_handles {
         ty: TypeResourceTableIndex,
         index: u32,
     ) -> Result<u32> {
-        let generation = {
+        let runtime_instance = {
             let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-            instance.resource_handle_generation(store_opaque, ty, index)?
+            instance.resource_handle_table_instance(store_opaque, ty)
         };
-        let handle_ref = ComponentHandleRef {
-            store_id: store.id(),
-            instance_id: Some(instance.id()),
-            runtime_instance: None,
-            ty: Some(ty),
+        let owned = get_or_alloc_handle_ref_rooted(
+            store,
+            instance,
+            runtime_instance,
+            Some(ty),
             index,
-            generation,
-        };
-        alloc_and_expose_handle_ref(store, handle_ref)
+        )?;
+        expose_owned_externref(store, &owned)
     }
 
     pub(super) fn unbox_handle_ref(
@@ -2144,19 +2201,89 @@ pub(crate) mod gc_handles {
         runtime_instance: RuntimeComponentInstanceIndex,
         index: u32,
     ) -> Result<u32> {
-        let generation = {
+        let owned = get_or_alloc_handle_ref_rooted(store, instance, runtime_instance, None, index)?;
+        expose_owned_externref(store, &owned)
+    }
+
+    #[cfg(feature = "component-model-async")]
+    pub(super) fn box_async_handle_ref_pair(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        runtime_instance: RuntimeComponentInstanceIndex,
+        pair: &ResourcePair,
+    ) -> Result<(u32, u32)> {
+        let read_owned =
+            get_or_alloc_handle_ref_rooted(store, instance, runtime_instance, None, pair.read)?;
+        let write_owned =
+            get_or_alloc_handle_ref_rooted(store, instance, runtime_instance, None, pair.write)?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let mut no_gc = crate::store::AutoAssertNoGc::new(store_opaque);
+        let read_raw = read_owned._to_raw(&mut no_gc)?;
+        let write_raw = write_owned._to_raw(&mut no_gc)?;
+        Ok((read_raw, write_raw))
+    }
+
+    pub(super) fn box_new_handle_ref(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        runtime_instance: RuntimeComponentInstanceIndex,
+        index: u32,
+    ) -> Result<u32> {
+        let (generation, resource_ty) = {
             let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-            instance.handle_table_generation(store_opaque, runtime_instance, index)?
+            if instance
+                .get_cached_handle_ref(store_opaque, runtime_instance, index)?
+                .is_some()
+            {
+                bail!("handle {index} already has a handle-ref");
+            }
+            let generation =
+                instance.handle_table_generation(store_opaque, runtime_instance, index)?;
+            let resource_ty =
+                instance.handle_slot_resource_ty(store_opaque, runtime_instance, index)?;
+            (generation, resource_ty)
         };
-        let handle_ref = ComponentHandleRef {
-            store_id: store.id(),
-            instance_id: Some(instance.id()),
-            runtime_instance: Some(runtime_instance),
-            ty: None,
+        let store_id = store.id();
+        let owned = alloc_handle_ref_rooted(
+            store,
+            ComponentHandleRef {
+                store_id,
+                instance_id: Some(instance.id()),
+                runtime_instance: if resource_ty.is_some() {
+                    None
+                } else {
+                    Some(runtime_instance)
+                },
+                ty: resource_ty,
+                index,
+                generation,
+            },
+        )?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        instance.set_cached_handle_ref(
+            store_opaque,
+            runtime_instance,
             index,
             generation,
+            owned.clone(),
+        )?;
+        expose_owned_externref(store, &owned)
+    }
+
+    pub(super) fn get_handle_ref_in_bounds(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        runtime_instance: RuntimeComponentInstanceIndex,
+        index: u32,
+    ) -> Result<u32> {
+        let owned = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            instance.get_handle_ref_in_bounds(store_opaque, runtime_instance, index)?
         };
-        alloc_and_expose_handle_ref(store, handle_ref)
+        match owned {
+            Some(owned) => expose_owned_externref(store, &owned),
+            None => Ok(0),
+        }
     }
 
     pub(crate) fn unbox_async_handle_ref(
@@ -2386,7 +2513,7 @@ fn gc_handle_ref_new(
     #[cfg(feature = "gc")]
     {
         let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        gc_handles::box_async_handle_ref(store, instance, caller, index)
+        gc_handles::box_new_handle_ref(store, instance, caller, index)
     }
 }
 
@@ -2403,20 +2530,8 @@ fn gc_handle_ref_get(
     }
     #[cfg(feature = "gc")]
     {
-        if index == 0 {
-            return Ok(0);
-        }
         let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let live = {
-            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-            instance
-                .handle_table_generation(store_opaque, caller, index)
-                .is_ok()
-        };
-        if !live {
-            return Ok(0);
-        }
-        gc_handles::box_async_handle_ref(store, instance, caller, index)
+        gc_handles::get_handle_ref_in_bounds(store, instance, caller, index)
     }
 }
 
@@ -2441,7 +2556,13 @@ fn gc_waitable_set_new(
     {
         let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
         let idx = instance.waitable_set_new(store, caller)?;
-        gc_handles::box_async_handle_ref(store, instance, caller, idx)
+        match gc_handles::box_async_handle_ref(store, instance, caller, idx) {
+            Ok(raw) => Ok(raw),
+            Err(e) => {
+                let _ = instance.waitable_set_drop(store, caller, idx);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -2618,8 +2739,21 @@ unsafe fn gc_stream_new(
         let stream_ty = TypeStreamTableIndex::from_u32(ty);
         let table_instance = component_types(store, instance)[stream_ty].instance;
         let pair = instance.stream_new(store, stream_ty)?;
-        let read_ref = gc_handles::box_async_handle_ref(store, instance, table_instance, pair.read)?;
-        let write_ref = gc_handles::box_async_handle_ref(store, instance, table_instance, pair.write)?;
+        let (read_ref, write_ref) = match gc_handles::box_async_handle_ref_pair(
+            store,
+            instance,
+            table_instance,
+            &pair,
+        ) {
+            Ok(refs) => refs,
+            Err(e) => {
+                let _ = instance.stream_drop_readable(store, stream_ty, pair.read);
+                let _ = store
+                    .component_async_store()
+                    .stream_drop_writable(instance, stream_ty, pair.write);
+                return Err(e);
+            }
+        };
         storage[0] = crate::ValRaw::externref(read_ref);
         storage[1] = crate::ValRaw::externref(write_ref);
         Ok(())
@@ -2836,8 +2970,21 @@ unsafe fn gc_future_new(
         let future_ty = TypeFutureTableIndex::from_u32(ty);
         let table_instance = component_types(store, instance)[future_ty].instance;
         let pair = instance.future_new(store, future_ty)?;
-        let read_ref = gc_handles::box_async_handle_ref(store, instance, table_instance, pair.read)?;
-        let write_ref = gc_handles::box_async_handle_ref(store, instance, table_instance, pair.write)?;
+        let (read_ref, write_ref) = match gc_handles::box_async_handle_ref_pair(
+            store,
+            instance,
+            table_instance,
+            &pair,
+        ) {
+            Ok(refs) => refs,
+            Err(e) => {
+                let _ = instance.future_drop_readable(store, future_ty, pair.read);
+                let _ = store
+                    .component_async_store()
+                    .future_drop_writable(instance, future_ty, pair.write);
+                return Err(e);
+            }
+        };
         storage[0] = crate::ValRaw::externref(read_ref);
         storage[1] = crate::ValRaw::externref(write_ref);
         Ok(())
@@ -3054,7 +3201,13 @@ fn gc_error_context_new(
             OptionsIndex::from_u32(options),
             debug_msg,
         )?;
-        gc_handles::box_async_handle_ref(store, instance, table_instance, idx)
+        match gc_handles::box_async_handle_ref(store, instance, table_instance, idx) {
+            Ok(raw) => Ok(raw),
+            Err(e) => {
+                let _ = instance.error_context_drop(store, ec_ty, idx);
+                Err(e)
+            }
+        }
     }
 }
 

@@ -616,7 +616,6 @@ where
                     rc >> 4,
                 )?
             };
-            storage[0].write(ValRaw::u32(status));
             storage[1].write(ValRaw::externref(handle_ref));
         }
 

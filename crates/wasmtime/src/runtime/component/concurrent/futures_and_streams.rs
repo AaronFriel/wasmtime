@@ -4065,6 +4065,11 @@ impl Instance {
                     if matches!(write_payload_ty, InterfaceType::U8 | InterfaceType::S8)
                         && matches!(read_payload_ty, InterfaceType::U8 | InterfaceType::S8)
                     {
+                        {
+                            let lift =
+                                &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                            lift.consume_fuel_array(count, 1)?;
+                        }
                         let bytes = w_arr.i8_slice(&**store, *w_off, count)?.to_vec();
                         r_arr
                             .i8_slice_mut(&mut **store, *r_off, count)?
@@ -4093,6 +4098,7 @@ impl Instance {
                         }
                         let lift =
                             &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                        lift.consume_fuel_array(count, size_of::<Val>())?;
                         let bytes = &lift.memory()[write_address..][..len_bytes];
                         (0..count)
                             .map(|index| {
@@ -4109,6 +4115,7 @@ impl Instance {
                             extract_gc_storage_reads(&**store, write_buffer, 0, count)?;
                         let lift =
                             &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                        lift.consume_fuel_array(count, size_of::<Val>())?;
                         gc_reads
                             .into_iter()
                             .map(|read| Val::lift_gc_storage(lift, write_payload_ty, read))
