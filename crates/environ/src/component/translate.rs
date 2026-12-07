@@ -194,6 +194,9 @@ enum LocalInitializer<'data> {
     ResourceNew(AliasableResourceId, ModuleInternedTypeIndex),
     ResourceRep(AliasableResourceId, ModuleInternedTypeIndex),
     ResourceDrop(AliasableResourceId, ModuleInternedTypeIndex),
+    GcResourceNew(AliasableResourceId, ModuleInternedTypeIndex),
+    GcResourceRep(AliasableResourceId, ModuleInternedTypeIndex),
+    GcResourceDrop(AliasableResourceId, ModuleInternedTypeIndex),
 
     BackpressureInc {
         func: ModuleInternedTypeIndex,
@@ -1064,6 +1067,39 @@ impl<'a, 'data> Translator<'a, 'data> {
                             core_func_index += 1;
                             LocalInitializer::ResourceRep(resource, ty)
                         }
+                        wasmparser::CanonicalFunction::GcResourceNew { resource } => {
+                            let resource = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_any_type_at(resource)
+                                .unwrap_resource();
+                            let ty = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcResourceNew(resource, ty)
+                        }
+                        wasmparser::CanonicalFunction::GcResourceDrop { resource } => {
+                            let resource = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_any_type_at(resource)
+                                .unwrap_resource();
+                            let ty = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcResourceDrop(resource, ty)
+                        }
+                        wasmparser::CanonicalFunction::GcResourceRep { resource } => {
+                            let resource = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_any_type_at(resource)
+                                .unwrap_resource();
+                            let ty = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcResourceRep(resource, ty)
+                        }
                         wasmparser::CanonicalFunction::ThreadSpawnRef { .. }
                         | wasmparser::CanonicalFunction::ThreadSpawnIndirect { .. }
                         | wasmparser::CanonicalFunction::ThreadAvailableParallelism { .. } => {
@@ -1399,9 +1435,6 @@ impl<'a, 'data> Translator<'a, 'data> {
                         wasmparser::CanonicalFunction::ArrayNewArray { .. }
                         | wasmparser::CanonicalFunction::ArrayNewMemory { .. }
                         | wasmparser::CanonicalFunction::ArrayNewTable { .. }
-                        | wasmparser::CanonicalFunction::GcResourceNew { .. }
-                        | wasmparser::CanonicalFunction::GcResourceDrop { .. }
-                        | wasmparser::CanonicalFunction::GcResourceRep { .. }
                         | wasmparser::CanonicalFunction::GcStreamNew { .. }
                         | wasmparser::CanonicalFunction::GcStreamCancelRead { .. }
                         | wasmparser::CanonicalFunction::GcStreamCancelWrite { .. }

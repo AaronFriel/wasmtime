@@ -1428,6 +1428,315 @@ fn thread_yield_then_promote(
         .map(|r| r == WaitResult::Cancelled)
 }
 
+#[cfg(feature = "gc")]
+fn retry_gc_libcall<T: Send>(
+    store: &mut dyn VMStore,
+    f: impl Fn(&mut crate::store::StoreOpaque) -> Result<T> + Send + Sync,
+) -> Result<T> {
+    use crate::runtime::vm;
+    use crate::store::Asyncness;
+
+    let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+    if store.can_block() {
+        #[cfg(feature = "async")]
+        {
+            store.with_blocking(|store, cx| {
+                cx.block_on(store.retry_after_gc_async(
+                    limiter.as_mut(),
+                    (),
+                    Asyncness::Yes,
+                    |store, ()| f(store),
+                ))
+            })?
+        }
+        #[cfg(not(feature = "async"))]
+        unreachable!()
+    } else {
+        vm::one_poll(store.retry_after_gc_async(
+            limiter.as_mut(),
+            (),
+            Asyncness::No,
+            |store, ()| f(store),
+        ))
+        .ok_or_else(|| format_err!("GC libcall unexpectedly blocked in sync context"))?
+    }
+}
+
+#[cfg(feature = "gc")]
+mod gc_strings {
+    use super::*;
+    use crate::runtime::vm::{GcStore, VMGcRef};
+    use crate::{ArrayRefPre, ArrayType, FieldType, Mutability, StorageType};
+    use wasmtime_environ::GcLayout;
+
+    pub(super) const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
+
+    pub(super) enum GcStringBytes<'a> {
+        Utf8(&'a str),
+        Latin1(&'a [u8]),
+        Utf16(&'a [u8]),
+    }
+
+    pub(super) fn decode_string_encoding(val: u32) -> Result<StringEncoding> {
+        u8::try_from(val)
+            .ok()
+            .and_then(StringEncoding::from_u8)
+            .ok_or_else(|| format_err!("invalid component string encoding {val}"))
+    }
+
+    pub(super) fn decode_fixed_encoding(val: u32) -> Result<FixedEncoding> {
+        match val {
+            0 => Ok(FixedEncoding::Utf8),
+            1 => Ok(FixedEncoding::Utf16),
+            2 => Ok(FixedEncoding::Latin1),
+            _ => bail!("invalid fixed string encoding {val}"),
+        }
+    }
+
+    pub(super) fn decode_and_validate_bytes(
+        encoding: FixedEncoding,
+        bytes: &[u8],
+    ) -> Result<GcStringBytes<'_>> {
+        match encoding {
+            FixedEncoding::Utf8 => {
+                let s = core::str::from_utf8(bytes)
+                    .map_err(|_| format_err!("invalid utf8 encoding"))?;
+                Ok(GcStringBytes::Utf8(s))
+            }
+            FixedEncoding::Latin1 => Ok(GcStringBytes::Latin1(bytes)),
+            FixedEncoding::Utf16 => {
+                ensure!(bytes.len() % 2 == 0, "invalid utf16 byte length");
+                for ch in core::char::decode_utf16(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]])),
+                ) {
+                    if ch.is_err() {
+                        bail!("invalid utf16 encoding");
+                    }
+                }
+                Ok(GcStringBytes::Utf16(bytes))
+            }
+        }
+    }
+
+    pub(super) fn read_gc_string_bytes<'a>(
+        engine: &crate::Engine,
+        gc_store: &'a GcStore,
+        gc_ref: &VMGcRef,
+        encoding: StringEncoding,
+    ) -> Result<(FixedEncoding, &'a [u8])> {
+        ensure!(!gc_ref.is_i31(), "expected GC array string reference");
+        let Some(arr) = gc_ref
+            .as_arrayref(&**gc_store.gc_heap.get())
+            .map(|a| a.unchecked_copy())
+        else {
+            bail!("expected GC array string reference");
+        };
+        let ty = gc_store.header(gc_ref)?.ty;
+        let layout = match engine.signatures().layout(ty) {
+            Some(GcLayout::Array(layout)) => layout,
+            _ => bail!("expected GC array layout for string"),
+        };
+        ensure!(
+            !layout.elems_are_gc_refs,
+            "string array cannot store GC references"
+        );
+        let fe = match (encoding, layout.elem_size) {
+            (StringEncoding::Utf8, 1) => FixedEncoding::Utf8,
+            (StringEncoding::Utf16, 2) => FixedEncoding::Utf16,
+            (StringEncoding::CompactUtf16, 1) => FixedEncoding::Latin1,
+            (StringEncoding::CompactUtf16, 2) => FixedEncoding::Utf16,
+            _ => bail!(
+                "string GC array element size {} incompatible with encoding {encoding:?}",
+                layout.elem_size
+            ),
+        };
+        let len = gc_store.array_len(&arr)?;
+        let total_bytes = len
+            .checked_mul(layout.elem_size)
+            .ok_or_else(|| format_err!("GC string byte length overflow"))?;
+        let bytes = gc_store
+            .gc_object_data(gc_ref)?
+            .slice(layout.base_size, total_bytes)?;
+        Ok((fe, bytes))
+    }
+
+    pub(super) fn plan_transcode(
+        src: &GcStringBytes<'_>,
+        dst_encoding: StringEncoding,
+    ) -> Result<(FixedEncoding, usize)> {
+        let (dst_fe, byte_len) = match (src, dst_encoding) {
+            (GcStringBytes::Utf8(s), StringEncoding::Utf8) => (FixedEncoding::Utf8, s.len()),
+            (GcStringBytes::Utf8(s), StringEncoding::Utf16) => {
+                (FixedEncoding::Utf16, s.encode_utf16().count() * 2)
+            }
+            (GcStringBytes::Utf8(s), StringEncoding::CompactUtf16) => {
+                let mut char_count = 0usize;
+                let mut utf16_units = 0usize;
+                let mut all_latin1 = true;
+                for ch in s.chars() {
+                    char_count += 1;
+                    utf16_units += ch.len_utf16();
+                    if u32::from(ch) > 0xff {
+                        all_latin1 = false;
+                    }
+                }
+                if all_latin1 {
+                    (FixedEncoding::Latin1, char_count)
+                } else {
+                    (FixedEncoding::Utf16, utf16_units * 2)
+                }
+            }
+            (GcStringBytes::Latin1(b), StringEncoding::Utf8) => {
+                let len = b.iter().map(|&byte| if byte < 0x80 { 1 } else { 2 }).sum();
+                (FixedEncoding::Utf8, len)
+            }
+            (GcStringBytes::Latin1(b), StringEncoding::Utf16) => {
+                (FixedEncoding::Utf16, b.len() * 2)
+            }
+            (GcStringBytes::Latin1(b), StringEncoding::CompactUtf16) => {
+                (FixedEncoding::Latin1, b.len())
+            }
+            (GcStringBytes::Utf16(b), StringEncoding::Utf8) => {
+                let mut len = 0usize;
+                for ch in core::char::decode_utf16(
+                    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])),
+                ) {
+                    len += ch.map_err(|_| format_err!("invalid utf16 encoding"))?.len_utf8();
+                }
+                (FixedEncoding::Utf8, len)
+            }
+            (GcStringBytes::Utf16(b), StringEncoding::Utf16) => (FixedEncoding::Utf16, b.len()),
+            (GcStringBytes::Utf16(b), StringEncoding::CompactUtf16) => {
+                let all_latin1 = b
+                    .chunks_exact(2)
+                    .all(|c| u16::from_le_bytes([c[0], c[1]]) <= 0xff);
+                if all_latin1 {
+                    (FixedEncoding::Latin1, b.len() / 2)
+                } else {
+                    (FixedEncoding::Utf16, b.len())
+                }
+            }
+        };
+        ensure!(
+            byte_len <= MAX_STRING_BYTE_LENGTH,
+            "string length {byte_len} exceeds maximum"
+        );
+        Ok((dst_fe, byte_len))
+    }
+
+    pub(super) fn write_transcoded_bytes(
+        src: &GcStringBytes<'_>,
+        dst_fe: FixedEncoding,
+        dst: &mut [u8],
+    ) {
+        match (src, dst_fe) {
+            (GcStringBytes::Utf8(s), FixedEncoding::Utf8) => dst.copy_from_slice(s.as_bytes()),
+            (GcStringBytes::Utf8(s), FixedEncoding::Latin1) => {
+                for (d, ch) in dst.iter_mut().zip(s.chars()) {
+                    *d = u8::try_from(u32::from(ch)).unwrap();
+                }
+            }
+            (GcStringBytes::Utf8(s), FixedEncoding::Utf16) => {
+                for (chunk, unit) in dst.chunks_exact_mut(2).zip(s.encode_utf16()) {
+                    chunk.copy_from_slice(&unit.to_le_bytes());
+                }
+            }
+            (GcStringBytes::Latin1(b), FixedEncoding::Latin1) => dst.copy_from_slice(b),
+            (GcStringBytes::Latin1(b), FixedEncoding::Utf8) => {
+                let mut pos = 0;
+                for &byte in *b {
+                    if byte < 0x80 {
+                        dst[pos] = byte;
+                        pos += 1;
+                    } else {
+                        dst[pos] = (byte >> 6) | 0xc0;
+                        dst[pos + 1] = (byte & 0x3f) | 0x80;
+                        pos += 2;
+                    }
+                }
+            }
+            (GcStringBytes::Latin1(b), FixedEncoding::Utf16) => {
+                for (chunk, &byte) in dst.chunks_exact_mut(2).zip(*b) {
+                    chunk.copy_from_slice(&[byte, 0]);
+                }
+            }
+            (GcStringBytes::Utf16(b), FixedEncoding::Utf16) => dst.copy_from_slice(b),
+            (GcStringBytes::Utf16(b), FixedEncoding::Latin1) => {
+                for (d, chunk) in dst.iter_mut().zip(b.chunks_exact(2)) {
+                    *d = chunk[0];
+                }
+            }
+            (GcStringBytes::Utf16(b), FixedEncoding::Utf8) => {
+                let mut pos = 0;
+                for ch in core::char::decode_utf16(
+                    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])),
+                ) {
+                    let ch = ch.unwrap();
+                    pos += ch.encode_utf8(&mut dst[pos..]).len();
+                }
+            }
+        }
+    }
+
+    pub(super) fn transcode_and_alloc(
+        store: &mut dyn VMStore,
+        src: &GcStringBytes<'_>,
+        dst_fe: FixedEncoding,
+        dst_byte_len: usize,
+    ) -> Result<u32> {
+        let mut stack_buf = [0u8; 4096];
+        let mut heap_buf = Vec::new();
+        let bytes: &mut [u8] = if dst_byte_len <= stack_buf.len() {
+            &mut stack_buf[..dst_byte_len]
+        } else {
+            heap_buf.resize(dst_byte_len, 0);
+            &mut heap_buf
+        };
+        write_transcoded_bytes(src, dst_fe, bytes);
+
+        let arr_len = u32::try_from(match dst_fe {
+            FixedEncoding::Utf8 | FixedEncoding::Latin1 => dst_byte_len,
+            FixedEncoding::Utf16 => dst_byte_len / 2,
+        })?;
+        let storage = match dst_fe {
+            FixedEncoding::Utf8 | FixedEncoding::Latin1 => StorageType::I8,
+            FixedEncoding::Utf16 => StorageType::I16,
+        };
+
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let arr_ty = ArrayType::new(
+            store_opaque.engine(),
+            FieldType::new(Mutability::Const, storage),
+        );
+        let pre = ArrayRefPre::_new(store_opaque, arr_ty);
+        let dst_shared_ty = pre.type_index();
+        let layout = pre.layout().clone();
+
+        retry_gc_libcall(store, |store| {
+            let gc_store = store.unwrap_gc_store_mut();
+            let dst_arr = match gc_store.alloc_uninit_array(dst_shared_ty, arr_len, &layout)? {
+                Ok(arr) => arr,
+                Err(bytes_needed) => {
+                    return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
+                }
+            };
+            if !bytes.is_empty() {
+                if let Err(e) = gc_store
+                    .gc_object_data_mut(dst_arr.as_gc_ref())
+                    .and_then(|d| d.copy_from_slice(layout.base_size, bytes))
+                {
+                    let _ = gc_store.dealloc_uninit_array(dst_arr);
+                    return Err(e);
+                }
+            }
+            let exposed = gc_store.expose_gc_ref_to_wasm(dst_arr.into())?;
+            Ok(exposed.get())
+        })
+    }
+}
+
 fn gc_array_copy(
     store: &mut dyn VMStore,
     instance: Instance,
@@ -1441,8 +1750,7 @@ fn gc_array_copy(
     }
     #[cfg(feature = "gc")]
     {
-        use crate::runtime::vm::{self, VMGcRef};
-        use crate::store::Asyncness;
+        use crate::runtime::vm::VMGcRef;
         use wasmtime_environ::{GcLayout, ModuleInternedTypeIndex};
 
         let dst_shared_ty = instance
@@ -1465,102 +1773,469 @@ fn gc_array_copy(
         let store_id = store.id();
         let src_root = store.gc_roots_mut().push_lifo_root(store_id, src_cloned);
 
-        let result = (|| -> Result<u32> {
-            let allocate_and_copy = |store: &mut crate::store::StoreOpaque| -> Result<u32> {
-                let src_gc_ref = src_root.get_gc_ref(store).unwrap().unchecked_copy();
-                let gc_store = store.unwrap_gc_store_mut();
-                let Some(src_arr) = src_gc_ref
-                    .as_arrayref(&**gc_store.gc_heap.get())
-                    .map(|a| a.unchecked_copy())
-                else {
-                    bail!("expected GC array reference in `gc_array_copy`");
-                };
-                let len = gc_store.array_len(&src_arr)?;
-                let dst_arr = match gc_store.alloc_uninit_array(dst_shared_ty, len, &array_layout)? {
-                    Ok(arr) => arr,
-                    Err(bytes_needed) => {
-                        return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
-                    }
-                };
-                if !array_layout.elems_are_gc_refs {
-                    let total_bytes = u32::try_from(
-                        u64::from(len)
-                            .checked_mul(u64::from(array_layout.elem_size))
-                            .ok_or_else(|| format_err!("GC array byte length overflow"))?,
-                    )?;
-                    let copy_res = if total_bytes <= 4096 {
-                        let mut buf = [0u8; 4096];
-                        let n = usize::try_from(total_bytes)?;
-                        gc_store
-                            .gc_object_data(&src_gc_ref)
-                            .and_then(|d| d.slice(array_layout.base_size, total_bytes))
-                            .map(|s| buf[..n].copy_from_slice(s))
-                            .and_then(|()| {
-                                gc_store
-                                    .gc_object_data_mut(dst_arr.as_gc_ref())?
-                                    .copy_from_slice(array_layout.base_size, &buf[..n])
-                            })
-                    } else {
-                        gc_store
-                            .gc_object_data(&src_gc_ref)
-                            .and_then(|d| d.slice(array_layout.base_size, total_bytes))
-                            .map(|s| s.to_vec())
-                            .and_then(|tmp| {
-                                gc_store
-                                    .gc_object_data_mut(dst_arr.as_gc_ref())?
-                                    .copy_from_slice(array_layout.base_size, &tmp)
-                            })
-                    };
-                    if let Err(e) = copy_res {
-                        let _ = gc_store.dealloc_uninit_array(dst_arr);
-                        return Err(e);
-                    }
-                } else {
-                    for i in 0..len {
-                        let offset = array_layout
-                            .elem_offset(i)
-                            .ok_or_else(|| format_err!("GC array element offset overflow"))?;
-                        let raw = gc_store.gc_object_data(&src_gc_ref)?.read_u32(offset)?;
-                        let cloned_raw = match VMGcRef::from_raw_u32(raw) {
-                            Some(elem_ref) => gc_store.clone_gc_ref(&elem_ref).as_raw_u32(),
-                            None => 0,
-                        };
-                        gc_store
-                            .gc_object_data_mut(dst_arr.as_gc_ref())?
-                            .write_u32(offset, cloned_raw)?;
-                    }
-                }
-                let exposed = gc_store.expose_gc_ref_to_wasm(dst_arr.into())?;
-                Ok(exposed.get())
+        let result = retry_gc_libcall(store, |store| {
+            let src_gc_ref = src_root.get_gc_ref(store).unwrap().unchecked_copy();
+            let gc_store = store.unwrap_gc_store_mut();
+            let Some(src_arr) = src_gc_ref
+                .as_arrayref(&**gc_store.gc_heap.get())
+                .map(|a| a.unchecked_copy())
+            else {
+                bail!("expected GC array reference in `gc_array_copy`");
             };
-
-            let (mut limiter, store) = store.resource_limiter_and_store_opaque();
-            if store.can_block() {
-                #[cfg(feature = "async")]
-                {
-                    store.with_blocking(|store, cx| {
-                        cx.block_on(store.retry_after_gc_async(
-                            limiter.as_mut(),
-                            (),
-                            Asyncness::Yes,
-                            |store, ()| allocate_and_copy(store),
-                        ))
-                    })?
+            let len = gc_store.array_len(&src_arr)?;
+            let dst_arr = match gc_store.alloc_uninit_array(dst_shared_ty, len, &array_layout)? {
+                Ok(arr) => arr,
+                Err(bytes_needed) => {
+                    return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
                 }
-                #[cfg(not(feature = "async"))]
-                unreachable!()
+            };
+            if !array_layout.elems_are_gc_refs {
+                let total_bytes = u32::try_from(
+                    u64::from(len)
+                        .checked_mul(u64::from(array_layout.elem_size))
+                        .ok_or_else(|| format_err!("GC array byte length overflow"))?,
+                )?;
+                let copy_res = if total_bytes <= 4096 {
+                    let mut buf = [0u8; 4096];
+                    let n = usize::try_from(total_bytes)?;
+                    gc_store
+                        .gc_object_data(&src_gc_ref)
+                        .and_then(|d| d.slice(array_layout.base_size, total_bytes))
+                        .map(|s| buf[..n].copy_from_slice(s))
+                        .and_then(|()| {
+                            gc_store
+                                .gc_object_data_mut(dst_arr.as_gc_ref())?
+                                .copy_from_slice(array_layout.base_size, &buf[..n])
+                        })
+                } else {
+                    gc_store
+                        .gc_object_data(&src_gc_ref)
+                        .and_then(|d| d.slice(array_layout.base_size, total_bytes))
+                        .map(|s| s.to_vec())
+                        .and_then(|tmp| {
+                            gc_store
+                                .gc_object_data_mut(dst_arr.as_gc_ref())?
+                                .copy_from_slice(array_layout.base_size, &tmp)
+                        })
+                };
+                if let Err(e) = copy_res {
+                    let _ = gc_store.dealloc_uninit_array(dst_arr);
+                    return Err(e);
+                }
             } else {
-                vm::one_poll(store.retry_after_gc_async(
-                    limiter.as_mut(),
-                    (),
-                    Asyncness::No,
-                    |store, ()| allocate_and_copy(store),
-                ))
-                .ok_or_else(|| format_err!("gc_array_copy unexpectedly blocked in sync context"))?
+                for i in 0..len {
+                    let offset = array_layout
+                        .elem_offset(i)
+                        .ok_or_else(|| format_err!("GC array element offset overflow"))?;
+                    let raw = gc_store.gc_object_data(&src_gc_ref)?.read_u32(offset)?;
+                    let cloned_raw = match VMGcRef::from_raw_u32(raw) {
+                        Some(elem_ref) => gc_store.clone_gc_ref(&elem_ref).as_raw_u32(),
+                        None => 0,
+                    };
+                    gc_store
+                        .gc_object_data_mut(dst_arr.as_gc_ref())?
+                        .write_u32(offset, cloned_raw)?;
+                }
             }
-        })();
+            let exposed = gc_store.expose_gc_ref_to_wasm(dst_arr.into())?;
+            Ok(exposed.get())
+        });
 
         store.exit_gc_lifo_scope(scope);
         result
+    }
+}
+
+fn gc_string_from_gc(
+    store: &mut dyn VMStore,
+    _instance: Instance,
+    src_encoding: u32,
+    dst_encoding: u32,
+    src_raw: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, src_encoding, dst_encoding, src_raw);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        use crate::runtime::vm::VMGcRef;
+
+        let src_enc = gc_strings::decode_string_encoding(src_encoding)?;
+        let dst_enc = gc_strings::decode_string_encoding(dst_encoding)?;
+        let Some(raw_src) = VMGcRef::from_raw_u32(src_raw) else {
+            return Err(crate::Trap::NullReference.into());
+        };
+        let (dst_fe, dst_byte_len, copied_src) = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            let engine = store_opaque.engine().clone();
+            let gc_store = store_opaque.require_gc_store()?;
+            let (src_fe, bytes) =
+                gc_strings::read_gc_string_bytes(&engine, gc_store, &raw_src, src_enc)?;
+            let src = gc_strings::decode_and_validate_bytes(src_fe, bytes)?;
+            let (dst_fe, dst_byte_len) = gc_strings::plan_transcode(&src, dst_enc)?;
+            let mut stack_buf = [0u8; 4096];
+            let mut heap_buf = Vec::new();
+            let out: &mut [u8] = if dst_byte_len <= stack_buf.len() {
+                &mut stack_buf[..dst_byte_len]
+            } else {
+                heap_buf.resize(dst_byte_len, 0);
+                &mut heap_buf
+            };
+            gc_strings::write_transcoded_bytes(&src, dst_fe, out);
+            let vec = out.to_vec();
+            (dst_fe, dst_byte_len, vec)
+        };
+        let _ = dst_byte_len;
+        let pass_src = match dst_fe {
+            FixedEncoding::Utf8 => {
+                gc_strings::GcStringBytes::Utf8(core::str::from_utf8(&copied_src).unwrap())
+            }
+            FixedEncoding::Latin1 => gc_strings::GcStringBytes::Latin1(&copied_src),
+            FixedEncoding::Utf16 => gc_strings::GcStringBytes::Utf16(&copied_src),
+        };
+        gc_strings::transcode_and_alloc(store, &pass_src, dst_fe, copied_src.len())
+    }
+}
+
+unsafe fn gc_string_from_linear(
+    store: &mut dyn VMStore,
+    _instance: Instance,
+    src_encoding: u32,
+    dst_encoding: u32,
+    src: *mut u8,
+    src_len: usize,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, src_encoding, dst_encoding, src, src_len);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let src_fe = gc_strings::decode_fixed_encoding(src_encoding)?;
+        let dst_enc = gc_strings::decode_string_encoding(dst_encoding)?;
+        let src_byte_len = src_len
+            .checked_mul(usize::from(src_fe.width()))
+            .ok_or_else(|| format_err!("string byte length overflow"))?;
+        ensure!(
+            src_byte_len <= gc_strings::MAX_STRING_BYTE_LENGTH,
+            "string byte length overflow"
+        );
+        let raw_bytes = if src_byte_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(src, src_byte_len) }
+        };
+        let (dst_fe, dst_byte_len, copied_src) = {
+            let src_bytes = gc_strings::decode_and_validate_bytes(src_fe, raw_bytes)?;
+            let (dst_fe, dst_byte_len) = gc_strings::plan_transcode(&src_bytes, dst_enc)?;
+            let mut out = vec![0u8; dst_byte_len];
+            gc_strings::write_transcoded_bytes(&src_bytes, dst_fe, &mut out);
+            (dst_fe, dst_byte_len, out)
+        };
+        let _ = dst_byte_len;
+        let pass_src = match dst_fe {
+            FixedEncoding::Utf8 => {
+                gc_strings::GcStringBytes::Utf8(core::str::from_utf8(&copied_src).unwrap())
+            }
+            FixedEncoding::Latin1 => gc_strings::GcStringBytes::Latin1(&copied_src),
+            FixedEncoding::Utf16 => gc_strings::GcStringBytes::Utf16(&copied_src),
+        };
+        gc_strings::transcode_and_alloc(store, &pass_src, dst_fe, copied_src.len())
+    }
+}
+
+fn gc_string_prepare_to_linear(
+    store: &mut dyn VMStore,
+    _instance: Instance,
+    src_encoding: u32,
+    dst_encoding: u32,
+    src_raw: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, src_encoding, dst_encoding, src_raw);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        use crate::runtime::vm::VMGcRef;
+
+        let src_enc = gc_strings::decode_string_encoding(src_encoding)?;
+        let dst_enc = gc_strings::decode_string_encoding(dst_encoding)?;
+        let Some(raw_src) = VMGcRef::from_raw_u32(src_raw) else {
+            return Err(crate::Trap::NullReference.into());
+        };
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let engine = store_opaque.engine().clone();
+        let gc_store = store_opaque.require_gc_store()?;
+        let (src_fe, bytes) =
+            gc_strings::read_gc_string_bytes(&engine, gc_store, &raw_src, src_enc)?;
+        let src = gc_strings::decode_and_validate_bytes(src_fe, bytes)?;
+        let (dst_fe, dst_byte_len) = gc_strings::plan_transcode(&src, dst_enc)?;
+        let len_u32 = u32::try_from(dst_byte_len)?;
+        let is_utf16_tag = matches!(
+            (dst_enc, dst_fe),
+            (StringEncoding::CompactUtf16, FixedEncoding::Utf16)
+        );
+        Ok(len_u32 | if is_utf16_tag { 1u32 << 31 } else { 0 })
+    }
+}
+
+unsafe fn gc_string_write_to_linear(
+    store: &mut dyn VMStore,
+    _instance: Instance,
+    src_encoding: u32,
+    dst_encoding: u32,
+    src_raw: u32,
+    dst: *mut u8,
+    dst_byte_len: usize,
+) -> Result<()> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (
+            store,
+            src_encoding,
+            dst_encoding,
+            src_raw,
+            dst,
+            dst_byte_len,
+        );
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        use crate::runtime::vm::VMGcRef;
+
+        let src_enc = gc_strings::decode_string_encoding(src_encoding)?;
+        let dst_enc = gc_strings::decode_string_encoding(dst_encoding)?;
+        let Some(raw_src) = VMGcRef::from_raw_u32(src_raw) else {
+            return Err(crate::Trap::NullReference.into());
+        };
+        if dst_byte_len == 0 {
+            return Ok(());
+        }
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let engine = store_opaque.engine().clone();
+        let gc_store = store_opaque.require_gc_store()?;
+        let (src_fe, bytes) =
+            gc_strings::read_gc_string_bytes(&engine, gc_store, &raw_src, src_enc)?;
+        let src = gc_strings::decode_and_validate_bytes(src_fe, bytes)?;
+        let (dst_fe, expected_len) = gc_strings::plan_transcode(&src, dst_enc)?;
+        ensure!(dst_byte_len == expected_len, "mismatched string byte length");
+        let dst_slice = unsafe { slice::from_raw_parts_mut(dst, dst_byte_len) };
+        gc_strings::write_transcoded_bytes(&src, dst_fe, dst_slice);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gc")]
+mod gc_handles {
+    use super::*;
+    use crate::runtime::vm::VMGcRef;
+    use crate::runtime::vm::component::ComponentHandleRef;
+    use core::any::Any;
+
+    pub(super) fn box_handle_ref(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        ty: TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u32> {
+        let generation = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            instance.resource_handle_generation(store_opaque, ty, index)?
+        };
+        let handle_ref = ComponentHandleRef {
+            store_id: store.id(),
+            instance_id: Some(instance.id()),
+            ty: Some(ty),
+            index,
+            generation,
+        };
+        retry_gc_libcall(store, move |store| {
+            let value: Box<dyn Any + Send + Sync> = Box::new(handle_ref);
+            let gc_store = store.require_gc_store_mut()?;
+            let ext = match gc_store.alloc_externref(value)? {
+                Ok(ext) => ext,
+                Err((_value, bytes_needed)) => {
+                    return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
+                }
+            };
+            let exposed = gc_store.expose_gc_ref_to_wasm(ext.into())?;
+            Ok(exposed.get())
+        })
+    }
+
+    pub(super) fn unbox_handle_ref(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        ty: TypeResourceTableIndex,
+        raw: u32,
+    ) -> Result<u32> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw) else {
+            return Err(crate::Trap::NullReference.into());
+        };
+        ensure!(!gc_ref.is_i31(), "expected externref resource handle");
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let handle_ref = {
+            let gc_store = store_opaque.require_gc_store()?;
+            let Some(ext) = gc_ref.as_externref(&**gc_store.gc_heap.get()) else {
+                bail!("expected externref resource handle");
+            };
+            let host_data = gc_store.externref_host_data(ext)?;
+            *host_data
+                .downcast_ref::<ComponentHandleRef>()
+                .ok_or_else(|| format_err!("externref is not a component resource handle"))?
+        };
+        ensure!(
+            handle_ref.store_id == store_opaque.id(),
+            "resource handle belongs to a different store"
+        );
+        ensure!(
+            handle_ref.instance_id == Some(instance.id()),
+            "resource handle belongs to a different component instance"
+        );
+        ensure!(
+            handle_ref.ty == Some(ty),
+            "resource handle belongs to a different resource type"
+        );
+        let live_gen = instance.resource_handle_generation(store_opaque, ty, handle_ref.index)?;
+        ensure!(
+            live_gen == handle_ref.generation,
+            "stale or dropped resource handle"
+        );
+        Ok(handle_ref.index)
+    }
+}
+
+fn gc_resource_new(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    resource: u32,
+    rep: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, resource, rep);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let ty = TypeResourceTableIndex::from_u32(resource);
+        let idx = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            instance.resource_new32(store_opaque, ty, rep)?
+        };
+        match gc_handles::box_handle_ref(store, instance, ty, idx) {
+            Ok(raw) => Ok(raw),
+            Err(e) => {
+                let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+                let _ = instance.resource_drop(store_opaque, ty, idx);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn gc_resource_rep(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    resource: u32,
+    handle: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, resource, handle);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let ty = TypeResourceTableIndex::from_u32(resource);
+        let idx = gc_handles::unbox_handle_ref(store, instance, ty, handle)?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        instance.resource_rep32(store_opaque, ty, idx)
+    }
+}
+
+fn gc_resource_drop(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    resource: u32,
+    handle: u32,
+) -> Result<ResourceDropRet> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, resource, handle);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let ty = TypeResourceTableIndex::from_u32(resource);
+        let idx = gc_handles::unbox_handle_ref(store, instance, ty, handle)?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        Ok(ResourceDropRet(
+            instance.resource_drop(store_opaque, ty, idx)?,
+        ))
+    }
+}
+
+fn gc_resource_transfer(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    flags: u32,
+    src: u32,
+    src_table: u32,
+    dst_table: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, flags, src, src_table, dst_table);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let op = flags & GC_RESOURCE_TRANSFER_OP_MASK;
+        let src_gc = (flags & GC_RESOURCE_TRANSFER_SRC_GC) != 0;
+        let dst_gc = (flags & GC_RESOURCE_TRANSFER_DST_GC) != 0;
+        let src_ty = TypeResourceTableIndex::from_u32(src_table);
+        let dst_ty = TypeResourceTableIndex::from_u32(dst_table);
+
+        let src_idx = if src_gc {
+            gc_handles::unbox_handle_ref(store, instance, src_ty, src)?
+        } else {
+            src
+        };
+
+        let dst_val = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            match op {
+                GC_RESOURCE_TRANSFER_OWN => {
+                    instance.resource_transfer_own(store_opaque, src_idx, src_ty, dst_ty)?
+                }
+                GC_RESOURCE_TRANSFER_BORROW => {
+                    instance.resource_transfer_borrow(store_opaque, src_idx, src_ty, dst_ty)?
+                }
+                GC_RESOURCE_TRANSFER_BORROW_TO_OWNER => {
+                    return instance.resource_transfer_borrow_to_owner(
+                        store_opaque,
+                        src_idx,
+                        src_ty,
+                    );
+                }
+                _ => bail!("invalid gc resource transfer op {op}"),
+            }
+        };
+
+        if dst_gc {
+            gc_handles::box_handle_ref(store, instance, dst_ty, dst_val)
+        } else {
+            Ok(dst_val)
+        }
     }
 }

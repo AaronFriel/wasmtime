@@ -16,13 +16,14 @@
 //! can be somewhat arbitrary, an intentional decision.
 
 use crate::component::{
-    CanonicalAbiInfo, ComponentTypesBuilder, FixedEncoding as FE, FlatType, InterfaceType,
-    MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, PREPARE_ASYNC_NO_RESULT, PREPARE_ASYNC_WITH_RESULT,
-    START_FLAG_ASYNC_CALLEE, START_FLAG_ASYNC_CALLER, StringEncoding, Transcode,
-    TypeComponentLocalErrorContextTableIndex, TypeEnumIndex, TypeFixedLengthListIndex,
-    TypeFlagsIndex, TypeFutureTableIndex, TypeListIndex, TypeMapIndex, TypeOptionIndex,
-    TypeRecordIndex, TypeResourceTableIndex, TypeResultIndex, TypeStreamTableIndex, TypeTupleIndex,
-    TypeVariantIndex, VariantInfo,
+    CanonicalAbiInfo, ComponentTypesBuilder, FixedEncoding as FE, FlatType,
+    GC_RESOURCE_TRANSFER_BORROW, GC_RESOURCE_TRANSFER_BORROW_TO_OWNER, GC_RESOURCE_TRANSFER_DST_GC,
+    GC_RESOURCE_TRANSFER_OWN, GC_RESOURCE_TRANSFER_SRC_GC, InterfaceType, MAX_FLAT_ASYNC_PARAMS,
+    MAX_FLAT_PARAMS, PREPARE_ASYNC_NO_RESULT, PREPARE_ASYNC_WITH_RESULT, START_FLAG_ASYNC_CALLEE,
+    START_FLAG_ASYNC_CALLER, StringEncoding, Transcode, TypeComponentLocalErrorContextTableIndex,
+    TypeEnumIndex, TypeFixedLengthListIndex, TypeFlagsIndex, TypeFutureTableIndex, TypeListIndex,
+    TypeMapIndex, TypeOptionIndex, TypeRecordIndex, TypeResourceTableIndex, TypeResultIndex,
+    TypeStreamTableIndex, TypeTupleIndex, TypeVariantIndex, VariantInfo,
 };
 use crate::fact::signature::{Signature, SignaturePart};
 use crate::fact::transcode::Transcoder;
@@ -1872,38 +1873,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let src_opts = src.opts();
         let dst_opts = dst.opts();
 
-        let src_mem_opts = match &src_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
-            DataModel::LinearMemory(opts) => opts,
-        };
-        let dst_mem_opts = match &dst_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
-            DataModel::LinearMemory(opts) => opts,
-        };
-
-        // Load the pointer/length of this string into temporary locals. These
-        // will be referenced a good deal so this just makes it easier to deal
-        // with them consistently below rather than trying to reload from memory
-        // for example.
-        match src {
-            Source::Stack(s) => {
-                assert_eq!(s.locals.len(), 2);
-                self.stack_get(&s.slice(0..1), src_mem_opts.ptr());
-                self.stack_get(&s.slice(1..2), src_mem_opts.ptr());
-            }
-            Source::Memory(mem) => {
-                self.ptr_load(mem);
-                self.ptr_load(&mem.bump(src_mem_opts.ptr_size().into()));
-            }
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+        match (&src_opts.data_model, &dst_opts.data_model) {
+            (DataModel::LinearMemory(_), DataModel::LinearMemory(_)) => {}
+            _ => return self.translate_gc_string(src, dst),
         }
-        let src_len = self.local_set_new_tmp(src_mem_opts.ptr());
-        let src_ptr = self.local_set_new_tmp(src_mem_opts.ptr());
-        let src_str = WasmString {
-            ptr: src_ptr,
-            len: src_len,
-            opts: src_opts,
-        };
+
+        let src_mem_opts = src_opts.data_model.unwrap_memory();
+        let dst_mem_opts = dst_opts.data_model.unwrap_memory();
+
+        let src_str = self.load_linear_string_src(src, src_opts, src_mem_opts);
 
         let dst_str = match src_opts.string_encoding {
             StringEncoding::Utf8 => {
@@ -2024,31 +2002,294 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
         };
 
-        // Store the ptr/length in the desired destination
-        match dst {
-            Destination::Stack(s, _) => {
-                self.instruction(LocalGet(dst_str.ptr.idx));
-                self.stack_set(&s[..1], dst_mem_opts.ptr());
-                self.instruction(LocalGet(dst_str.len.idx));
-                self.stack_set(&s[1..], dst_mem_opts.ptr());
-            }
-            Destination::Memory(mem) => {
-                self.instruction(LocalGet(mem.addr.idx));
-                self.instruction(LocalGet(dst_str.ptr.idx));
-                self.ptr_store(mem);
-                self.instruction(LocalGet(mem.addr.idx));
-                self.instruction(LocalGet(dst_str.len.idx));
-                self.ptr_store(&mem.bump(dst_mem_opts.ptr_size().into()));
-            }
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
-            }
-        }
+        self.store_linear_string(dst, dst_mem_opts, &dst_str.ptr, &dst_str.len);
 
         self.free_temp_local(src_str.ptr);
         self.free_temp_local(src_str.len);
         self.free_temp_local(dst_str.ptr);
         self.free_temp_local(dst_str.len);
+    }
+
+    fn load_linear_string_src<'c>(
+        &mut self,
+        src: &Source<'_>,
+        src_opts: &'c Options,
+        src_mem_opts: &LinearMemoryOptions,
+    ) -> WasmString<'c> {
+        match src {
+            Source::Stack(s) => {
+                assert_eq!(s.locals.len(), 2);
+                self.stack_get(&s.slice(0..1), src_mem_opts.ptr());
+                self.stack_get(&s.slice(1..2), src_mem_opts.ptr());
+            }
+            Source::Memory(mem) => {
+                self.ptr_load(mem);
+                self.ptr_load(&mem.bump(src_mem_opts.ptr_size().into()));
+            }
+            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => {
+                unreachable!("expected linear-memory string source")
+            }
+        }
+        let len = self.local_set_new_tmp(src_mem_opts.ptr());
+        let ptr = self.local_set_new_tmp(src_mem_opts.ptr());
+        WasmString {
+            ptr,
+            len,
+            opts: src_opts,
+        }
+    }
+
+    fn store_linear_string(
+        &mut self,
+        dst: &Destination,
+        dst_mem_opts: &LinearMemoryOptions,
+        ptr: &TempLocal,
+        len: &TempLocal,
+    ) {
+        match dst {
+            Destination::Stack(s, _) => {
+                self.instruction(LocalGet(ptr.idx));
+                self.stack_set(&s[..1], dst_mem_opts.ptr());
+                self.instruction(LocalGet(len.idx));
+                self.stack_set(&s[1..], dst_mem_opts.ptr());
+            }
+            Destination::Memory(mem) => {
+                self.instruction(LocalGet(mem.addr.idx));
+                self.instruction(LocalGet(ptr.idx));
+                self.ptr_store(mem);
+                self.instruction(LocalGet(mem.addr.idx));
+                self.instruction(LocalGet(len.idx));
+                self.ptr_store(&mem.bump(dst_mem_opts.ptr_size().into()));
+            }
+            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
+                unreachable!("expected linear-memory string destination")
+            }
+        }
+    }
+
+    fn store_gc_string_result(&mut self, dst: &Destination, dst_ref_ty: RefType) {
+        match dst {
+            Destination::Stack(s, _) => self.stack_set(s, ValType::Ref(dst_ref_ty)),
+            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {}
+            Destination::Memory(_) => unreachable!("expected GC string destination"),
+        }
+    }
+
+    fn translate_gc_string(&mut self, src: &Source<'_>, dst: &Destination) {
+        let src_opts = src.opts();
+        let dst_opts = dst.opts();
+
+        match (&src_opts.data_model, &dst_opts.data_model) {
+            (DataModel::Gc {}, DataModel::Gc {}) => {
+                let (src_local, _) = self.extract_gc_array_src(src);
+                let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+                let func = self.module.import_gc_string_from_gc(dst_ref_ty);
+                self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
+                self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                self.instruction(LocalGet(src_local.idx));
+                self.instruction(Call(func.as_u32()));
+                self.store_gc_string_result(dst, dst_ref_ty);
+                self.free_temp_local(src_local);
+            }
+            (DataModel::LinearMemory(src_mem_opts), DataModel::Gc {}) => {
+                let (mem_idx, _) = src_mem_opts
+                    .memory
+                    .expect("linear-memory string requires a memory");
+                let src_str = self.load_linear_string_src(src, src_opts, src_mem_opts);
+                let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+                let func = self.module.import_gc_string_from_linear(
+                    mem_idx,
+                    src_mem_opts.memory64(),
+                    dst_ref_ty,
+                );
+                let emit_from_linear = |me: &mut Self, enc: FE| {
+                    me.instruction(I32Const(i32::from(enc as u8)));
+                    me.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                    me.instruction(LocalGet(src_str.ptr.idx));
+                    me.instruction(LocalGet(src_str.len.idx));
+                    me.instruction(Call(func.as_u32()));
+                };
+                match src_opts.string_encoding {
+                    StringEncoding::Utf8 => {
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::Local(src_str.len.idx),
+                            1,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Utf8);
+                        emit_from_linear(self, FE::Utf8);
+                    }
+                    StringEncoding::Utf16 => {
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::DoubleLocal(src_str.len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Utf16);
+                        emit_from_linear(self, FE::Utf16);
+                    }
+                    StringEncoding::CompactUtf16 => {
+                        self.instruction(LocalGet(src_str.len.idx));
+                        self.ptr_utf16_tag(src_mem_opts);
+                        self.ptr_and(src_mem_opts);
+                        self.ptr_if(src_mem_opts, BlockType::Result(ValType::Ref(dst_ref_ty)));
+
+                        self.instruction(LocalGet(src_str.len.idx));
+                        self.ptr_utf16_tag(src_mem_opts);
+                        self.ptr_xor(src_mem_opts);
+                        self.instruction(LocalSet(src_str.len.idx));
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::DoubleLocal(src_str.len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Utf16);
+                        emit_from_linear(self, FE::Utf16);
+
+                        self.instruction(Else);
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::Local(src_str.len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Latin1);
+                        emit_from_linear(self, FE::Latin1);
+                        self.instruction(End);
+                    }
+                }
+                self.store_gc_string_result(dst, dst_ref_ty);
+                self.free_temp_local(src_str.ptr);
+                self.free_temp_local(src_str.len);
+            }
+            (DataModel::Gc {}, DataModel::LinearMemory(dst_mem_opts)) => {
+                let (mem_idx, _) = dst_mem_opts
+                    .memory
+                    .expect("linear-memory string requires a memory");
+                let (src_local, _) = self.extract_gc_array_src(src);
+                let prepare_fn = self.module.import_gc_string_prepare_to_linear();
+                self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
+                self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                self.instruction(LocalGet(src_local.idx));
+                self.instruction(Call(prepare_fn.as_u32()));
+                let packed = self.local_set_new_tmp(ValType::I32);
+
+                self.instruction(LocalGet(packed.idx));
+                self.instruction(I32Const(0x7fff_ffff));
+                self.instruction(I32And);
+                if dst_mem_opts.memory64() {
+                    self.instruction(I64ExtendI32U);
+                }
+                let dst_byte_len = self.local_set_new_tmp(dst_mem_opts.ptr());
+
+                self.ptr_uconst(dst_mem_opts, 0);
+                let dst_ptr = self.local_set_new_tmp(dst_mem_opts.ptr());
+                self.ptr_uconst(dst_mem_opts, 0);
+                let dst_len = self.local_set_new_tmp(dst_mem_opts.ptr());
+
+                match dst_opts.string_encoding {
+                    StringEncoding::Utf8 => {
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            1,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        self.instruction(LocalSet(dst_len.idx));
+                    }
+                    StringEncoding::Utf16 => {
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        if dst_mem_opts.memory64() {
+                            self.instruction(I64Const(1));
+                            self.instruction(I64ShrU);
+                        } else {
+                            self.instruction(I32Const(1));
+                            self.instruction(I32ShrU);
+                        }
+                        self.instruction(LocalSet(dst_len.idx));
+                    }
+                    StringEncoding::CompactUtf16 => {
+                        self.instruction(LocalGet(packed.idx));
+                        self.instruction(I32Const(i32::MIN));
+                        self.instruction(I32And);
+                        self.instruction(If(BlockType::Empty));
+
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        if dst_mem_opts.memory64() {
+                            self.instruction(I64Const(1));
+                            self.instruction(I64ShrU);
+                        } else {
+                            self.instruction(I32Const(1));
+                            self.instruction(I32ShrU);
+                        }
+                        self.ptr_utf16_tag(dst_mem_opts);
+                        self.ptr_or(dst_mem_opts);
+                        self.instruction(LocalSet(dst_len.idx));
+
+                        self.instruction(Else);
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        self.instruction(LocalSet(dst_len.idx));
+                        self.instruction(End);
+                    }
+                }
+
+                let write_fn = self
+                    .module
+                    .import_gc_string_write_to_linear(mem_idx, dst_mem_opts.memory64());
+                self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
+                self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                self.instruction(LocalGet(src_local.idx));
+                self.instruction(LocalGet(dst_ptr.idx));
+                self.instruction(LocalGet(dst_byte_len.idx));
+                self.instruction(Call(write_fn.as_u32()));
+
+                self.store_linear_string(dst, dst_mem_opts, &dst_ptr, &dst_len);
+                self.free_temp_local(src_local);
+                self.free_temp_local(packed);
+                self.free_temp_local(dst_byte_len);
+                self.free_temp_local(dst_ptr);
+                self.free_temp_local(dst_len);
+            }
+            (DataModel::LinearMemory(_), DataModel::LinearMemory(_)) => unreachable!(),
+        }
     }
 
     /// Resets the hostcall fuel remaining for the strings in `tys` to the
@@ -3595,6 +3836,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.convert_variant(src, &src_info, dst, &dst_info, iter);
     }
 
+    fn gc_variant_rec_group(&mut self, base_ty: u32) -> Vec<u32> {
+        let types = self.types.module_types_builder().types();
+        let base_mod_ty = self.module.core_types.module_type_of(base_ty);
+        self.module
+            .core_types
+            .rec_group(types, types.rec_group_of(base_mod_ty))
+            .to_vec()
+    }
+
     fn translate_enum(
         &mut self,
         src_ty: TypeEnumIndex,
@@ -3752,27 +4002,56 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_info: &VariantInfo,
         src_cases: impl ExactSizeIterator<Item = VariantCase<'c>>,
     ) {
+        let cases: Vec<_> = src_cases.collect();
+        let src_has_payload = cases.iter().any(|c| c.src_ty.is_some());
+        let dst_has_payload = cases.iter().any(|c| c.dst_ty.is_some());
+        let src_is_gc_variant =
+            matches!(src.opts().data_model, DataModel::Gc {}) && src_has_payload;
+        let dst_is_gc_variant =
+            matches!(dst.opts().data_model, DataModel::Gc {}) && dst_has_payload;
+
+        let (src_gc, src_nested_local) = if src_is_gc_variant {
+            let (local, ty) = self.extract_gc_array_src(src);
+            let base_ty = struct_type_index(ty);
+            let group = self.gc_variant_rec_group(base_ty);
+            (Some((local.idx, base_ty, group)), Some(local))
+        } else {
+            (None, None)
+        };
+
+        let dst_gc = if dst_is_gc_variant {
+            let ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+            let base_ty = struct_type_index(ref_ty);
+            let group = self.gc_variant_rec_group(base_ty);
+            Some((ref_ty, group))
+        } else {
+            None
+        };
+
         // The outermost block is special since it has the result type of the
         // translation here. That will depend on the `dst`.
-        let outer_block_ty = match dst {
-            Destination::Stack(dst_flat, _) => match dst_flat.len() {
-                0 => BlockType::Empty,
-                1 => BlockType::Result(dst_flat[0]),
-                _ => {
-                    let ty = self.module.core_types.function(&[], &dst_flat);
-                    BlockType::FunctionType(ty)
-                }
-            },
-            Destination::Memory(_) => BlockType::Empty,
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
+        let outer_block_ty = if let Some((ref_ty, _)) = &dst_gc {
+            BlockType::Result(ValType::Ref(*ref_ty))
+        } else {
+            match dst {
+                Destination::Stack(dst_flat, _) => match dst_flat.len() {
+                    0 => BlockType::Empty,
+                    1 => BlockType::Result(dst_flat[0]),
+                    _ => {
+                        let ty = self.module.core_types.function(&[], &dst_flat);
+                        BlockType::FunctionType(ty)
+                    }
+                },
+                Destination::Memory(_) => BlockType::Empty,
+                Destination::Struct(_) | Destination::Array(_) => BlockType::Result(ValType::I32),
+                Destination::GcRef(_) => unreachable!("payload-bearing GC variant handled above"),
             }
         };
         self.instruction(Block(outer_block_ty));
 
         // After the outermost block generate a new block for each of the
         // remaining cases.
-        let src_cases_len = src_cases.len();
+        let src_cases_len = cases.len();
         for _ in 0..src_cases_len - 1 {
             self.instruction(Block(BlockType::Empty));
         }
@@ -3785,14 +4064,25 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.instruction(Block(BlockType::Empty));
 
         // Load the discriminant
-        match src {
-            Source::Stack(s) => self.stack_get(&s.slice(0..1), ValType::I32),
-            Source::Memory(mem) => match src_info.size {
-                DiscriminantSize::Size1 => self.i32_load8u(mem),
-                DiscriminantSize::Size2 => self.i32_load16u(mem),
-                DiscriminantSize::Size4 => self.i32_load(mem),
-            },
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+        if let Some((src_local, src_base_ty, _)) = &src_gc {
+            self.struct_get_u(&GcStruct {
+                opts: src.opts(),
+                local: Some(*src_local),
+                ty: *src_base_ty,
+                field: 0,
+            });
+        } else {
+            match src {
+                Source::Stack(s) => self.stack_get(&s.slice(0..1), ValType::I32),
+                Source::Memory(mem) => match src_info.size {
+                    DiscriminantSize::Size1 => self.i32_load8u(mem),
+                    DiscriminantSize::Size2 => self.i32_load16u(mem),
+                    DiscriminantSize::Size4 => self.i32_load(mem),
+                },
+                Source::Struct(s) => self.struct_get_u(s),
+                Source::Array(a) => self.array_get_u(a),
+                Source::GcRef(_) => unreachable!("payload-bearing GC variant handled above"),
+            }
         }
 
         // Generate the `br_table` for the discriminant. Each case has an
@@ -3812,7 +4102,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // and the last case in the outermost block. This matches the order
         // of the jump targets in the `br_table` instruction.
         let src_cases_len = u32::try_from(src_cases_len).unwrap();
-        for case in src_cases {
+        for case in cases {
             let VariantCase {
                 src_i,
                 src_ty,
@@ -3820,54 +4110,105 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 dst_ty,
             } = case;
 
-            // Translate the discriminant here, noting that `dst_i` may be
-            // different than `src_i`.
-            self.push_dst_addr(dst);
-            self.instruction(I32Const(dst_i as i32));
-            match dst {
-                Destination::Stack(stack, _) => self.stack_set(&stack[..1], ValType::I32),
-                Destination::Memory(mem) => match dst_info.size {
-                    DiscriminantSize::Size1 => self.i32_store8(mem),
-                    DiscriminantSize::Size2 => self.i32_store16(mem),
-                    DiscriminantSize::Size4 => self.i32_store(mem),
-                },
-                Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                    todo!("CM+GC")
+            let (src_payload_opt, case_local) = if let Some((src_local, _, src_group)) = &src_gc {
+                let src_case_ty = src_group[1 + usize::try_from(src_i).unwrap()];
+                self.instruction(LocalGet(*src_local));
+                self.instruction(RefCastNonNull(HeapType::Concrete(src_case_ty)));
+                if src_ty.is_some() {
+                    let local = self.local_set_new_tmp(ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(src_case_ty),
+                    }));
+                    let s = Source::Struct(GcStruct {
+                        opts: src.opts(),
+                        local: Some(local.idx),
+                        ty: src_case_ty,
+                        field: 1,
+                    });
+                    (Some(s), Some(local))
+                } else {
+                    self.instruction(Drop);
+                    (None, None)
                 }
-            }
+            } else if src_ty.is_some() {
+                (Some(src.payload_src(self.types, src_info, src_ty)), None)
+            } else {
+                (None, None)
+            };
 
-            let src_payload = src.payload_src(self.types, src_info, src_ty);
-            let dst_payload = dst.payload_dst(self.types, dst_info, dst_ty);
-
-            // Translate the payload of this case using the various types from
-            // the dst/src.
-            match (src_ty, dst_ty) {
-                (Some(src_ty), Some(dst_ty)) => {
-                    self.translate(src_ty, &src_payload, dst_ty, &dst_payload);
+            if let Some((_, dst_group)) = &dst_gc {
+                let dst_case_ty = dst_group[1 + usize::try_from(dst_i).unwrap()];
+                self.instruction(I32Const(dst_i as i32));
+                match (src_payload_opt.as_ref(), src_ty, dst_ty) {
+                    (Some(src_payload), Some(src_ty), Some(dst_ty)) => {
+                        let dst_payload = Destination::Struct(GcStruct {
+                            opts: dst.opts(),
+                            local: None,
+                            ty: dst_case_ty,
+                            field: 1,
+                        });
+                        self.translate(src_ty, src_payload, dst_ty, &dst_payload);
+                    }
+                    (_, None, None) => {}
+                    _ => unimplemented!(),
                 }
-                (None, None) => {}
-                _ => unimplemented!(),
-            }
+                self.instruction(StructNew(dst_case_ty));
+            } else {
+                // Translate the discriminant here, noting that `dst_i` may be
+                // different than `src_i`.
+                self.push_dst_addr(dst);
+                self.instruction(I32Const(dst_i as i32));
+                match dst {
+                    Destination::Stack(stack, _) => self.stack_set(&stack[..1], ValType::I32),
+                    Destination::Memory(mem) => match dst_info.size {
+                        DiscriminantSize::Size1 => self.i32_store8(mem),
+                        DiscriminantSize::Size2 => self.i32_store16(mem),
+                        DiscriminantSize::Size4 => self.i32_store(mem),
+                    },
+                    Destination::Struct(_) | Destination::Array(_) => {
+                        // Packed discriminant value remains on stack for parent struct/array.
+                    }
+                    Destination::GcRef(_) => {
+                        unreachable!("payload-bearing GC variant handled above")
+                    }
+                }
 
-            // If the results of this translation were placed on the stack then
-            // the stack values may need to be padded with more zeros due to
-            // this particular case being possibly smaller than the entire
-            // variant. That's handled here by pushing remaining zeros after
-            // accounting for the discriminant pushed as well as the results of
-            // this individual payload.
-            if let Destination::Stack(payload_results, _) = dst_payload {
-                if let Destination::Stack(dst_results, _) = dst {
-                    let remaining = &dst_results[1..][payload_results.len()..];
-                    for ty in remaining {
-                        match ty {
-                            ValType::I32 => self.instruction(I32Const(0)),
-                            ValType::I64 => self.instruction(I64Const(0)),
-                            ValType::F32 => self.instruction(F32Const(0.0.into())),
-                            ValType::F64 => self.instruction(F64Const(0.0.into())),
-                            _ => unreachable!(),
+                let dst_payload = dst.payload_dst(self.types, dst_info, dst_ty);
+
+                // Translate the payload of this case using the various types from
+                // the dst/src.
+                match (src_payload_opt.as_ref(), src_ty, dst_ty) {
+                    (Some(src_payload), Some(src_ty), Some(dst_ty)) => {
+                        self.translate(src_ty, src_payload, dst_ty, &dst_payload);
+                    }
+                    (_, None, None) => {}
+                    _ => unimplemented!(),
+                }
+
+                // If the results of this translation were placed on the stack then
+                // the stack values may need to be padded with more zeros due to
+                // this particular case being possibly smaller than the entire
+                // variant. That's handled here by pushing remaining zeros after
+                // accounting for the discriminant pushed as well as the results of
+                // this individual payload.
+                if let Destination::Stack(payload_results, _) = dst_payload {
+                    if let Destination::Stack(dst_results, _) = dst {
+                        let remaining = &dst_results[1..][payload_results.len()..];
+                        for ty in remaining {
+                            match ty {
+                                ValType::I32 => self.instruction(I32Const(0)),
+                                ValType::I64 => self.instruction(I64Const(0)),
+                                ValType::F32 => self.instruction(F32Const(0.0.into())),
+                                ValType::F64 => self.instruction(F64Const(0.0.into())),
+                                _ => unreachable!(),
+                            }
                         }
                     }
                 }
+            }
+
+            if let Some(local) = case_local {
+                self.free_temp_local(local);
             }
 
             // Branch to the outermost block. Note that this isn't needed for
@@ -3876,6 +4217,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 self.instruction(Br(src_cases_len - src_i - 1));
             }
             self.instruction(End); // end this case's block
+        }
+
+        if let Some(local) = src_nested_local {
+            self.free_temp_local(local);
         }
     }
 
@@ -3935,8 +4280,22 @@ impl<'a, 'b> Compiler<'a, 'b> {
             InterfaceType::Own(t) => *t,
             _ => panic!("expected an `Own`"),
         };
-        let transfer = self.module.import_resource_transfer_own();
-        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        let src_gc = src.opts().data_model.is_gc();
+        let dst_gc = dst.opts().data_model.is_gc();
+        if src_gc || dst_gc {
+            self.translate_gc_handle(
+                GC_RESOURCE_TRANSFER_OWN,
+                src_gc,
+                src_ty.as_u32(),
+                src,
+                dst_gc,
+                dst_ty.as_u32(),
+                dst,
+            );
+        } else {
+            let transfer = self.module.import_resource_transfer_own();
+            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        }
     }
 
     fn translate_borrow(
@@ -3951,12 +4310,79 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected an `Borrow`"),
         };
 
+        let src_gc = src.opts().data_model.is_gc();
         if self.module.resource_owned_by_own_instance(dst_ty) {
-            let transfer = self.module.import_resource_transfer_borrow_to_owner(src_ty);
-            self.translate_handle_types(src, &[], dst, transfer);
+            if src_gc {
+                self.translate_gc_handle(
+                    GC_RESOURCE_TRANSFER_BORROW_TO_OWNER,
+                    true,
+                    src_ty.as_u32(),
+                    src,
+                    false,
+                    0,
+                    dst,
+                );
+            } else {
+                let transfer = self.module.import_resource_transfer_borrow_to_owner(src_ty);
+                self.translate_handle_types(src, &[], dst, transfer);
+            }
         } else {
-            let transfer = self.module.import_resource_transfer_borrow();
-            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+            let dst_gc = dst.opts().data_model.is_gc();
+            if src_gc || dst_gc {
+                self.translate_gc_handle(
+                    GC_RESOURCE_TRANSFER_BORROW,
+                    src_gc,
+                    src_ty.as_u32(),
+                    src,
+                    dst_gc,
+                    dst_ty.as_u32(),
+                    dst,
+                );
+            } else {
+                let transfer = self.module.import_resource_transfer_borrow();
+                self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+            }
+        }
+    }
+
+    fn translate_gc_handle(
+        &mut self,
+        op: u32,
+        src_gc: bool,
+        src_ty: u32,
+        src: &Source<'_>,
+        dst_gc: bool,
+        dst_ty: u32,
+        dst: &Destination,
+    ) {
+        let flags = op
+            | if src_gc {
+                GC_RESOURCE_TRANSFER_SRC_GC
+            } else {
+                0
+            }
+            | if dst_gc {
+                GC_RESOURCE_TRANSFER_DST_GC
+            } else {
+                0
+            };
+        let transfer = self.module.import_gc_resource_transfer(src_gc, dst_gc);
+        self.push_dst_addr(dst);
+        self.instruction(I32Const(flags as i32));
+        match src {
+            Source::Memory(mem) => self.i32_load(mem),
+            Source::Stack(stack) => self.stack_get(stack, ValType::I32),
+            Source::GcRef(r) => self.instruction(LocalGet(r.local)),
+            Source::Struct(s) => self.struct_get(s),
+            Source::Array(a) => self.array_get(a),
+        }
+        self.instruction(I32Const(src_ty as i32));
+        self.instruction(I32Const(dst_ty as i32));
+        self.instruction(Call(transfer.as_u32()));
+        match dst {
+            Destination::Memory(mem) => self.i32_store(mem),
+            Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
+            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {}
         }
     }
 
@@ -5639,7 +6065,14 @@ impl<'a> Source<'a> {
                 };
                 Source::Memory(mem)
             }
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+            Source::Struct(_) | Source::Array(_) => match case {
+                None => Source::Stack(Stack {
+                    locals: &[],
+                    opts: self.opts(),
+                }),
+                Some(_) => unreachable!("payload-bearing GC variant uses Source::GcRef"),
+            },
+            Source::GcRef(_) => unreachable!("payload-bearing GC variant uses Source::GcRef"),
         }
     }
 
@@ -5735,11 +6168,13 @@ impl<'a> Destination<'a> {
                     Destination::Stack(s, opts)
                 } else {
                     match opts.lowering(ty, types) {
-                        // As in `field_src`.
-                        Lowering::GcRef => Destination::GcRef(GcRefDst {
-                            opts,
-                            ty: gc_ref_type(s[0]),
-                        }),
+                        // As in `field_src`, except a `borrow<R>` lowered to its
+                        // owning GC instance expects its `i32` representation
+                        // rather than `(ref extern)`.
+                        Lowering::GcRef => match s[0] {
+                            ValType::Ref(ty) => Destination::GcRef(GcRefDst { opts, ty }),
+                            _ => Destination::Stack(s, opts),
+                        },
                         Lowering::Scalars(_) | Lowering::Memory => Destination::Stack(s, opts),
                     }
                 }
@@ -5776,8 +6211,12 @@ impl<'a> Destination<'a> {
                 };
                 Destination::Memory(mem)
             }
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
+            Destination::Struct(_) | Destination::Array(_) => match case {
+                None => Destination::Stack(&[], self.opts()),
+                Some(_) => unreachable!("payload-bearing GC variant uses Destination::GcRef"),
+            },
+            Destination::GcRef(_) => {
+                unreachable!("payload-bearing GC variant uses Destination::GcRef")
             }
         }
     }

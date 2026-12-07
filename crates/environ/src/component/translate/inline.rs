@@ -702,6 +702,39 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
             }
+            GcResourceNew(id, ty) => {
+                let id = types.resource_id(id.resource());
+                let index = self.result.trampolines.push((
+                    *ty,
+                    dfg::Trampoline::GcResourceNew {
+                        instance: frame.instance,
+                        ty: id,
+                    },
+                ));
+                frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
+            }
+            GcResourceRep(id, ty) => {
+                let id = types.resource_id(id.resource());
+                let index = self.result.trampolines.push((
+                    *ty,
+                    dfg::Trampoline::GcResourceRep {
+                        instance: frame.instance,
+                        ty: id,
+                    },
+                ));
+                frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
+            }
+            GcResourceDrop(id, ty) => {
+                let id = types.resource_id(id.resource());
+                let index = self.result.trampolines.push((
+                    *ty,
+                    dfg::Trampoline::GcResourceDrop {
+                        instance: frame.instance,
+                        ty: id,
+                    },
+                ));
+                frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
+            }
             BackpressureInc { func } => {
                 let index = self.result.trampolines.push((
                     *func,

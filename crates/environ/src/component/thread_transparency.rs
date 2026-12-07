@@ -260,6 +260,9 @@ fn trampoline_callable(
         ResourceNew { instance, .. }
         | ResourceRep { instance, .. }
         | ResourceDrop { instance, .. }
+        | GcResourceNew { instance, .. }
+        | GcResourceRep { instance, .. }
+        | GcResourceDrop { instance, .. }
         | BackpressureInc { instance }
         | BackpressureDec { instance }
         | TaskReturn { instance, .. }
@@ -311,6 +314,11 @@ fn trampoline_callable(
         | StreamTransfer
         | ErrorContextTransfer
         | GcArrayCopy { .. }
+        | GcStringFromGc
+        | GcStringFromLinear { .. }
+        | GcStringPrepareToLinear
+        | GcStringWriteToLinear { .. }
+        | GcResourceTransfer { .. }
         | Trap(_)
         | HostcallFuel
         | EnterSyncCall
