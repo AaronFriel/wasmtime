@@ -1465,9 +1465,8 @@ fn retry_gc_libcall<T: Send>(
 #[cfg(feature = "gc")]
 mod gc_strings {
     use super::*;
-    use crate::runtime::vm::{GcStore, VMGcRef};
-    use crate::{ArrayRefPre, ArrayType, FieldType, Mutability, StorageType};
-    use wasmtime_environ::{GcLayout, WasmCompositeInnerType, WasmStorageType};
+    use crate::StorageType;
+    use crate::runtime::vm::VMGcRef;
 
     pub(super) const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
 
@@ -1521,56 +1520,65 @@ mod gc_strings {
     }
 
     pub(super) fn read_gc_string_bytes<'a>(
-        engine: &crate::Engine,
-        gc_store: &'a GcStore,
+        store_opaque: &'a mut crate::store::StoreOpaque,
         gc_ref: &VMGcRef,
         encoding: StringEncoding,
     ) -> Result<(FixedEncoding, &'a [u8])> {
         ensure!(!gc_ref.is_i31(), "expected GC array string reference");
-        let Some(arr) = gc_ref
-            .as_arrayref(&**gc_store.gc_heap.get())
-            .map(|a| a.unchecked_copy())
-        else {
-            bail!("expected GC array string reference");
-        };
-        let ty = gc_store.header(gc_ref)?.ty;
-        let sub_ty = engine
-            .signatures()
-            .borrow(ty)
-            .ok_or_else(|| format_err!("missing type metadata for string GC array"))?;
-        let arr_ty = match &sub_ty.composite_type.inner {
-            WasmCompositeInnerType::Array(arr)
-                if sub_ty.is_final
-                    && sub_ty.supertype.is_none()
-                    && !sub_ty.composite_type.shared
-                    && !arr.0.mutable =>
+        let ty = {
+            let gc_store = store_opaque.require_gc_store()?;
+            if gc_ref
+                .as_arrayref(&**gc_store.gc_heap.get())
+                .is_none()
             {
-                arr
+                bail!("expected GC array string reference");
             }
-            _ => bail!("expected final immutable singleton-rec-group GC array for string"),
+            gc_store.header(gc_ref)?.ty
         };
-        let (fe, storage) = match (encoding, &arr_ty.0.element_type) {
-            (StringEncoding::Utf8, WasmStorageType::I8) => (FixedEncoding::Utf8, StorageType::I8),
-            (StringEncoding::Utf16, WasmStorageType::I16) => {
-                (FixedEncoding::Utf16, StorageType::I16)
+
+        let (fe, (expected_ty, layout)) = match encoding {
+            StringEncoding::Utf8 => (
+                FixedEncoding::Utf8,
+                store_opaque.gc_string_array_pre(StorageType::I8),
+            ),
+            StringEncoding::Utf16 => (
+                FixedEncoding::Utf16,
+                store_opaque.gc_string_array_pre(StorageType::I16),
+            ),
+            StringEncoding::CompactUtf16 => {
+                let (i8_ty, i8_layout) = store_opaque.gc_string_array_pre(StorageType::I8);
+                if ty == i8_ty {
+                    (FixedEncoding::Latin1, (i8_ty, i8_layout))
+                } else {
+                    (
+                        FixedEncoding::Utf16,
+                        store_opaque.gc_string_array_pre(StorageType::I16),
+                    )
+                }
             }
-            (StringEncoding::CompactUtf16, WasmStorageType::I8) => {
-                (FixedEncoding::Latin1, StorageType::I8)
-            }
-            (StringEncoding::CompactUtf16, WasmStorageType::I16) => {
-                (FixedEncoding::Utf16, StorageType::I16)
-            }
-            _ => bail!("string GC array type incompatible with encoding {encoding:?}"),
         };
-        let canonical = ArrayType::new(engine, FieldType::new(Mutability::Const, storage));
-        ensure!(
-            canonical.registered_type().index() == ty,
-            "expected final immutable singleton-rec-group GC array for string"
-        );
-        let layout = match engine.signatures().layout(ty) {
-            Some(GcLayout::Array(layout)) => layout,
-            _ => bail!("expected GC array layout for string"),
-        };
+        if ty != expected_ty {
+            if let Some(sub_ty) = store_opaque.engine().signatures().borrow(ty) {
+                if let wasmtime_environ::WasmCompositeInnerType::Array(arr) =
+                    &sub_ty.composite_type.inner
+                {
+                    if sub_ty.is_final
+                        && sub_ty.supertype.is_none()
+                        && !sub_ty.composite_type.shared
+                        && !arr.0.mutable
+                    {
+                        bail!("string GC array type incompatible with encoding {encoding:?}");
+                    }
+                }
+            }
+            bail!("expected final immutable singleton-rec-group GC array for string");
+        }
+
+        let gc_store = store_opaque.require_gc_store()?;
+        let arr = gc_ref
+            .as_arrayref(&**gc_store.gc_heap.get())
+            .ok_or_else(|| format_err!("expected GC array string reference"))?
+            .unchecked_copy();
         let len = gc_store.array_len(&arr)?;
         let total_bytes = len
             .checked_mul(layout.elem_size)
@@ -1714,13 +1722,7 @@ mod gc_strings {
         };
 
         let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-        let arr_ty = ArrayType::new(
-            store_opaque.engine(),
-            FieldType::new(Mutability::Const, storage),
-        );
-        let pre = ArrayRefPre::_new(store_opaque, arr_ty);
-        let dst_shared_ty = pre.type_index();
-        let layout = pre.layout().clone();
+        let (dst_shared_ty, layout) = store_opaque.gc_string_array_pre(storage);
 
         retry_gc_libcall(store, |store| {
             let gc_store = store.unwrap_gc_store_mut();
@@ -1755,6 +1757,9 @@ mod gc_strings {
         let bytes: &mut [u8] = if dst_byte_len <= stack_buf.len() {
             &mut stack_buf[..dst_byte_len]
         } else {
+            heap_buf
+                .try_reserve_exact(dst_byte_len)
+                .map_err(|_| format_err!("out of memory allocating transcoded GC string buffer"))?;
             heap_buf.resize(dst_byte_len, 0);
             &mut heap_buf
         };
@@ -1821,29 +1826,23 @@ fn gc_array_copy(
                         .checked_mul(u64::from(array_layout.elem_size))
                         .ok_or_else(|| format_err!("GC array byte length overflow"))?,
                 )?;
-                let copy_res = if total_bytes <= 4096 {
-                    let mut buf = [0u8; 4096];
-                    let n = usize::try_from(total_bytes)?;
-                    gc_store
-                        .gc_object_data(&src_gc_ref)
-                        .and_then(|d| d.slice(array_layout.base_size, total_bytes))
-                        .map(|s| buf[..n].copy_from_slice(s))
-                        .and_then(|()| {
-                            gc_store
-                                .gc_object_data_mut(dst_arr.as_gc_ref())?
-                                .copy_from_slice(array_layout.base_size, &buf[..n])
-                        })
-                } else {
-                    gc_store
-                        .gc_object_data(&src_gc_ref)
-                        .and_then(|d| d.slice(array_layout.base_size, total_bytes))
-                        .map(|s| s.to_vec())
-                        .and_then(|tmp| {
-                            gc_store
-                                .gc_object_data_mut(dst_arr.as_gc_ref())?
-                                .copy_from_slice(array_layout.base_size, &tmp)
-                        })
-                };
+                let mut buf = [0u8; 4096];
+                let mut offset = 0u32;
+                let copy_res = (|| -> Result<()> {
+                    while offset < total_bytes {
+                        let chunk_len = (total_bytes - offset).min(buf.len() as u32);
+                        let n = usize::try_from(chunk_len)?;
+                        let slice = gc_store
+                            .gc_object_data(&src_gc_ref)?
+                            .slice(array_layout.base_size + offset, chunk_len)?;
+                        buf[..n].copy_from_slice(slice);
+                        gc_store
+                            .gc_object_data_mut(dst_arr.as_gc_ref())?
+                            .copy_from_slice(array_layout.base_size + offset, &buf[..n])?;
+                        offset += chunk_len;
+                    }
+                    Ok(())
+                })();
                 if let Err(e) = copy_res {
                     let _ = gc_store.dealloc_uninit_array(dst_arr);
                     return Err(e);
@@ -1904,15 +1903,16 @@ fn gc_string_from_gc(
         let mut heap_buf = Vec::new();
         let (dst_fe, dst_byte_len) = {
             let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-            let engine = store_opaque.engine().clone();
-            let gc_store = store_opaque.require_gc_store()?;
             let (src_fe, bytes) =
-                gc_strings::read_gc_string_bytes(&engine, gc_store, &raw_src, src_enc)?;
+                gc_strings::read_gc_string_bytes(store_opaque, &raw_src, src_enc)?;
             let src = gc_strings::decode_and_validate_bytes(src_fe, bytes)?;
             let (dst_fe, dst_byte_len) = gc_strings::plan_transcode(&src, dst_enc)?;
             let out: &mut [u8] = if dst_byte_len <= stack_buf.len() {
                 &mut stack_buf[..dst_byte_len]
             } else {
+                heap_buf.try_reserve_exact(dst_byte_len).map_err(|_| {
+                    format_err!("out of memory allocating transcoded GC string buffer")
+                })?;
                 heap_buf.resize(dst_byte_len, 0);
                 &mut heap_buf
             };
@@ -1985,10 +1985,8 @@ fn gc_string_prepare_to_linear(
             return Err(crate::Trap::NullReference.into());
         };
         let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-        let engine = store_opaque.engine().clone();
-        let gc_store = store_opaque.require_gc_store()?;
         let (src_fe, bytes) =
-            gc_strings::read_gc_string_bytes(&engine, gc_store, &raw_src, src_enc)?;
+            gc_strings::read_gc_string_bytes(store_opaque, &raw_src, src_enc)?;
         let src = gc_strings::decode_and_validate_bytes(src_fe, bytes)?;
         let (dst_fe, dst_byte_len) = gc_strings::plan_transcode(&src, dst_enc)?;
         let len_u32 = u32::try_from(dst_byte_len)?;
@@ -2034,10 +2032,8 @@ unsafe fn gc_string_write_to_linear(
             return Ok(());
         }
         let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-        let engine = store_opaque.engine().clone();
-        let gc_store = store_opaque.require_gc_store()?;
         let (src_fe, bytes) =
-            gc_strings::read_gc_string_bytes(&engine, gc_store, &raw_src, src_enc)?;
+            gc_strings::read_gc_string_bytes(store_opaque, &raw_src, src_enc)?;
         let src = gc_strings::decode_and_validate_bytes(src_fe, bytes)?;
         let (dst_fe, expected_len) = gc_strings::plan_transcode(&src, dst_enc)?;
         ensure!(dst_byte_len == expected_len, "mismatched string byte length");
@@ -2047,7 +2043,6 @@ unsafe fn gc_string_write_to_linear(
     }
 }
 
-#[cfg(feature = "gc")]
 #[cfg(feature = "gc")]
 pub(crate) mod gc_handles {
     use super::*;

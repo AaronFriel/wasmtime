@@ -209,6 +209,11 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
     // The test's configuration goes last so the test has the final say.
     test_config.apply(&mut opts)?;
     let mut cfg = opts.config(None)?;
+    if std::env::var_os("WASMTIME_TEST_CM_GC_ZERO_COPY")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        cfg.wasm_component_model_gc_zero_copy(true);
+    }
 
     let mut engines = vec![(Engine::new(&cfg), "default")];
 

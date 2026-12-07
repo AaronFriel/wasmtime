@@ -33,10 +33,11 @@ use crate::fact::{
 };
 use crate::prelude::*;
 use crate::{
-    FuncIndex, GlobalIndex, IndexType, NUM_COMPONENT_CONTEXT_SLOTS, Trap, WasmCompositeInnerType,
-    WasmFieldType, WasmStorageType, WasmValType,
+    EngineOrModuleTypeIndex, FuncIndex, GlobalIndex, IndexType, ModuleInternedTypeIndex,
+    NUM_COMPONENT_CONTEXT_SLOTS, Trap, WasmCompositeInnerType, WasmFieldType, WasmHeapType,
+    WasmStorageType, WasmValType,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
 use wasm_encoder::{
@@ -5575,6 +5576,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     fn interface_types_zero_copy_match(&self, src: &InterfaceType, dst: &InterfaceType) -> bool {
+        // Only lossless fixed-width integers and immutable aggregates composed
+        // of them may skip canonical lowering. `bool`/`char`/`string`/`flags`/
+        // `enum`/`variant`/`option`/`result`/`fixed-length list`/handles and
+        // `f32`/`f64` (which require NaN canonicalization) must always run the
+        // canonical lowering path.
         match (src, dst) {
             (InterfaceType::U8, InterfaceType::U8)
             | (InterfaceType::S8, InterfaceType::S8)
@@ -5583,9 +5589,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             | (InterfaceType::U32, InterfaceType::U32)
             | (InterfaceType::S32, InterfaceType::S32)
             | (InterfaceType::U64, InterfaceType::U64)
-            | (InterfaceType::S64, InterfaceType::S64)
-            | (InterfaceType::Float32, InterfaceType::Float32)
-            | (InterfaceType::Float64, InterfaceType::Float64) => true,
+            | (InterfaceType::S64, InterfaceType::S64) => true,
             (InterfaceType::Tuple(a), InterfaceType::Tuple(b)) => {
                 let a = &self.types[*a].types;
                 let b = &self.types[*b].types;
@@ -5611,6 +5615,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
+    fn gc_type_is_deeply_immutable(&self, root_mod_ty: ModuleInternedTypeIndex) -> bool {
+        is_gc_type_deeply_immutable(self.types.module_types_builder().types(), root_mod_ty)
+    }
+
     fn gc_struct_is_immutable_match(&self, src_ref_ty: RefType, dst_ref_ty: RefType) -> bool {
         let (HeapType::Concrete(src_ty), HeapType::Concrete(dst_ty)) =
             (src_ref_ty.heap_type, dst_ref_ty.heap_type)
@@ -5623,16 +5631,19 @@ impl<'a, 'b> Compiler<'a, 'b> {
             return false;
         }
         let types = self.types.module_types_builder().types();
-        match &types[dst_mod_ty].composite_type.inner {
-            WasmCompositeInnerType::Struct(st) => st.fields.iter().all(|f| !f.mutable),
-            _ => false,
-        }
+        matches!(
+            types[dst_mod_ty].composite_type.inner,
+            WasmCompositeInnerType::Struct(_)
+        ) && self.gc_type_is_deeply_immutable(dst_mod_ty)
     }
 
     fn gc_array_is_immutable_match(&self, src_ref_ty: RefType, dst_ref_ty: RefType) -> bool {
         let (_, src_mod_ty, _, _, src_field) = self.gc_array_type_details(src_ref_ty);
         let (_, dst_mod_ty, _, _, dst_field) = self.gc_array_type_details(dst_ref_ty);
-        src_mod_ty == dst_mod_ty && !src_field.mutable && !dst_field.mutable
+        src_mod_ty == dst_mod_ty
+            && !src_field.mutable
+            && !dst_field.mutable
+            && self.gc_type_is_deeply_immutable(dst_mod_ty)
     }
 
     fn translate_gc_list(
@@ -6633,5 +6644,155 @@ impl From<FlatType> for ValType {
             FlatType::F32 => ValType::F32,
             FlatType::F64 => ValType::F64,
         }
+    }
+}
+
+fn is_gc_type_deeply_immutable(
+    types: &crate::ModuleTypes,
+    root_mod_ty: ModuleInternedTypeIndex,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut worklist = vec![root_mod_ty];
+    while let Some(mod_ty) = worklist.pop() {
+        if !visited.insert(mod_ty) {
+            continue;
+        }
+        let mut check_field = |f: &WasmFieldType| -> bool {
+            if f.mutable {
+                return false;
+            }
+            match &f.element_type {
+                WasmStorageType::I8 | WasmStorageType::I16 => true,
+                WasmStorageType::Val(
+                    WasmValType::I32 | WasmValType::I64 | WasmValType::F32 | WasmValType::F64,
+                ) => true,
+                WasmStorageType::Val(WasmValType::Ref(r)) => match r.heap_type {
+                    WasmHeapType::ConcreteStruct(EngineOrModuleTypeIndex::Module(m))
+                    | WasmHeapType::ConcreteArray(EngineOrModuleTypeIndex::Module(m)) => {
+                        worklist.push(m);
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        match &types[mod_ty].composite_type.inner {
+            WasmCompositeInnerType::Struct(st) => {
+                if !st.fields.iter().all(&mut check_field) {
+                    return false;
+                }
+            }
+            WasmCompositeInnerType::Array(arr) => {
+                if !check_field(&arr.0) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_gc_type_deeply_immutable;
+    use crate::prelude::*;
+    use crate::{
+        EngineOrModuleTypeIndex, ModuleTypes, WasmArrayType, WasmCompositeInnerType,
+        WasmCompositeType, WasmFieldType, WasmHeapType, WasmRefType, WasmStorageType,
+        WasmStructType, WasmSubType, WasmValType,
+    };
+
+    #[test]
+    fn deep_immutability_checks_nested_and_cyclic_types() {
+        let mut types = ModuleTypes::default();
+
+        let imm_arr = types.push(WasmSubType {
+            is_final: true,
+            supertype: None,
+            composite_type: WasmCompositeType {
+                inner: WasmCompositeInnerType::Array(WasmArrayType(WasmFieldType {
+                    element_type: WasmStorageType::I8,
+                    mutable: false,
+                })),
+                shared: false,
+            },
+        });
+        let mut_arr = types.push(WasmSubType {
+            is_final: true,
+            supertype: None,
+            composite_type: WasmCompositeType {
+                inner: WasmCompositeInnerType::Array(WasmArrayType(WasmFieldType {
+                    element_type: WasmStorageType::I8,
+                    mutable: true,
+                })),
+                shared: false,
+            },
+        });
+        let imm_outer_struct = types.push(WasmSubType {
+            is_final: true,
+            supertype: None,
+            composite_type: WasmCompositeType {
+                inner: WasmCompositeInnerType::Struct(WasmStructType {
+                    fields: Box::new([WasmFieldType {
+                        element_type: WasmStorageType::Val(WasmValType::Ref(WasmRefType {
+                            nullable: false,
+                            heap_type: WasmHeapType::ConcreteArray(
+                                EngineOrModuleTypeIndex::Module(imm_arr),
+                            ),
+                        })),
+                        mutable: false,
+                    }]),
+                }),
+                shared: false,
+            },
+        });
+        let imm_struct_over_mut_arr = types.push(WasmSubType {
+            is_final: true,
+            supertype: None,
+            composite_type: WasmCompositeType {
+                inner: WasmCompositeInnerType::Struct(WasmStructType {
+                    fields: Box::new([WasmFieldType {
+                        element_type: WasmStorageType::Val(WasmValType::Ref(WasmRefType {
+                            nullable: false,
+                            heap_type: WasmHeapType::ConcreteArray(
+                                EngineOrModuleTypeIndex::Module(mut_arr),
+                            ),
+                        })),
+                        mutable: false,
+                    }]),
+                }),
+                shared: false,
+            },
+        });
+        let cyc_idx = types.next_ty();
+        let cyc_imm = types.push(WasmSubType {
+            is_final: true,
+            supertype: None,
+            composite_type: WasmCompositeType {
+                inner: WasmCompositeInnerType::Struct(WasmStructType {
+                    fields: Box::new([WasmFieldType {
+                        element_type: WasmStorageType::Val(WasmValType::Ref(WasmRefType {
+                            nullable: true,
+                            heap_type: WasmHeapType::ConcreteStruct(
+                                EngineOrModuleTypeIndex::Module(cyc_idx),
+                            ),
+                        })),
+                        mutable: false,
+                    }]),
+                }),
+                shared: false,
+            },
+        });
+
+        assert!(is_gc_type_deeply_immutable(&types, imm_arr));
+        assert!(is_gc_type_deeply_immutable(&types, imm_outer_struct));
+        assert!(is_gc_type_deeply_immutable(&types, cyc_imm));
+        assert!(!is_gc_type_deeply_immutable(&types, mut_arr));
+        assert!(!is_gc_type_deeply_immutable(
+            &types,
+            imm_struct_over_mut_arr
+        ));
     }
 }
