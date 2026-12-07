@@ -927,14 +927,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     /// Whether `translate_params` might call the callee's `realloc`.
-    fn translate_params_may_call_lift_realloc(&self, adapter: &AdapterData) -> bool {
+    fn translate_params_may_call_lift_realloc(&mut self, adapter: &AdapterData) -> bool {
         let lift_opts = &adapter.lift.options;
-        let tys = &self.types[self.types[adapter.lift.ty].params].types;
+        if matches!(lift_opts.data_model, DataModel::Gc {}) {
+            return false;
+        }
+        let tys = self.types[self.types[adapter.lift.ty].params]
+            .types
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
         tys.iter().any(|ty| self.types.ty_needs_realloc(ty))
             || self
                 .types
                 .flatten_types(
+                    &mut self.module.core_types,
                     lift_opts,
+                    SignaturePart::Params,
                     Self::max_lift_flat_params(lift_opts),
                     tys.iter().copied(),
                 )
@@ -946,6 +955,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
     /// Results that don't fit on the stack are written to a caller-provided
     /// return pointer, so only strings, lists, and maps allocate.
     fn translate_results_may_call_lower_realloc(&self, adapter: &AdapterData) -> bool {
+        if matches!(adapter.lower.options.data_model, DataModel::Gc {}) {
+            return false;
+        }
         let tys = &self.types[self.types[adapter.lower.ty].results].types;
         tys.iter().any(|ty| self.types.ty_needs_realloc(ty))
     }
