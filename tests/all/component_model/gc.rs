@@ -11,7 +11,7 @@ const INNER_LEN: usize = 1200;
 fn wide_nested_tuple_translation_is_outlined() -> Result<()> {
     let repeat = |s: &str| (0..INNER_LEN).map(|_| s).collect::<String>();
     let inner_tuple = repeat(" u32");
-    let inner_fields = repeat(" (field (mut i32))");
+    let inner_fields = repeat(" (field i32)");
 
     // Every element but the last is a constant, so the value read back out of
     // the last one is the value passed in.
@@ -30,12 +30,11 @@ fn wide_nested_tuple_translation_is_outlined() -> Result<()> {
 (component
   (component $A
     (core module $m
-      (rec
-        (type $inner (struct{inner_fields}))
-        (type $outer (struct (field (mut i32)) (field (mut (ref null $inner)))))
-      )
-      (func (export "f") (param (ref null $outer)) (result (ref null $outer))
-        local.get 0)
+      (type $inner (struct{inner_fields}))
+      (type $outer (struct (field i32) (field (ref $inner))))
+      (type $params (struct (field (ref $outer))))
+      (func (export "f") (param (ref $params)) (result (ref $outer))
+        (struct.get $params 0 (local.get 0)))
     )
     (core instance $i (instantiate $m))
     (func (export "f")
@@ -46,24 +45,19 @@ fn wide_nested_tuple_translation_is_outlined() -> Result<()> {
   (instance $a (instantiate $A))
   (alias export $a "f" (func $af))
 
-  (core rec
-    (type $inner (struct{inner_fields}))
-    (type $outer (struct (field (mut i32)) (field (mut (ref null $inner)))))
-  )
-  (core type $sig (func (param (ref null $outer)) (result (ref null $outer))))
-  (core func $l (canon lower (func $af) gc (core-type $sig)))
+  (core func $l (canon lower (func $af) gc))
 
   (core module $m
-    (rec
-      (type $inner (struct{inner_fields}))
-      (type $outer (struct (field (mut i32)) (field (mut (ref null $inner)))))
-    )
-    (import "" "f" (func $f (param (ref null $outer)) (result (ref null $outer))))
+    (type $inner (struct{inner_fields}))
+    (type $outer (struct (field i32) (field (ref $inner))))
+    (type $params (struct (field (ref $outer))))
+    (import "" "f" (func $f (param (ref $params)) (result (ref $outer))))
     (func (export "g") (param i32) (result i32)
       i32.const 0
       {inner_operands}
       struct.new $inner
       struct.new $outer
+      struct.new $params
       call $f
       struct.get $outer 1
       struct.get $inner {last})
@@ -96,7 +90,7 @@ fn wide_nested_tuple_translation_is_outlined() -> Result<()> {
 fn wide_top_level_tuple_translation_is_outlined() -> Result<()> {
     let repeat = |s: &str| (0..INNER_LEN).map(|_| s).collect::<String>();
     let tuple = repeat(" u32");
-    let fields = repeat(" (field (mut i32))");
+    let fields = repeat(" (field i32)");
 
     let operands = (0..INNER_LEN).fold(String::new(), |mut s, i| {
         if i == INNER_LEN - 1 {
@@ -113,9 +107,10 @@ fn wide_top_level_tuple_translation_is_outlined() -> Result<()> {
 (component
   (component $A
     (core module $m
-      (rec (type $t (struct{fields})))
-      (func (export "f") (param (ref null $t)) (param (ref null $t)) (result (ref null $t))
-        local.get 1)
+      (type $t (struct{fields}))
+      (type $params (struct (field (ref $t)) (field (ref $t))))
+      (func (export "f") (param (ref $params)) (result (ref $t))
+        (struct.get $params 1 (local.get 0)))
     )
     (core instance $i (instantiate $m))
     (func (export "f")
@@ -126,20 +121,19 @@ fn wide_top_level_tuple_translation_is_outlined() -> Result<()> {
   (instance $a (instantiate $A))
   (alias export $a "f" (func $af))
 
-  (core rec (type $t (struct{fields})))
-  (core type $sig
-    (func (param (ref null $t)) (param (ref null $t)) (result (ref null $t))))
-  (core func $l (canon lower (func $af) gc (core-type $sig)))
+  (core func $l (canon lower (func $af) gc))
 
   (core module $m
-    (rec (type $t (struct{fields})))
+    (type $t (struct{fields}))
+    (type $params (struct (field (ref $t)) (field (ref $t))))
     (import "" "f"
-      (func $f (param (ref null $t)) (param (ref null $t)) (result (ref null $t))))
+      (func $f (param (ref $params)) (result (ref $t))))
     (func (export "g") (param i32) (result i32)
       {operands}
       struct.new $t
       {operands}
       struct.new $t
+      struct.new $params
       call $f
       struct.get $t {last})
   )

@@ -33,6 +33,10 @@ pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 /// are transferred through memory.
 pub const MAX_FLAT_RESULTS: usize = 1;
 
+/// Canonical ABI-defined constant for the maximum number of "flat" results
+/// under the GC data model before results are boxed into their storage type.
+pub const MAX_FLAT_GC_RESULTS: usize = 16;
+
 /// Sentinel value in `result_count_or_max_if_async` as part of the
 /// `prepare_call` libcall which indicates that preparation is being done for an
 /// async function that produces no result, aka there is no return pointer.
@@ -245,6 +249,7 @@ macro_rules! foreach_builtin_component_function {
             utf16_to_latin1(vmctx: vmctx, src: ptr_u16, len: size, dst: ptr_u8, ret2: ptr_size) -> size;
             utf8_to_compact_utf16(vmctx: vmctx, src: ptr_u8, src_len: size, dst: ptr_u16, dst_len: size, bytes_so_far: size) -> size;
             utf16_to_compact_utf16(vmctx: vmctx, src: ptr_u16, src_len: size, dst: ptr_u16, dst_len: size, bytes_so_far: size) -> size;
+            gc_array_copy(vmctx: vmctx, dst_ty: u32, src: u32) -> u64;
         }
     };
 }

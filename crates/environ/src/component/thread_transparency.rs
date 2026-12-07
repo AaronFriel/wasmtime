@@ -310,6 +310,7 @@ fn trampoline_callable(
         | FutureTransfer
         | StreamTransfer
         | ErrorContextTransfer
+        | GcArrayCopy { .. }
         | Trap(_)
         | HostcallFuel
         | EnterSyncCall

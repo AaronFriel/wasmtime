@@ -689,6 +689,21 @@ impl<'a> TrampolineCompiler<'a> {
                     |_, _| {},
                 );
             }
+            Trampoline::GcArrayCopy { dst_ty } => {
+                let dst_ty = *dst_ty;
+                self.translate_libcall(
+                    host::gc_array_copy,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, args| {
+                        let ty = me
+                            .builder
+                            .ins()
+                            .iconst(ir::types::I32, i64::from(dst_ty.as_u32()));
+                        args.push(ty);
+                    },
+                );
+            }
             Trampoline::Trap(code) => {
                 let code = crate::env_trap_to_clif_trap(*code);
                 let (mut traps, builder) = self.traps();
@@ -994,6 +1009,16 @@ impl<'a> TrampolineCompiler<'a> {
                 let (result, result_ty) = (result.unwrap(), result_ty.unwrap());
                 let result = match (result_ty, expected[0]) {
                     (ir::types::I64, WasmValType::I32) => {
+                        self.raise_if_negative_one_and_truncate(result)
+                    }
+                    (ir::types::I64, WasmValType::Ref(r))
+                        if matches!(
+                            r.heap_type.top(),
+                            wasmtime_environ::WasmHeapTopType::Any
+                                | wasmtime_environ::WasmHeapTopType::Extern
+                                | wasmtime_environ::WasmHeapTopType::Exn
+                        ) =>
+                    {
                         self.raise_if_negative_one_and_truncate(result)
                     }
                     (ir::types::I64, WasmValType::I64) | (ir::types::I32, WasmValType::I32) => {
@@ -1457,6 +1482,7 @@ impl<'a> TrampolineCompiler<'a> {
             | Trampoline::FutureTransfer
             | Trampoline::StreamTransfer
             | Trampoline::ErrorContextTransfer
+            | Trampoline::GcArrayCopy { .. }
             | Trampoline::Trap(_)
             | Trampoline::HostcallFuel
             | Trampoline::EnterSyncCall

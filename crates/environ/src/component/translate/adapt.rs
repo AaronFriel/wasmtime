@@ -355,6 +355,9 @@ fn fact_import_to_core_def(
         fact::Import::ErrorContextTransfer => {
             simple_intrinsic(dfg::Trampoline::ErrorContextTransfer)
         }
+        fact::Import::GcArrayCopy { dst_ty } => {
+            simple_intrinsic(dfg::Trampoline::GcArrayCopy { dst_ty: *dst_ty })
+        }
         fact::Import::Trap(trap) => simple_intrinsic(dfg::Trampoline::Trap(*trap)),
         fact::Import::HostcallFuel => simple_intrinsic(dfg::Trampoline::HostcallFuel),
         fact::Import::EnterSyncCall => simple_intrinsic(dfg::Trampoline::EnterSyncCall),

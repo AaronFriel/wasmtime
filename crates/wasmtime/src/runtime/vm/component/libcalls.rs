@@ -1427,3 +1427,140 @@ fn thread_yield_then_promote(
         )
         .map(|r| r == WaitResult::Cancelled)
 }
+
+fn gc_array_copy(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    dst_ty: u32,
+    scratch_raw: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, dst_ty, scratch_raw);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        use crate::runtime::vm::{self, VMGcRef};
+        use crate::store::Asyncness;
+        use wasmtime_environ::{GcLayout, ModuleInternedTypeIndex};
+
+        let dst_shared_ty = instance
+            .id()
+            .get(store)
+            .component()
+            .signatures()
+            .shared_type(ModuleInternedTypeIndex::from_bits(dst_ty))
+            .ok_or_else(|| format_err!("missing shared type for gc array {dst_ty}"))?;
+        let array_layout = match store.engine().signatures().layout(dst_shared_ty) {
+            Some(GcLayout::Array(layout)) => layout,
+            _ => bail!("expected GC array layout for {dst_shared_ty:?}"),
+        };
+        let Some(raw_src) = VMGcRef::from_raw_u32(scratch_raw) else {
+            return Err(crate::Trap::NullReference.into());
+        };
+
+        let scope = store.gc_roots().enter_lifo_scope();
+        let src_cloned = store.require_gc_store_mut()?.clone_gc_ref(&raw_src);
+        let store_id = store.id();
+        let src_root = store.gc_roots_mut().push_lifo_root(store_id, src_cloned);
+
+        let result = (|| -> Result<u32> {
+            let allocate_and_copy = |store: &mut crate::store::StoreOpaque| -> Result<u32> {
+                let src_gc_ref = src_root.get_gc_ref(store).unwrap().unchecked_copy();
+                let gc_store = store.unwrap_gc_store_mut();
+                let Some(src_arr) = src_gc_ref
+                    .as_arrayref(&**gc_store.gc_heap.get())
+                    .map(|a| a.unchecked_copy())
+                else {
+                    bail!("expected GC array reference in `gc_array_copy`");
+                };
+                let len = gc_store.array_len(&src_arr)?;
+                let dst_arr = match gc_store.alloc_uninit_array(dst_shared_ty, len, &array_layout)? {
+                    Ok(arr) => arr,
+                    Err(bytes_needed) => {
+                        return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
+                    }
+                };
+                if !array_layout.elems_are_gc_refs {
+                    let total_bytes = u32::try_from(
+                        u64::from(len)
+                            .checked_mul(u64::from(array_layout.elem_size))
+                            .ok_or_else(|| format_err!("GC array byte length overflow"))?,
+                    )?;
+                    let copy_res = if total_bytes <= 4096 {
+                        let mut buf = [0u8; 4096];
+                        let n = usize::try_from(total_bytes)?;
+                        gc_store
+                            .gc_object_data(&src_gc_ref)
+                            .and_then(|d| d.slice(array_layout.base_size, total_bytes))
+                            .map(|s| buf[..n].copy_from_slice(s))
+                            .and_then(|()| {
+                                gc_store
+                                    .gc_object_data_mut(dst_arr.as_gc_ref())?
+                                    .copy_from_slice(array_layout.base_size, &buf[..n])
+                            })
+                    } else {
+                        gc_store
+                            .gc_object_data(&src_gc_ref)
+                            .and_then(|d| d.slice(array_layout.base_size, total_bytes))
+                            .map(|s| s.to_vec())
+                            .and_then(|tmp| {
+                                gc_store
+                                    .gc_object_data_mut(dst_arr.as_gc_ref())?
+                                    .copy_from_slice(array_layout.base_size, &tmp)
+                            })
+                    };
+                    if let Err(e) = copy_res {
+                        let _ = gc_store.dealloc_uninit_array(dst_arr);
+                        return Err(e);
+                    }
+                } else {
+                    for i in 0..len {
+                        let offset = array_layout
+                            .elem_offset(i)
+                            .ok_or_else(|| format_err!("GC array element offset overflow"))?;
+                        let raw = gc_store.gc_object_data(&src_gc_ref)?.read_u32(offset)?;
+                        let cloned_raw = match VMGcRef::from_raw_u32(raw) {
+                            Some(elem_ref) => gc_store.clone_gc_ref(&elem_ref).as_raw_u32(),
+                            None => 0,
+                        };
+                        gc_store
+                            .gc_object_data_mut(dst_arr.as_gc_ref())?
+                            .write_u32(offset, cloned_raw)?;
+                    }
+                }
+                let exposed = gc_store.expose_gc_ref_to_wasm(dst_arr.into())?;
+                Ok(exposed.get())
+            };
+
+            let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+            if store.can_block() {
+                #[cfg(feature = "async")]
+                {
+                    store.with_blocking(|store, cx| {
+                        cx.block_on(store.retry_after_gc_async(
+                            limiter.as_mut(),
+                            (),
+                            Asyncness::Yes,
+                            |store, ()| allocate_and_copy(store),
+                        ))
+                    })?
+                }
+                #[cfg(not(feature = "async"))]
+                unreachable!()
+            } else {
+                vm::one_poll(store.retry_after_gc_async(
+                    limiter.as_mut(),
+                    (),
+                    Asyncness::No,
+                    |store, ()| allocate_and_copy(store),
+                ))
+                .ok_or_else(|| format_err!("gc_array_copy unexpectedly blocked in sync context"))?
+            }
+        })();
+
+        store.exit_gc_lifo_scope(scope);
+        result
+    }
+}

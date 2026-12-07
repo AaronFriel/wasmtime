@@ -84,6 +84,9 @@ pub struct Module<'a> {
     /// Intern'd transcoders and what index they were assigned.
     imported_transcoders: HashMap<Transcoder, FuncIndex>,
 
+    /// Intern'd GC array copy builtins indexed by destination module type.
+    imported_gc_array_copies: HashMap<ModuleInternedTypeIndex, FuncIndex>,
+
     /// Cached versions of imported trampolines for working with resources.
     imported_resource_transfer_own: Option<FuncIndex>,
     imported_resource_transfer_borrow: Option<FuncIndex>,
@@ -295,6 +298,7 @@ impl<'a> Module<'a> {
             imported: Default::default(),
             imports: Default::default(),
             imported_transcoders: Default::default(),
+            imported_gc_array_copies: Default::default(),
             imported_funcs: PrimaryMap::new(),
             imported_memories: PrimaryMap::new(),
             imported_globals: PrimaryMap::new(),
@@ -530,6 +534,34 @@ impl<'a> Module<'a> {
                     to64: transcoder.to_memory64,
                 });
 
+                self.imported_funcs.push(None)
+            })
+    }
+
+    fn import_gc_array_copy(
+        &mut self,
+        scratch_ty: u32,
+        dst_ty: u32,
+        dst_module_ty: ModuleInternedTypeIndex,
+    ) -> FuncIndex {
+        *self
+            .imported_gc_array_copies
+            .entry(dst_module_ty)
+            .or_insert_with(|| {
+                let param = ValType::Ref(wasm_encoder::RefType {
+                    nullable: false,
+                    heap_type: wasm_encoder::HeapType::Concrete(scratch_ty),
+                });
+                let result = ValType::Ref(wasm_encoder::RefType {
+                    nullable: false,
+                    heap_type: wasm_encoder::HeapType::Concrete(dst_ty),
+                });
+                let func_ty = self.core_types.function(&[param], &[result]);
+                let name = format!("array-copy-{}", dst_module_ty.as_u32());
+                self.core_imports.import("gc", &name, EntityType::Function(func_ty));
+                self.imports.push(Import::GcArrayCopy {
+                    dst_ty: dst_module_ty,
+                });
                 self.imported_funcs.push(None)
             })
     }
@@ -988,6 +1020,13 @@ pub enum Import {
     /// An intrinisic used by FACT-generated modules to (partially or entirely) transfer
     /// ownership of an `error-context`.
     ErrorContextTransfer,
+    /// An intrinsic used by FACT-generated adapters to allocate an immutable
+    /// destination GC array of type `dst_ty` and copy elements from a mutable
+    /// scratch array.
+    GcArrayCopy {
+        /// Destination array module-interned GC type index.
+        dst_ty: ModuleInternedTypeIndex,
+    },
     /// An intrinsic for trapping the instance with a specific trap code.
     Trap(Trap),
     /// An intrinsic returning the store's hostcall fuel.
@@ -1055,14 +1094,15 @@ impl Options {
                 | InterfaceType::Enum(_)
                 | InterfaceType::Flags(_) => Lowering::Scalars(flat.memory32),
 
-                InterfaceType::Tuple(_) => Lowering::GcRef,
+                InterfaceType::Tuple(_)
+                | InterfaceType::Record(_)
+                | InterfaceType::List(_)
+                | InterfaceType::FixedLengthList(_) => Lowering::GcRef,
 
                 // These also lower to a reference, but FACT cannot translate
                 // them yet.
                 InterfaceType::String
-                | InterfaceType::Record(_)
                 | InterfaceType::Variant(_)
-                | InterfaceType::List(_)
                 | InterfaceType::Map(_)
                 | InterfaceType::Option(_)
                 | InterfaceType::Result(_)
@@ -1070,8 +1110,7 @@ impl Options {
                 | InterfaceType::Borrow(_)
                 | InterfaceType::Future(_)
                 | InterfaceType::Stream(_)
-                | InterfaceType::ErrorContext(_)
-                | InterfaceType::FixedLengthList(_) => todo!("CM+GC"),
+                | InterfaceType::ErrorContext(_) => todo!("CM+GC"),
             },
             DataModel::LinearMemory(mem_opts) => Lowering::Scalars(if mem_opts.memory64() {
                 flat.memory64
@@ -1081,15 +1120,53 @@ impl Options {
         }
     }
 
-    /// The number of core values that `ty` lowers to under this data model.
+    /// The number of core values that `ty` flattens to under this data model.
     ///
     /// Panics under the linear memory data model if `ty` is spilled to memory
     /// rather than passed as core values.
     pub(super) fn flat_count(&self, ty: &InterfaceType, types: &ComponentTypesBuilder) -> usize {
-        match self.lowering(ty, types) {
-            Lowering::Scalars(flat) => flat.len(),
-            Lowering::GcRef => 1,
-            Lowering::Memory => panic!("`{ty:?}` is spilled to memory, not passed as core values"),
+        match self.data_model {
+            DataModel::Gc {} => self.gc_flat_count(ty, types),
+            DataModel::LinearMemory(_) => match self.lowering(ty, types) {
+                Lowering::Scalars(flat) => flat.len(),
+                Lowering::GcRef => 1,
+                Lowering::Memory => {
+                    panic!("`{ty:?}` is spilled to memory, not passed as core values")
+                }
+            },
+        }
+    }
+
+    /// The unboxed flat core value count for `ty` under the `#773` GC ABI.
+    ///
+    /// `record` and `tuple` flatten field-by-field; every other type
+    /// (`list`, `string`, `variant` with payload, `enum`, `flags`, scalars,
+    /// handles) occupies 1 slot (`flags` > 32 occupies `ceil(n / 32)` slots).
+    pub(super) fn gc_flat_count(
+        &self,
+        ty: &InterfaceType,
+        types: &ComponentTypesBuilder,
+    ) -> usize {
+        match ty {
+            InterfaceType::Tuple(t) => types[*t]
+                .types
+                .iter()
+                .map(|f| self.gc_flat_count(f, types))
+                .sum(),
+            InterfaceType::Record(r) => types[*r]
+                .fields
+                .iter()
+                .map(|f| self.gc_flat_count(&f.ty, types))
+                .sum(),
+            InterfaceType::Flags(f) => {
+                match wasmtime_component_util::FlagsSize::from_count(types[*f].names.len()) {
+                    wasmtime_component_util::FlagsSize::Size0 => 0,
+                    wasmtime_component_util::FlagsSize::Size1
+                    | wasmtime_component_util::FlagsSize::Size2 => 1,
+                    wasmtime_component_util::FlagsSize::Size4Plus(n) => usize::from(n),
+                }
+            }
+            _ => 1,
         }
     }
 }
