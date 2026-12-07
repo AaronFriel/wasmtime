@@ -1,8 +1,10 @@
 #![cfg(not(miri))]
 
 use super::config;
-use wasmtime::component::{Component, ComponentType, Lift, Linker, Lower, Val};
-use wasmtime::{AsContextMut, Engine, Result, Store, StoreLimits, StoreLimitsBuilder, bail};
+use wasmtime::component::{
+    Component, ComponentType, Lift, Linker, Lower, Resource, ResourceAny, ResourceType, Val,
+};
+use wasmtime::{AsContext, AsContextMut, Engine, Result, Store, StoreLimits, StoreLimitsBuilder, bail};
 
 fn gc_engine() -> Result<Engine> {
     let mut cfg = config();
@@ -893,6 +895,258 @@ async fn host_concurrent_async_gc_during_await() -> Result<()> {
             ),
         ])
     );
+
+    Ok(())
+}
+
+#[test]
+fn host_773_resources_own_and_borrow() -> Result<()> {
+    struct HostRes;
+
+    #[derive(Default)]
+    struct ResState {
+        host_drops: Vec<u32>,
+        guest_drops: Vec<u32>,
+    }
+
+    let engine = gc_engine()?;
+    let wat = r#"
+        (component
+          (import "host-res" (type $host-res (sub resource)))
+          (import "read-host-borrow" (func $read-host-borrow (param "r" (borrow $host-res)) (result u32)))
+          (import "make-host-own" (func $make-host-own (param "v" u32) (result (own $host-res))))
+          (import "bounce-host-own" (func $bounce-host-own (param "r" (own $host-res)) (result (own $host-res))))
+          (import "host-dtor-log" (func $host-dtor-log (param "rep" u32)))
+
+          (core func $host-res-drop (canon gc.resource.drop $host-res))
+          (core func $host-borrow-core (canon lower (func $read-host-borrow) gc))
+          (core func $make-host-own-core (canon lower (func $make-host-own) gc))
+          (core func $bounce-host-own-core (canon lower (func $bounce-host-own) gc))
+          (core func $host-dtor-log-core (canon lower (func $host-dtor-log) gc))
+
+          (core module $dtor_mod
+            (import "env" "log" (func $log (param i32)))
+            (func (export "dtor") (param $rep i32)
+              (call $log (local.get $rep))
+            )
+          )
+          (core instance $dtor_inst (instantiate $dtor_mod
+            (with "env" (instance (export "log" (func $host-dtor-log-core))))
+          ))
+          (alias core export $dtor_inst "dtor" (core func $dtor_fn))
+          (type $guest-res (resource (rep i32) (dtor (core func $dtor_fn))))
+          (export $guest-res-exp "guest-res" (type $guest-res))
+
+          (core func $g-new (canon gc.resource.new $guest-res))
+          (core func $g-rep (canon gc.resource.rep $guest-res))
+          (core func $g-drop (canon gc.resource.drop $guest-res))
+
+          (core module $m
+            (import "env" "host-res-drop" (func $hr_drop (param (ref extern))))
+            (import "env" "host-borrow" (func $hb (param (ref extern)) (result i32)))
+            (import "env" "make-host" (func $make_host (param i32) (result (ref extern))))
+            (import "env" "bounce-host" (func $bounce_host (param (ref extern)) (result (ref extern))))
+            (import "env" "g-new" (func $g_new (param i32) (result (ref extern))))
+            (import "env" "g-rep" (func $g_rep (param (ref extern)) (result i32)))
+            (import "env" "g-drop" (func $g_drop (param (ref extern))))
+
+            (func (export "use-host-own-and-drop") (param $h (ref extern)) (result i32)
+              (local $v i32)
+              (local.set $v (call $hb (local.get $h)))
+              (call $hr_drop (local.get $h))
+              (local.get $v)
+            )
+            (func (export "pass-host-borrow") (param $h (ref extern)) (result i32)
+              (local $v i32)
+              (local.set $v (call $hb (local.get $h)))
+              (call $hr_drop (local.get $h))
+              (local.get $v)
+            )
+            (func (export "roundtrip-host-own") (param $h (ref extern)) (result (ref extern))
+              (call $bounce_host (local.get $h))
+            )
+            (func (export "stale-host-trap") (param $h (ref extern)) (result (ref extern))
+              (call $hr_drop (local.get $h))
+              (call $bounce_host (local.get $h))
+            )
+            (func (export "stale-reused-slot-trap") (param $h (ref extern)) (result (ref extern))
+              (local $h2 (ref extern))
+              (call $hr_drop (local.get $h))
+              (local.set $h2 (call $make_host (i32.const 888)))
+              (call $bounce_host (local.get $h))
+            )
+            (func (export "make-guest") (param $v i32) (result (ref extern))
+              (call $g_new (local.get $v))
+            )
+            ;; Local guest resource `borrow` uses `pass_rep_not_handle` (i32 rep).
+            (func (export "read-guest-borrow") (param $rep i32) (result i32)
+              (i32.add (local.get $rep) (i32.const 1000))
+            )
+            (func (export "roundtrip-guest") (param $r (ref extern)) (result (ref extern))
+              (local $v i32)
+              (local.set $v (call $g_rep (local.get $r)))
+              (call $g_drop (local.get $r))
+              (call $g_new (i32.add (local.get $v) (i32.const 1)))
+            )
+            (func (export "consume-guest-own") (param $r (ref extern)) (result i32)
+              (local $v i32)
+              (local.set $v (call $g_rep (local.get $r)))
+              (call $g_drop (local.get $r))
+              (local.get $v)
+            )
+          )
+          (core instance $i (instantiate $m
+            (with "env" (instance
+              (export "host-res-drop" (func $host-res-drop))
+              (export "host-borrow" (func $host-borrow-core))
+              (export "make-host" (func $make-host-own-core))
+              (export "bounce-host" (func $bounce-host-own-core))
+              (export "g-new" (func $g-new))
+              (export "g-rep" (func $g-rep))
+              (export "g-drop" (func $g-drop))
+            ))
+          ))
+
+          (func (export "use-host-own-and-drop") (param "h" (own $host-res)) (result u32)
+            (canon lift (core func $i "use-host-own-and-drop") gc))
+          (func (export "pass-host-borrow") (param "h" (borrow $host-res)) (result u32)
+            (canon lift (core func $i "pass-host-borrow") gc))
+          (func (export "roundtrip-host-own") (param "h" (own $host-res)) (result (own $host-res))
+            (canon lift (core func $i "roundtrip-host-own") gc))
+          (func (export "stale-host-trap") (param "h" (own $host-res)) (result (own $host-res))
+            (canon lift (core func $i "stale-host-trap") gc))
+          (func (export "stale-reused-slot-trap") (param "h" (own $host-res)) (result (own $host-res))
+            (canon lift (core func $i "stale-reused-slot-trap") gc))
+          (func (export "make-guest") (param "v" u32) (result (own $guest-res-exp))
+            (canon lift (core func $i "make-guest") gc))
+          (func (export "read-guest-borrow") (param "r" (borrow $guest-res-exp)) (result u32)
+            (canon lift (core func $i "read-guest-borrow") gc))
+          (func (export "roundtrip-guest") (param "r" (own $guest-res-exp)) (result (own $guest-res-exp))
+            (canon lift (core func $i "roundtrip-guest") gc))
+          (func (export "consume-guest-own") (param "r" (own $guest-res-exp)) (result u32)
+            (canon lift (core func $i "consume-guest-own") gc))
+        )
+    "#;
+
+    let component = Component::new(&engine, wat)?;
+    let mut linker: Linker<ResState> = Linker::new(&engine);
+    linker
+        .root()
+        .resource("host-res", ResourceType::host::<HostRes>(), |mut store, rep| {
+            store.data_mut().host_drops.push(rep);
+            Ok(())
+        })?;
+    linker.root().func_wrap(
+        "read-host-borrow",
+        |_store, (r,): (Resource<HostRes>,)| Ok((r.rep() * 2,)),
+    )?;
+    linker.root().func_wrap(
+        "make-host-own",
+        |_store, (v,): (u32,)| Ok((Resource::<HostRes>::new_own(v),)),
+    )?;
+    linker.root().func_new(
+        "bounce-host-own",
+        |_store, _ty, args, results| {
+            let Val::Resource(r) = &args[0] else {
+                bail!("expected Val::Resource");
+            };
+            results[0] = Val::Resource(*r);
+            Ok(())
+        },
+    )?;
+    linker.root().func_wrap(
+        "host-dtor-log",
+        |mut store, (rep,): (u32,)| {
+            store.data_mut().guest_drops.push(rep);
+            Ok(())
+        },
+    )?;
+
+    let mut store = Store::new(&engine, ResState::default());
+    let instance = linker.instantiate(&mut store, &component)?;
+
+    // 1. Typed `Resource<HostRes>` borrow + own + roundtrip via host `func_new` + GC mid-lifetime.
+    let pass_host_borrow =
+        instance.get_typed_func::<(Resource<HostRes>,), (u32,)>(&mut store, "pass-host-borrow")?;
+    let use_host_own_and_drop =
+        instance.get_typed_func::<(Resource<HostRes>,), (u32,)>(&mut store, "use-host-own-and-drop")?;
+    let roundtrip_host_own = instance
+        .get_typed_func::<(Resource<HostRes>,), (Resource<HostRes>,)>(
+            &mut store,
+            "roundtrip-host-own",
+        )?;
+
+    let b = Resource::<HostRes>::new_borrow(42);
+    assert_eq!(pass_host_borrow.call(&mut store, (b,))?, (84,));
+
+    let own1 = Resource::<HostRes>::new_own(55);
+    assert_eq!(use_host_own_and_drop.call(&mut store, (own1,))?, (110,));
+    assert_eq!(store.data().host_drops, vec![55]);
+
+    let own2 = Resource::<HostRes>::new_own(77);
+    let (own2_back,) = roundtrip_host_own.call(&mut store, (own2,))?;
+    store.gc(None)?;
+    assert_eq!(own2_back.rep(), 77);
+    assert_eq!(
+        use_host_own_and_drop.call(&mut store, (own2_back,))?,
+        (154,)
+    );
+    assert_eq!(store.data().host_drops, vec![55, 77]);
+
+    // 2. Guest-defined `$guest-res` via `ResourceAny`, `Val::Resource`, `pass_rep_not_handle`, and `Func::call`.
+    let make_guest =
+        instance.get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "make-guest")?;
+    let read_guest_borrow =
+        instance.get_typed_func::<(ResourceAny,), (u32,)>(&mut store, "read-guest-borrow")?;
+    let roundtrip_guest = instance.get_func(&mut store, "roundtrip-guest").unwrap();
+    let consume_guest_own =
+        instance.get_typed_func::<(ResourceAny,), (u32,)>(&mut store, "consume-guest-own")?;
+
+    let (g1,) = make_guest.call(&mut store, (123,))?;
+    assert_eq!(read_guest_borrow.call(&mut store, (g1,))?, (1123,));
+    store.gc(None)?;
+
+    let mut bounced = [Val::Bool(false)];
+    roundtrip_guest.call(&mut store, &[Val::Resource(g1)], &mut bounced)?;
+    let Val::Resource(g1_bounced) = bounced[0] else {
+        panic!("expected Val::Resource");
+    };
+    assert_eq!(consume_guest_own.call(&mut store, (g1_bounced,))?, (124,));
+    assert_eq!(store.data().guest_drops, vec![123, 124]);
+
+    // Also test host-side `ResourceAny::resource_drop`.
+    let (g2,) = make_guest.call(&mut store, (456,))?;
+    g2.resource_drop(&mut store)?;
+    assert_eq!(store.data().guest_drops, vec![123, 124, 456]);
+
+    // 3. Stale HandleRef dropped in guest before passing across host import traps cleanly.
+    let stale_host_trap = instance
+        .get_typed_func::<(Resource<HostRes>,), (Resource<HostRes>,)>(
+            &mut store,
+            "stale-host-trap",
+        )?;
+    let own3 = Resource::<HostRes>::new_own(99);
+    let err = stale_host_trap.call(&mut store, (own3,)).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unknown handle index"),
+        "unexpected error for dropped handle: {msg}"
+    );
+    let mut store2 = Store::new(&engine, ResState::default());
+    let instance2 = linker.instantiate(&mut store2, &component)?;
+    let stale_reused_slot_trap = instance2
+        .get_typed_func::<(Resource<HostRes>,), (Resource<HostRes>,)>(
+            &mut store2,
+            "stale-reused-slot-trap",
+        )?;
+    let own4 = Resource::<HostRes>::new_own(100);
+    let err = stale_reused_slot_trap.call(&mut store2, (own4,)).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("stale or dropped resource handle"),
+        "unexpected error for reused-slot stale handle: {msg}"
+    );
+    let _ = &store.as_context();
 
     Ok(())
 }

@@ -581,6 +581,16 @@ impl<'a> LiftContext<'a> {
         self.instance_handle
     }
 
+    /// Returns the live generation for a component resource handle slot.
+    #[cfg(feature = "gc")]
+    pub(crate) fn component_handle_generation(
+        &mut self,
+        ty: wasmtime_environ::component::TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u64> {
+        self.resource_tables().component_handle_generation(ty, index)
+    }
+
     #[cfg(feature = "component-model-async")]
     pub(crate) fn concurrent_state_and_instance_mut(
         &mut self,

@@ -376,7 +376,17 @@ where
                 }
             }
             wasmtime_environ::WasmStorageType::Val(wasmtime_environ::WasmValType::Ref(_)) => {
-                bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                #[cfg(feature = "gc")]
+                {
+                    let table_ty = crate::component::func::gc_resource_table_index(ty)?;
+                    let idx = cx.lower_with_temp_context(|lower| self.lower_to_index(lower, ty))?;
+                    cx.box_resource_handle(table_ty, idx)
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, ty);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
             }
             other => bail!("unexpected target `{other}` for resource"),
         }
@@ -411,10 +421,20 @@ where
         ty: InterfaceType,
         storage: crate::component::func::GcLiftStorage,
     ) -> Result<Self> {
-        if let Ok(index) = storage.as_u32() {
-            return HostResource::lift_from_index(cx, ty, index);
+        #[cfg(feature = "gc")]
+        {
+            if storage.is_ref() {
+                let table_ty = crate::component::func::gc_resource_table_index(ty)?;
+                let gc_ref = storage
+                    .into_opt_gc_ref()?
+                    .ok_or_else(|| crate::Error::from(crate::Trap::NullReference))?;
+                let index =
+                    crate::component::func::gc_unbox_resource_handle(cx, table_ty, &gc_ref)?;
+                return HostResource::lift_from_index(cx, ty, index);
+            }
         }
-        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+        let index = storage.as_u32()?;
+        HostResource::lift_from_index(cx, ty, index)
     }
 }
 

@@ -347,6 +347,19 @@ pub(crate) fn from_raw_anyref(raw: ValRaw) -> Result<Self> {
     }
 
     #[cfg(feature = "gc")]
+    pub(crate) fn is_ref(&self) -> bool {
+        matches!(self.inner, GcStorageRead::Ref(_))
+    }
+
+    #[cfg(feature = "gc")]
+    pub(crate) fn into_opt_gc_ref(self) -> Result<Option<VMGcRef>> {
+        match self.inner {
+            GcStorageRead::Ref(r) => Ok(r),
+            other => bail!("expected GC ref, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "gc")]
     pub(crate) fn into_gc_ref(self, what: &str) -> Result<VMGcRef> {
         match self.inner {
             GcStorageRead::Ref(Some(r)) => Ok(r),
@@ -488,7 +501,6 @@ pub(crate) fn from_raw_anyref(raw: ValRaw) -> Result<Self> {
 pub(crate) enum LoweredGcVal {
     Raw(ValRaw),
     Any(Rooted<AnyRef>),
-    #[allow(dead_code)]
     Extern(Rooted<ExternRef>),
 }
 
@@ -751,6 +763,97 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
             LowerContext::new_without_realloc(self.scope.as_context_mut(), self.options, self.instance);
         f(&mut lower)
     }
+
+    #[cfg(feature = "gc")]
+    pub(crate) fn box_resource_handle(
+        &mut self,
+        ty: wasmtime_environ::component::TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<GcLowered> {
+        Ok(GcLowered::from_inner(gc_box_resource_handle(
+            &mut self.scope,
+            self.instance,
+            ty,
+            index,
+        )?))
+    }
+}
+
+#[cfg(feature = "gc")]
+pub(crate) fn gc_box_resource_handle<T: 'static>(
+    scope: &mut RootScope<StoreContextMut<'_, T>>,
+    instance: Instance,
+    ty: wasmtime_environ::component::TypeResourceTableIndex,
+    index: u32,
+) -> Result<LoweredGcVal> {
+    let store_id = scope.as_context_mut().0.id();
+    let generation = {
+        let store_opaque = scope.as_context_mut().0;
+        instance.resource_handle_generation(store_opaque, ty, index)?
+    };
+    let handle_ref = crate::runtime::vm::component::ComponentHandleRef {
+        store_id,
+        instance_id: Some(instance.id()),
+        ty: Some(ty),
+        index,
+        generation,
+    };
+    match ExternRef::new(&mut *scope, handle_ref) {
+        Ok(ext) => Ok(LoweredGcVal::Extern(ext)),
+        Err(e) => {
+            let _ = instance.resource_drop(scope.as_context_mut().0, ty, index);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(feature = "gc")]
+pub(crate) fn gc_resource_table_index(
+    ty: InterfaceType,
+) -> Result<wasmtime_environ::component::TypeResourceTableIndex> {
+    match ty {
+        InterfaceType::Own(t) | InterfaceType::Borrow(t) => Ok(t),
+        _ => bail!("expected `own` or `borrow` resource type"),
+    }
+}
+
+#[cfg(feature = "gc")]
+pub(crate) fn gc_unbox_resource_handle(
+    cx: &mut LiftContext<'_>,
+    ty: wasmtime_environ::component::TypeResourceTableIndex,
+    gc_ref: &VMGcRef,
+) -> Result<u32> {
+    ensure!(!gc_ref.is_i31(), "expected externref resource handle");
+    let store_id = cx.store_id();
+    let instance = cx.instance_handle();
+    let handle_ref = {
+        let gc_store = cx.gc_store()?;
+        let Some(ext) = gc_ref.as_externref(&**gc_store.gc_heap.get()) else {
+            bail!("expected externref resource handle");
+        };
+        let host_data = gc_store.externref_host_data(ext)?;
+        *host_data
+            .downcast_ref::<crate::runtime::vm::component::ComponentHandleRef>()
+            .ok_or_else(|| format_err!("externref is not a component resource handle"))?
+    };
+    ensure!(
+        handle_ref.store_id == store_id,
+        "resource handle belongs to a different store"
+    );
+    ensure!(
+        handle_ref.instance_id == Some(instance.id()),
+        "resource handle belongs to a different component instance"
+    );
+    ensure!(
+        handle_ref.ty == Some(ty),
+        "resource handle belongs to a different resource type"
+    );
+    let live_gen = cx.component_handle_generation(ty, handle_ref.index)?;
+    ensure!(
+        live_gen == handle_ref.generation,
+        "stale or dropped resource handle"
+    );
+    Ok(handle_ref.index)
 }
 
 /// Converts every rooted `LoweredGcVal` into a raw `ValRaw` inside an

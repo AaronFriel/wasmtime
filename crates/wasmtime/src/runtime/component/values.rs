@@ -4,8 +4,9 @@ use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
 #[cfg(feature = "gc")]
 use crate::component::func::{
-    GcStorageRead, LoweredGcVal, array_type_from_heap, gc_flat_count_list, gc_lift_string,
-    gc_lower_string, gc_lower_u8_slice, gc_read_storage_val, gc_variant_case_struct_type,
+    GcLiftStorage, GcStorageRead, LoweredGcVal, array_type_from_heap, gc_box_resource_handle,
+    gc_flat_count_list, gc_lift_string, gc_lower_string, gc_lower_u8_slice,
+    gc_read_storage_val, gc_resource_table_index, gc_variant_case_struct_type,
     is_gc_overflow_params, is_legacy_boxed_products, struct_type_from_heap,
     write_gc_lowered_slots,
 };
@@ -323,7 +324,8 @@ impl Val {
                         Val::Resource(ResourceAny::linear_lift_from_flat(cx, ty, raw)?)
                     }
                     WasmValType::Ref(_) => {
-                        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                        let storage = GcLiftStorage::from_flat_raw(&core_ty, *raw)?;
+                        Val::Resource(ResourceAny::gc_lift_storage(cx, ty, storage)?)
                     }
                     other => bail!("unexpected core type `{other}` for resource"),
                 }
@@ -494,12 +496,17 @@ impl Val {
                 };
                 Self::lift_gc_ref(cx, ty, &gc_ref)?
             }
-            InterfaceType::Own(_)
-            | InterfaceType::Borrow(_)
-            | InterfaceType::Future(_)
+            InterfaceType::Own(_) | InterfaceType::Borrow(_) => {
+                Val::Resource(ResourceAny::gc_lift_storage(
+                    cx,
+                    ty,
+                    GcLiftStorage::from_read(val),
+                )?)
+            }
+            InterfaceType::Future(_)
             | InterfaceType::Stream(_)
             | InterfaceType::ErrorContext(_) => {
-                bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                bail!("GC `(ref extern)` HandleRef requires Phase 2 async builtins")
             }
             InterfaceType::Map(_) => {
                 bail!("GC lifting for component `map` type is not yet implemented")
@@ -1139,7 +1146,14 @@ impl Val {
                         LoweredGcVal::Raw(unsafe { slot.assume_init() })
                     }
                     WasmStorageType::Val(WasmValType::Ref(_)) => {
-                        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                        let table_ty = gc_resource_table_index(ty)?;
+                        let mut lower = LowerContext::new_without_realloc(
+                            gcx.scope.as_context_mut(),
+                            gcx.options,
+                            gcx.instance,
+                        );
+                        let idx = res.lower_to_index(&mut lower, ty)?;
+                        gc_box_resource_handle(gcx.scope, gcx.instance, table_ty, idx)?
                     }
                     other => bail!("unexpected target `{other}` for resource"),
                 }

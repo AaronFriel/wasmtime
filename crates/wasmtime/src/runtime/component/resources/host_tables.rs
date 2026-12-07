@@ -336,6 +336,15 @@ impl<'a> HostResourceTables<'a> {
             .resource_lift_borrow(TypedResourceIndex::Component { ty, index })
     }
 
+    /// Returns the live handle generation for a component resource handle slot.
+    pub fn component_handle_generation(
+        &mut self,
+        ty: TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u64> {
+        self.tables.component_handle_generation(ty, index)
+    }
+
     /// Completes a call into the component instance, validating that it's ok to
     /// complete by ensuring the are no remaining active borrows.
     #[inline]

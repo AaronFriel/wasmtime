@@ -398,7 +398,11 @@ impl ResourceAny {
         Ok(())
     }
 
-    fn lower_to_index<U>(&self, cx: &mut LowerContext<'_, U>, ty: InterfaceType) -> Result<u32> {
+    pub(crate) fn lower_to_index<U>(
+        &self,
+        cx: &mut LowerContext<'_, U>,
+        ty: InterfaceType,
+    ) -> Result<u32> {
         match ty {
             InterfaceType::Own(t) => {
                 if cx.resource_type(t) != self.ty {
@@ -500,7 +504,17 @@ unsafe impl Lower for ResourceAny {
                 }
             }
             wasmtime_environ::WasmStorageType::Val(wasmtime_environ::WasmValType::Ref(_)) => {
-                bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                #[cfg(feature = "gc")]
+                {
+                    let table_ty = crate::component::func::gc_resource_table_index(ty)?;
+                    let idx = cx.lower_with_temp_context(|lower| self.lower_to_index(lower, ty))?;
+                    cx.box_resource_handle(table_ty, idx)
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, ty);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
             }
             other => bail!("unexpected target `{other}` for resource"),
         }
@@ -531,9 +545,19 @@ unsafe impl Lift for ResourceAny {
         ty: InterfaceType,
         storage: crate::component::func::GcLiftStorage,
     ) -> Result<Self> {
-        if let Ok(index) = storage.as_u32() {
-            return ResourceAny::lift_from_index(cx, ty, index);
+        #[cfg(feature = "gc")]
+        {
+            if storage.is_ref() {
+                let table_ty = crate::component::func::gc_resource_table_index(ty)?;
+                let gc_ref = storage
+                    .into_opt_gc_ref()?
+                    .ok_or_else(|| crate::Error::from(crate::Trap::NullReference))?;
+                let index =
+                    crate::component::func::gc_unbox_resource_handle(cx, table_ty, &gc_ref)?;
+                return ResourceAny::lift_from_index(cx, ty, index);
+            }
         }
-        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+        let index = storage.as_u32()?;
+        ResourceAny::lift_from_index(cx, ty, index)
     }
 }
