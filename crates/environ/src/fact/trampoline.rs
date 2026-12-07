@@ -48,6 +48,7 @@ use wasmtime_component_util::{DiscriminantSize, FlagsSize};
 use super::DataModel;
 
 const MAX_STRING_BYTE_LENGTH: u32 = (1 << 31) - 1;
+const MAX_LIST_BYTE_LENGTH: u32 = (1 << 28) - 1;
 
 /// This value is arbitrarily chosen and should be fine to change at any time,
 /// it just seemed like a halfway reasonable starting point.
@@ -246,17 +247,8 @@ pub(super) fn compile_helper(module: &mut Module<'_>, result: FunctionId, helper
         // to the function, so this creates the flattened representation and
         // then lists those as the locals with appropriate types for the source
         // values.
-        HelperLocation::Stack => {
-            src_flat = module
-                .types
-                .flatten_types(
-                    &mut module.core_types,
-                    &helper.src.opts,
-                    SignaturePart::Neither,
-                    usize::MAX,
-                    [helper.src.ty],
-                )
-                .unwrap()
+        HelperLocation::Stack(tys) => {
+            src_flat = tys
                 .iter()
                 .enumerate()
                 .map(|(i, ty)| (i as u32, *ty))
@@ -287,20 +279,11 @@ pub(super) fn compile_helper(module: &mut Module<'_>, result: FunctionId, helper
         }
     };
     let dst_flat;
-    let dst = match helper.dst.loc {
+    let dst = match &helper.dst.loc {
         // This is the same as the stack-based source although `Destination` is
         // configured slightly differently.
-        HelperLocation::Stack => {
-            dst_flat = module
-                .types
-                .flatten_types(
-                    &mut module.core_types,
-                    &helper.dst.opts,
-                    SignaturePart::Neither,
-                    usize::MAX,
-                    [helper.dst.ty],
-                )
-                .unwrap();
+        HelperLocation::Stack(tys) => {
+            dst_flat = tys.clone();
             Destination::Stack(&dst_flat, &helper.dst.opts)
         }
         // This is the same as a memory-based source but note that the address
@@ -318,7 +301,7 @@ pub(super) fn compile_helper(module: &mut Module<'_>, result: FunctionId, helper
         }
         HelperLocation::GcRef(ty) => Destination::GcRef(GcRefDst {
             opts: &helper.dst.opts,
-            ty,
+            ty: *ty,
         }),
     };
     let mut compiler = Compiler {
@@ -1435,15 +1418,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     // convert everything to the appropriate flat representation
                     // for the source type.
                     Source::Stack(stack) => {
-                        let Lowering::Scalars(flat) = stack.opts.lowering(src_ty, self.types)
-                        else {
-                            unreachable!("a GC-lowered aggregate is a `Source::GcRef`")
+                        let tys = match stack.opts.lowering(src_ty, self.types) {
+                            Lowering::Scalars(flat) => {
+                                for (i, ty) in flat.iter().enumerate() {
+                                    let stack = stack.slice(i..i + 1);
+                                    self.stack_get(&stack, (*ty).into());
+                                }
+                                flat.iter().map(|ty| (*ty).into()).collect()
+                            }
+                            Lowering::GcRef => {
+                                for &(idx, _) in stack.locals {
+                                    self.instruction(LocalGet(idx));
+                                }
+                                stack.locals.iter().map(|&(_, ty)| ty).collect()
+                            }
+                            Lowering::Memory => unreachable!(),
                         };
-                        for (i, ty) in flat.iter().enumerate() {
-                            let stack = stack.slice(i..i + 1);
-                            self.stack_get(&stack, (*ty).into());
-                        }
-                        HelperLocation::Stack
+                        HelperLocation::Stack(tys)
                     }
                     // If the source is in memory then the pointer is passed
                     // through, but note that the offset must be factored in
@@ -1453,28 +1444,64 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         self.push_mem_addr(mem);
                         HelperLocation::Memory
                     }
-                    // Read the aggregate's reference out of its field and pass
+                    // Read the aggregate's reference or scalar out of its field and pass
                     // that along.
-                    Source::Struct(s) => {
-                        let ty = self.gc_field_ref_type(s);
-                        self.struct_get(s);
-                        HelperLocation::GcRef(ty)
-                    }
-                    Source::Array(a) => {
-                        let ty = self.gc_array_elem_ref_type(a);
-                        self.array_get(a);
-                        HelperLocation::GcRef(ty)
-                    }
+                    Source::Struct(s) => match &self.gc_field_type(s).element_type {
+                        WasmStorageType::Val(WasmValType::Ref(_)) => {
+                            let ty = self.gc_field_ref_type(s);
+                            self.struct_get(s);
+                            HelperLocation::GcRef(ty)
+                        }
+                        storage => {
+                            let val_ty = gc_storage_scalar_val_type(storage);
+                            if matches!(src_ty, InterfaceType::S8 | InterfaceType::S16) {
+                                self.struct_get_s(s);
+                            } else {
+                                self.struct_get_u(s);
+                            }
+                            HelperLocation::Stack(vec![val_ty])
+                        }
+                    },
+                    Source::Array(a) => match a.elem_ref_ty {
+                        Some(ty) => {
+                            self.array_get(a);
+                            HelperLocation::GcRef(ty)
+                        }
+                        None => {
+                            let val_ty = self.gc_array_scalar_val_type(a);
+                            if matches!(src_ty, InterfaceType::S8 | InterfaceType::S16) {
+                                self.array_get_s(a);
+                            } else {
+                                self.array_get_u(a);
+                            }
+                            HelperLocation::Stack(vec![val_ty])
+                        }
+                    },
                 };
                 let dst_loc = match dst {
                     Destination::GcRef(r) => HelperLocation::GcRef(r.ty),
-                    Destination::Stack(..) => HelperLocation::Stack,
+                    Destination::Stack(tys, opts) => {
+                        let stack_tys = if opts.data_model.is_gc() {
+                            tys.to_vec()
+                        } else {
+                            self.types.flat_val_types(opts, dst_ty).unwrap()
+                        };
+                        HelperLocation::Stack(stack_tys)
+                    }
                     Destination::Memory(mem) => {
                         self.push_mem_addr(mem);
                         HelperLocation::Memory
                     }
-                    Destination::Struct(s) => HelperLocation::GcRef(self.gc_field_ref_type(s)),
-                    Destination::Array(a) => HelperLocation::GcRef(self.gc_array_elem_ref_type(a)),
+                    Destination::Struct(s) => match &self.gc_field_type(s).element_type {
+                        WasmStorageType::Val(WasmValType::Ref(_)) => {
+                            HelperLocation::GcRef(self.gc_field_ref_type(s))
+                        }
+                        storage => HelperLocation::Stack(vec![gc_storage_scalar_val_type(storage)]),
+                    },
+                    Destination::Array(a) => match a.elem_ref_ty {
+                        Some(ty) => HelperLocation::GcRef(ty),
+                        None => HelperLocation::Stack(vec![self.gc_array_scalar_val_type(a)]),
+                    },
                 };
                 // Generate a `FunctionId` corresponding to the `Helper`
                 // configuration that is necessary here. This will ideally be a
@@ -1500,32 +1527,30 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 // If the destination of the translation was on the stack then
                 // the types on the stack need to be optionally converted to
                 // different types (e.g. if the result here is part of a variant
-                // somewhere else).
-                //
-                // This translation happens inline here by popping the results
-                // into new locals and then using those locals to do a
-                // `stack_set`.
+                // somewhere else). Under GC no payload widening happens on stack.
                 if let Destination::Stack(tys, opts) = dst {
-                    let flat = self
-                        .types
-                        .flatten_types(
-                            &mut self.module.core_types,
-                            opts,
-                            SignaturePart::Neither,
-                            usize::MAX,
-                            [*dst_ty],
-                        )
-                        .unwrap();
-                    assert_eq!(flat.len(), tys.len());
-                    let locals = flat
-                        .iter()
-                        .rev()
-                        .map(|ty| self.local_set_new_tmp(*ty))
-                        .collect::<Vec<_>>();
-                    for (ty, local) in tys.iter().zip(locals.into_iter().rev()) {
-                        self.instruction(LocalGet(local.idx));
-                        self.stack_set(std::slice::from_ref(ty), local.ty);
-                        self.free_temp_local(local);
+                    if !opts.data_model.is_gc() {
+                        let flat = self
+                            .types
+                            .flatten_types(
+                                &mut self.module.core_types,
+                                opts,
+                                SignaturePart::Neither,
+                                usize::MAX,
+                                [*dst_ty],
+                            )
+                            .unwrap();
+                        assert_eq!(flat.len(), tys.len());
+                        let locals = flat
+                            .iter()
+                            .rev()
+                            .map(|ty| self.local_set_new_tmp(*ty))
+                            .collect::<Vec<_>>();
+                        for (ty, local) in tys.iter().zip(locals.into_iter().rev()) {
+                            self.instruction(LocalGet(local.idx));
+                            self.stack_set(std::slice::from_ref(ty), local.ty);
+                            self.free_temp_local(local);
+                        }
                     }
                 }
             }
@@ -2082,6 +2107,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         match (&src_opts.data_model, &dst_opts.data_model) {
             (DataModel::Gc {}, DataModel::Gc {}) => {
                 let (src_local, _) = self.extract_gc_array_src(src);
+                self.consume_gc_hostcall_fuel(src_local.idx, src_opts.string_encoding);
                 let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
                 let func = self.module.import_gc_string_from_gc(dst_ref_ty);
                 self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
@@ -2174,6 +2200,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     .memory
                     .expect("linear-memory string requires a memory");
                 let (src_local, _) = self.extract_gc_array_src(src);
+                self.consume_gc_hostcall_fuel(src_local.idx, src_opts.string_encoding);
                 let prepare_fn = self.module.import_gc_string_prepare_to_linear();
                 self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
                 self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
@@ -2321,7 +2348,24 @@ impl<'a, 'b> Compiler<'a, 'b> {
             self.instruction(I64Mul);
         }
         let bytes = self.local_set_new_tmp(ValType::I64);
+        self.consume_hostcall_fuel_bytes(&bytes);
+        self.free_temp_local(bytes);
+    }
 
+    fn consume_gc_hostcall_fuel(&mut self, arr_local: u32, encoding: StringEncoding) {
+        self.instruction(LocalGet(arr_local));
+        self.instruction(ArrayLen);
+        self.instruction(I64ExtendI32U);
+        if encoding == StringEncoding::Utf16 {
+            self.instruction(I64Const(2));
+            self.instruction(I64Mul);
+        }
+        let bytes = self.local_set_new_tmp(ValType::I64);
+        self.consume_hostcall_fuel_bytes(&bytes);
+        self.free_temp_local(bytes);
+    }
+
+    fn consume_hostcall_fuel_bytes(&mut self, bytes: &TempLocal) {
         self.instruction(LocalGet(bytes.idx));
         self.push_body(Body::HostcallFuelGlobalGet);
         self.instruction(I64GtU);
@@ -2333,8 +2377,6 @@ impl<'a, 'b> Compiler<'a, 'b> {
         self.instruction(LocalGet(bytes.idx));
         self.instruction(I64Sub);
         self.push_body(Body::HostcallFuelGlobalSet);
-
-        self.free_temp_local(bytes);
     }
 
     // Corresponding function for `store_string_copy` in the spec.
@@ -3573,6 +3615,14 @@ impl<'a, 'b> Compiler<'a, 'b> {
             FlagsSize::Size2 => {
                 let mask = if cnt == 16 { 0xffff } else { (1 << cnt) - 1 };
                 self.convert_u16_mask(src, dst, mask);
+            }
+            FlagsSize::Size4Plus(1) => {
+                let mask = if cnt % 32 != 0 {
+                    (1 << (cnt % 32)) - 1
+                } else {
+                    0xffffffff
+                };
+                self.convert_u32_mask(src, dst, mask);
             }
             FlagsSize::Size4Plus(n) => {
                 let srcs = src.record_field_srcs(self.types, (0..n).map(|_| InterfaceType::U32));
@@ -5348,6 +5398,24 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .expect("GC-lowered aggregate must be in a reference array element")
     }
 
+    fn gc_array_scalar_val_type(&self, a: &GcArray<'_>) -> ValType {
+        let mod_ty = self.module.core_types.module_type_of(a.ty);
+        let types = self.types.module_types_builder().types();
+        let field = &types[mod_ty].composite_type.inner.unwrap_array().0;
+        gc_storage_scalar_val_type(&field.element_type)
+    }
+
+    fn check_gc_list_byte_len(&mut self, len_local: u32, storage: &WasmStorageType) {
+        let elem_bytes = gc_storage_byte_size(storage);
+        let max_len = MAX_LIST_BYTE_LENGTH / elem_bytes;
+        self.instruction(LocalGet(len_local));
+        self.instruction(I32Const(max_len as i32));
+        self.instruction(I32GtU);
+        self.instruction(If(BlockType::Empty));
+        self.trap(Trap::ListOutOfBounds);
+        self.instruction(End);
+    }
+
     fn gc_array_type_details(
         &self,
         ref_ty: RefType,
@@ -5556,7 +5624,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let (src_state, len_i32) = match &src.opts().data_model {
             DataModel::Gc {} => {
                 let (src_arr_local, src_ref_ty) = self.extract_gc_array_src(src);
-                let (src_arr_ty, _, src_packed, src_elem_ref_ty, _) =
+                let (src_arr_ty, _, src_packed, src_elem_ref_ty, src_field) =
                     self.gc_array_type_details(src_ref_ty);
                 self.instruction(LocalGet(src_arr_local.idx));
                 self.instruction(ArrayLen);
@@ -5568,6 +5636,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     self.instruction(If(BlockType::Empty));
                     self.trap(Trap::ListOutOfBounds);
                     self.instruction(End);
+                } else {
+                    self.check_gc_list_byte_len(len_local.idx, &src_field.element_type);
                 }
                 (
                     ListSrc::Gc {
@@ -5674,6 +5744,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
                 let (dst_arr_ty, dst_mod_ty, work_arr_ty, needs_copy, dst_packed, dst_elem_ref_ty) =
                     self.prepare_gc_array_dst(dst_ref_ty);
+                if fixed_len.is_none() {
+                    let (_, _, _, _, dst_field) = self.gc_array_type_details(dst_ref_ty);
+                    self.check_gc_list_byte_len(len_i32.idx, &dst_field.element_type);
+                }
                 let non_null_dst_ref = RefType {
                     nullable: false,
                     heap_type: HeapType::Concrete(dst_arr_ty),
@@ -5815,7 +5889,18 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     }
                 };
 
-                if dst_elem_size > 0 && fixed_len != Some(0) {
+                let needs_validation_loop = dst_elem_size > 0
+                    || matches!(
+                        src_element_ty,
+                        InterfaceType::FixedLengthList(_)
+                            | InterfaceType::Record(_)
+                            | InterfaceType::Tuple(_)
+                            | InterfaceType::Variant(_)
+                            | InterfaceType::Option(_)
+                            | InterfaceType::Result(_)
+                            | InterfaceType::Enum(_)
+                    );
+                if needs_validation_loop && fixed_len != Some(0) {
                     self.instruction(Block(BlockType::Empty));
                     self.instruction(LocalGet(len_i32.idx));
                     self.instruction(I32Eqz);
@@ -5840,10 +5925,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     });
                     self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst);
 
-                    self.instruction(LocalGet(cur_dst_ptr.idx));
-                    self.ptr_uconst(dst_mem_opts, dst_elem_size);
-                    self.ptr_add(dst_mem_opts);
-                    self.instruction(LocalSet(cur_dst_ptr.idx));
+                    if dst_elem_size > 0 {
+                        self.instruction(LocalGet(cur_dst_ptr.idx));
+                        self.ptr_uconst(dst_mem_opts, dst_elem_size);
+                        self.ptr_add(dst_mem_opts);
+                        self.instruction(LocalSet(cur_dst_ptr.idx));
+                    }
 
                     self.instruction(LocalGet(idx_local.idx));
                     self.instruction(I32Const(1));
@@ -6249,6 +6336,31 @@ fn struct_type_index(ty: RefType) -> u32 {
     match ty.heap_type {
         HeapType::Concrete(idx) => idx,
         ty => panic!("GC-lowered aggregate must be a concrete struct reference, found {ty:?}"),
+    }
+}
+
+fn gc_storage_byte_size(storage: &WasmStorageType) -> u32 {
+    match storage {
+        WasmStorageType::I8 => 1,
+        WasmStorageType::I16 => 2,
+        WasmStorageType::Val(WasmValType::I64 | WasmValType::F64) => 8,
+        WasmStorageType::Val(WasmValType::I32 | WasmValType::F32 | WasmValType::Ref(_)) => 4,
+        WasmStorageType::Val(WasmValType::V128) => 16,
+    }
+}
+
+fn gc_storage_scalar_val_type(storage: &WasmStorageType) -> ValType {
+    match storage {
+        WasmStorageType::I8 | WasmStorageType::I16 | WasmStorageType::Val(WasmValType::I32) => {
+            ValType::I32
+        }
+        WasmStorageType::Val(WasmValType::I64) => ValType::I64,
+        WasmStorageType::Val(WasmValType::F32) => ValType::F32,
+        WasmStorageType::Val(WasmValType::F64) => ValType::F64,
+        WasmStorageType::Val(WasmValType::V128) => ValType::V128,
+        WasmStorageType::Val(WasmValType::Ref(_)) => {
+            panic!("expected scalar GC storage type, found {storage:?}")
+        }
     }
 }
 

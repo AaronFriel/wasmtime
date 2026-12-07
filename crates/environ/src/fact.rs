@@ -257,7 +257,7 @@ struct Options {
 /// entirety would make a function excessively large. This is currently done via
 /// a simple fuel/cost heuristic based on the type being translated but may get
 /// fancier over time.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Helper {
     /// Metadata about the source type of what's being translated.
     src: HelperType,
@@ -267,7 +267,7 @@ struct Helper {
 
 /// Information about a source or destination type in a `Helper` which is
 /// generated.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct HelperType {
     /// The concrete type being translated.
     ty: InterfaceType,
@@ -279,10 +279,10 @@ struct HelperType {
 
 /// Where a `HelperType` is located, dictating the signature of the helper
 /// function.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum HelperLocation {
-    /// Located on the stack in wasm locals.
-    Stack,
+    /// Located on the stack in wasm locals of these core value types.
+    Stack(Vec<ValType>),
     /// Located in linear memory as configured by `opts`.
     Memory,
     /// Passed as a single GC reference of this type, which is how GC-lowered
@@ -1011,7 +1011,7 @@ impl<'a> Module<'a> {
     }
 
     fn translate_helper(&mut self, helper: Helper) -> FunctionId {
-        *self.helper_funcs.entry(helper).or_insert_with(|| {
+        *self.helper_funcs.entry(helper.clone()).or_insert_with(|| {
             // Generate a fresh `Function` with a unique id for what we're about to
             // generate.
             let ty = helper.core_type(self.types, &mut self.core_types);
@@ -1450,8 +1450,8 @@ impl Helper {
         // The destination type goes into the parameter list if it's from
         // memory or otherwise is the result of the function itself for a
         // stack-based representation.
-        match self.dst.loc {
-            HelperLocation::Stack | HelperLocation::GcRef(_) => {
+        match &self.dst.loc {
+            HelperLocation::Stack(_) | HelperLocation::GcRef(_) => {
                 self.dst.push_flat(&mut results, types)
             }
             HelperLocation::Memory => params.push(self.dst.opts.data_model.unwrap_memory().ptr()),
@@ -1462,19 +1462,14 @@ impl Helper {
 }
 
 impl HelperType {
-    fn push_flat(&self, dst: &mut Vec<ValType>, types: &ComponentTypesBuilder) {
-        match self.loc {
-            HelperLocation::Stack => match self.opts.lowering(&self.ty, types) {
-                Lowering::Scalars(flat) => dst.extend(flat.iter().map(|ty| ValType::from(*ty))),
-                Lowering::GcRef | Lowering::Memory => {
-                    unreachable!("`HelperLocation::Stack` is only for scalar lowerings")
-                }
-            },
+    fn push_flat(&self, dst: &mut Vec<ValType>, _types: &ComponentTypesBuilder) {
+        match &self.loc {
+            HelperLocation::Stack(tys) => dst.extend(tys.iter().copied()),
             HelperLocation::Memory => {
                 dst.push(self.opts.data_model.unwrap_memory().ptr());
             }
             HelperLocation::GcRef(ty) => {
-                dst.push(ValType::Ref(ty));
+                dst.push(ValType::Ref(*ty));
             }
         }
     }

@@ -203,3 +203,68 @@
 )
 
 (assert_return (invoke "lin-roundtrip" (u32.const 77) (u32.const 88)) (u32.const 165))
+
+;; 3. GC caller -> Linear callee with >16 params and >16-field return.
+(component
+  (type $r17' (record
+    (field "f0" u32) (field "f1" u32) (field "f2" u32) (field "f3" u32)
+    (field "f4" u32) (field "f5" u32) (field "f6" u32) (field "f7" u32)
+    (field "f8" u32) (field "f9" u32) (field "f10" u32) (field "f11" u32)
+    (field "f12" u32) (field "f13" u32) (field "f14" u32) (field "f15" u32)
+    (field "f16" u32)))
+  (export $r17 "r17" (type $r17'))
+
+  (component $LinCallee
+    (import "r17" (type $t17 (eq $r17)))
+    (core module $m
+      (memory (export "m") 1)
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+        (i32.const 1024))
+      (func (export "id17") (param i32) (result i32)
+        (local.get 0)))
+    (core instance $i (instantiate $m))
+    (func (export "id17") (param "r" $t17) (result $t17)
+      (canon lift (core func $i "id17") (memory (core memory $i "m")) (realloc (core func $i "realloc")))))
+
+  (instance $lin (instantiate $LinCallee (with "r17" (type $r17))))
+  (alias export $lin "id17" (func $id17))
+
+  (core type $s17 (struct
+    (field i32) (field i32) (field i32) (field i32)
+    (field i32) (field i32) (field i32) (field i32)
+    (field i32) (field i32) (field i32) (field i32)
+    (field i32) (field i32) (field i32) (field i32)
+    (field i32)))
+  (core type $params1 (struct (field (ref $s17))))
+  (core type $sig (func (param (ref $params1)) (result (ref $s17))))
+  (core func $l (canon lower (func $id17) gc (core-type $sig)))
+
+  (core module $m
+    (type $s17 (struct
+      (field i32) (field i32) (field i32) (field i32)
+      (field i32) (field i32) (field i32) (field i32)
+      (field i32) (field i32) (field i32) (field i32)
+      (field i32) (field i32) (field i32) (field i32)
+      (field i32)))
+    (type $params1 (struct (field (ref $s17))))
+    (import "" "id17" (func $id17 (param (ref $params1)) (result (ref $s17))))
+    (func (export "gc-to-lin-roundtrip") (param i32 i32) (result i32)
+      (local $out (ref $s17))
+      (local.set $out
+        (call $id17
+          (struct.new $params1
+            (struct.new $s17
+              (local.get 0)
+              (i32.const 1) (i32.const 2) (i32.const 3)
+              (i32.const 4) (i32.const 5) (i32.const 6) (i32.const 7)
+              (i32.const 8) (i32.const 9) (i32.const 10) (i32.const 11)
+              (i32.const 12) (i32.const 13) (i32.const 14) (i32.const 15)
+              (local.get 1)))))
+      (i32.add
+        (struct.get $s17 0 (local.get $out))
+        (struct.get $s17 16 (local.get $out)))))
+  (core instance $i (instantiate $m (with "" (instance (export "id17" (func $l))))))
+  (func (export "gc-to-lin-roundtrip") (param "a" u32) (param "b" u32) (result u32)
+    (canon lift (core func $i "gc-to-lin-roundtrip") gc))
+)
+(assert_return (invoke "gc-to-lin-roundtrip" (u32.const 31) (u32.const 44)) (u32.const 75))

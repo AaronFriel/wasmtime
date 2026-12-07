@@ -378,3 +378,105 @@
       (canon lift (core func $i "echo") gc))
   )
   "do not match")
+
+;; 6. `list<bool>` canonicalization (`255 -> 1`), `list<char>` invalid-char trap, and `list<flags20>`.
+(component
+  (type $f20' (flags
+    "f0" "f1" "f2" "f3" "f4" "f5" "f6" "f7" "f8" "f9"
+    "f10" "f11" "f12" "f13" "f14" "f15" "f16" "f17" "f18" "f19"))
+  (export $f20 "f20" (type $f20'))
+
+  (component $GcCallee
+    (import "f20" (type $f (eq $f20)))
+    (core module $m
+      (type $b_arr (array i8))
+      (type $c_arr (array i32))
+      (type $f_arr (array i32))
+      (func (export "bools") (param (ref $b_arr)) (result (ref $b_arr)) local.get 0)
+      (func (export "chars") (param (ref $c_arr)) (result i32) (i32.const 1))
+      (func (export "flags20") (param (ref $f_arr)) (result (ref $f_arr)) local.get 0)
+    )
+    (core instance $i (instantiate $m))
+    (func (export "bools") (param "xs" (list bool)) (result (list bool))
+      (canon lift (core func $i "bools") gc))
+    (func (export "chars") (param "xs" (list char)) (result u32)
+      (canon lift (core func $i "chars") gc))
+    (func (export "flags20") (param "xs" (list $f)) (result (list $f))
+      (canon lift (core func $i "flags20") gc))
+  )
+
+  (instance $gc (instantiate $GcCallee (with "f20" (type $f20))))
+  (alias export $gc "bools" (func $gc_bools))
+  (alias export $gc "chars" (func $gc_chars))
+  (alias export $gc "flags20" (func $gc_flags20))
+
+  (core type $b_arr (array i8))
+  (core type $c_arr (array i32))
+  (core type $f_arr (array i32))
+
+  (core type $sig_bools (func (param (ref $b_arr)) (result (ref $b_arr))))
+  (core type $sig_chars (func (param (ref $c_arr)) (result i32)))
+  (core type $sig_flags20 (func (param (ref $f_arr)) (result (ref $f_arr))))
+
+  (core func $l_bools (canon lower (func $gc_bools) gc (core-type $sig_bools)))
+  (core func $l_chars (canon lower (func $gc_chars) gc (core-type $sig_chars)))
+  (core func $l_flags20 (canon lower (func $gc_flags20) gc (core-type $sig_flags20)))
+
+  (core module $m
+    (type $b_arr (array i8))
+    (type $c_arr (array i32))
+    (type $f_arr (array i32))
+    (import "" "bools" (func $bools (param (ref $b_arr)) (result (ref $b_arr))))
+    (import "" "chars" (func $chars (param (ref $c_arr)) (result i32)))
+    (import "" "flags20" (func $flags20 (param (ref $f_arr)) (result (ref $f_arr))))
+
+    (func (export "test-bools-and-flags") (result i32)
+      (local $bs (ref $b_arr))
+      (local $fs (ref $f_arr))
+      (local.set $bs (call $bools (array.new_fixed $b_arr 2 (i32.const 0) (i32.const 255))))
+      (if (i32.ne (array.get_u $b_arr (local.get $bs) (i32.const 1)) (i32.const 1))
+        (then (unreachable)))
+      (local.set $fs (call $flags20 (array.new_fixed $f_arr 1 (i32.const -1))))
+      ;; upper 12 bits must be masked to (1 << 20) - 1 = 0xfffff
+      (array.get $f_arr (local.get $fs) (i32.const 0)))
+
+    (func (export "bad-char") (result i32)
+      (call $chars (array.new_fixed $c_arr 1 (i32.const 0xd800))))
+  )
+  (core instance $mi (instantiate $m
+    (with "" (instance
+      (export "bools" (func $l_bools))
+      (export "chars" (func $l_chars))
+      (export "flags20" (func $l_flags20))))))
+  (func (export "test-bools-and-flags") (result u32) (canon lift (core func $mi "test-bools-and-flags") gc))
+  (func (export "bad-char") (result u32) (canon lift (core func $mi "bad-char") gc))
+)
+(assert_return (invoke "test-bools-and-flags") (u32.const 0xfffff))
+(assert_trap (invoke "bad-char") "invalid `char` bit pattern")
+
+;; Fixed-length inner `list<u32, 2>` given runtime len=1 traps on GC->Linear.
+(component
+  (component $LinCallee
+    (core module $m
+      (memory (export "m") 1)
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+      (func (export "inner2") (param i32 i32) (result i32) (i32.const 0)))
+    (core instance $i (instantiate $m))
+    (func (export "inner2") (param "xs" (list (list u32 2))) (result u32)
+      (canon lift (core func $i "inner2") (memory (core memory $i "m")) (realloc (core func $i "realloc")))))
+  (instance $lin (instantiate $LinCallee))
+  (alias export $lin "inner2" (func $lin_inner2))
+  (core type $inner2 (array i32))
+  (core type $outer_inner2 (array (ref $inner2)))
+  (core type $sig_inner2 (func (param (ref $outer_inner2)) (result i32)))
+  (core func $l_inner2 (canon lower (func $lin_inner2) gc (core-type $sig_inner2)))
+  (core module $m
+    (type $inner2 (array i32))
+    (type $outer_inner2 (array (ref $inner2)))
+    (import "" "inner2" (func $inner2 (param (ref $outer_inner2)) (result i32)))
+    (func (export "bad-inner-len") (result i32)
+      (call $inner2 (array.new_fixed $outer_inner2 1 (array.new_fixed $inner2 1 (i32.const 9))))))
+  (core instance $mi (instantiate $m (with "" (instance (export "inner2" (func $l_inner2))))))
+  (func (export "bad-inner-len") (result u32) (canon lift (core func $mi "bad-inner-len") gc))
+)
+(assert_trap (invoke "bad-inner-len") "list content out-of-bounds")

@@ -485,3 +485,46 @@
   (func (export "oob-linear") (result s32) (canon lift (core func $mi "oob-linear") gc))
 )
 (assert_trap (invoke "oob-linear") "string content out-of-bounds")
+
+;; Reject mutable `(array (mut i8))` and invalid element `(array i32)` passed to `latin1+utf16`.
+(component
+  (component $Callee
+    (core module $m
+      (func (export "take-compact") (param (ref array)) (result i32) (i32.const 1)))
+    (core instance $i (instantiate $m))
+    (func (export "take-compact") (param "s" string) (result s32)
+      (canon lift (core func $i "take-compact") string-encoding=latin1+utf16 gc)))
+  (instance $c (instantiate $Callee))
+  (alias export $c "take-compact" (func $c_cmp))
+  (core type $sig_cmp (func (param (ref array)) (result i32)))
+  (core func $l_cmp (canon lower (func $c_cmp) string-encoding=latin1+utf16 gc (core-type $sig_cmp)))
+  (core module $m
+    (type $mut_i8 (array (mut i8)))
+    (import "" "cmp" (func $cmp (param (ref array)) (result i32)))
+    (func (export "mut-arr") (result i32)
+      (call $cmp (array.new_fixed $mut_i8 1 (i32.const 0x61)))))
+  (core instance $mi (instantiate $m (with "" (instance (export "cmp" (func $l_cmp))))))
+  (func (export "mut-arr") (result s32) (canon lift (core func $mi "mut-arr") gc))
+)
+(assert_trap (invoke "mut-arr") "expected final immutable singleton-rec-group GC array for string")
+
+(component
+  (component $Callee
+    (core module $m
+      (func (export "take-compact") (param (ref array)) (result i32) (i32.const 1)))
+    (core instance $i (instantiate $m))
+    (func (export "take-compact") (param "s" string) (result s32)
+      (canon lift (core func $i "take-compact") string-encoding=latin1+utf16 gc)))
+  (instance $c (instantiate $Callee))
+  (alias export $c "take-compact" (func $c_cmp))
+  (core type $sig_cmp (func (param (ref array)) (result i32)))
+  (core func $l_cmp (canon lower (func $c_cmp) string-encoding=latin1+utf16 gc (core-type $sig_cmp)))
+  (core module $m
+    (type $i32_arr (array i32))
+    (import "" "cmp" (func $cmp (param (ref array)) (result i32)))
+    (func (export "i32-arr") (result i32)
+      (call $cmp (array.new_fixed $i32_arr 1 (i32.const 0x61)))))
+  (core instance $mi (instantiate $m (with "" (instance (export "cmp" (func $l_cmp))))))
+  (func (export "i32-arr") (result s32) (canon lift (core func $mi "i32-arr") gc))
+)
+(assert_trap (invoke "i32-arr") "incompatible with encoding")

@@ -399,3 +399,59 @@
     (type $empty (record))
   )
   "record type must have at least one field")
+
+;; 6. 20-bit `flags` at struct field index > 0 inside a GC record.
+(component
+  (type $f20' (flags
+    "f0" "f1" "f2" "f3" "f4" "f5" "f6" "f7" "f8" "f9"
+    "f10" "f11" "f12" "f13" "f14" "f15" "f16" "f17" "f18" "f19"))
+  (export $f20 "f20" (type $f20'))
+  (component $Callee
+    (import "f20" (type $f (eq $f20)))
+    (type $r' (record (field "a" u32) (field "flags" $f)))
+    (export $r "r" (type $r'))
+    (core module $m
+      (func (export "f") (param i32 i32) (result i32 i32)
+        (local.get 0)
+        (local.get 1)))
+    (core instance $i (instantiate $m))
+    (func (export "f") (param "x" $r) (result $r)
+      (canon lift (core func $i "f") gc))
+    (core module $m_list
+      (type $s (struct (field i32) (field i32)))
+      (type $arr (array (ref $s)))
+      (func (export "flist") (param (ref $arr)) (result (ref $arr)) local.get 0))
+    (core instance $il (instantiate $m_list))
+    (func (export "flist") (param "xs" (list $r)) (result (list $r))
+      (canon lift (core func $il "flist") gc))
+  )
+  (instance $c (instantiate $Callee (with "f20" (type $f20))))
+  (alias export $c "f" (func $cf))
+  (alias export $c "flist" (func $cflist))
+  (core type $s (struct (field i32) (field i32)))
+  (core type $arr (array (ref $s)))
+  (core type $sig_f (func (param i32 i32) (result i32 i32)))
+  (core type $sig_flist (func (param (ref $arr)) (result (ref $arr))))
+  (core func $lf (canon lower (func $cf) gc (core-type $sig_f)))
+  (core func $lflist (canon lower (func $cflist) gc (core-type $sig_flist)))
+  (core module $m
+    (type $s (struct (field i32) (field i32)))
+    (type $arr (array (ref $s)))
+    (import "" "f" (func $f (param i32 i32) (result i32 i32)))
+    (import "" "flist" (func $flist (param (ref $arr)) (result (ref $arr))))
+    (func (export "test-flags20-field1") (result i32)
+      (local $out (ref $arr))
+      (call $f (i32.const 123) (i32.const -1))
+      (if (i32.ne (i32.const 0xfffff)) (then (unreachable)))
+      (if (i32.ne (i32.const 123)) (then (unreachable)))
+      (local.set $out
+        (call $flist (array.new_fixed $arr 1 (struct.new $s (i32.const 99) (i32.const -1)))))
+      (i32.add
+        (struct.get $s 0 (array.get $arr (local.get $out) (i32.const 0)))
+        (struct.get $s 1 (array.get $arr (local.get $out) (i32.const 0))))))
+  (core instance $mi (instantiate $m
+    (with "" (instance (export "f" (func $lf)) (export "flist" (func $lflist))))))
+  (func (export "test-flags20-field1") (result u32)
+    (canon lift (core func $mi "test-flags20-field1") gc))
+)
+(assert_return (invoke "test-flags20-field1") (u32.const 1048674))
