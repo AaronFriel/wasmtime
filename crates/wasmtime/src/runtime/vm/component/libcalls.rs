@@ -2190,6 +2190,7 @@ pub(crate) mod gc_handles {
         Ok(handle_ref.index)
     }
 
+    #[cfg(feature = "component-model-async")]
     pub(crate) fn box_async_handle_ref(
         store: &mut dyn VMStore,
         instance: Instance,
@@ -2281,6 +2282,7 @@ pub(crate) mod gc_handles {
         }
     }
 
+    #[cfg(feature = "component-model-async")]
     pub(crate) fn unbox_async_handle_ref(
         store: &mut dyn VMStore,
         instance: Instance,
