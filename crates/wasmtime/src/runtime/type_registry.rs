@@ -512,6 +512,7 @@ impl RegisteredType {
     }
 
     /// Get all shared type indices in this type's canonicalized `rec` group.
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn rec_group_shared_indices(&self) -> &[VMSharedTypeIndex] {
         &self.entry.0.shared_type_indices
     }

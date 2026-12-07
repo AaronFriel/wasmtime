@@ -619,7 +619,7 @@ where
         if lift.is_gc() {
             #[cfg(feature = "gc")]
             {
-                let core_params = lift.core_func_type().params();
+                let core_params = gc_lift_core_params(lift, ty);
                 let is_overflow = is_gc_overflow_params(
                     lift.types,
                     lift.engine(),
@@ -750,12 +750,14 @@ where
     }
 
     fn lift_params(cx: &mut LiftContext<'_>, ty: TypeFuncIndex, src: Source<'_>) -> Result<P> {
+        #[cfg_attr(not(feature = "gc"), allow(unused_variables))]
+        let func_ty = ty;
         let ty = InterfaceType::Tuple(cx.types[ty].params);
         match src {
             Source::Flat(storage) if cx.is_gc() => {
                 #[cfg(feature = "gc")]
                 {
-                    let core_params = cx.core_func_type().params().to_vec();
+                    let core_params = gc_lift_core_params(cx, func_ty).to_vec();
                     let param_tys = match ty {
                         InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
                         _ => unreachable!(),
@@ -841,8 +843,12 @@ where
                 );
                 GcLowerContext::write_struct_field0(cx, &out_struct, |gcx, field0_ty| {
                     let mut out = Vec::with_capacity(1);
-                    let wasmtime_environ::WasmStorageType::Val(wt) = *field0_ty else {
-                        bail!("unexpected packed storage in gc_async_results_type");
+                    let wt = match *field0_ty {
+                        wasmtime_environ::WasmStorageType::I8
+                        | wasmtime_environ::WasmStorageType::I16 => {
+                            wasmtime_environ::WasmValType::I32
+                        }
+                        wasmtime_environ::WasmStorageType::Val(wt) => wt,
                     };
                     ret.gc_lower_named_list(gcx, ty, &[wt], true, &mut out)?;
                     Ok(out.into_iter().next().unwrap())
@@ -906,7 +912,7 @@ where
             Source::Flat(storage) if cx.is_gc() => {
                 #[cfg(feature = "gc")]
                 {
-                    let core_params = cx.core_func_type().params().to_vec();
+                    let core_params = gc_lift_core_params(cx, ty).to_vec();
                     Val::lift_gc_slice(cx, &param_tys, &core_params, storage)?
                 }
                 #[cfg(not(feature = "gc"))]
@@ -1008,6 +1014,20 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "gc")]
+fn gc_lift_core_params<'a>(
+    lift: &'a LiftContext<'_>,
+    ty: TypeFuncIndex,
+) -> &'a [wasmtime_environ::WasmValType] {
+    let core_params = lift.core_func_type().params();
+    let has_results = !lift.types[lift.types[ty].results].types.is_empty();
+    if lift.options().async_ && has_results {
+        &core_params[..core_params.len().saturating_sub(1)]
+    } else {
+        core_params
     }
 }
 

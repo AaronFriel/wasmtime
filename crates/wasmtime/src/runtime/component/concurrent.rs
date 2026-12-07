@@ -7275,16 +7275,12 @@ fn stage_call0<T: 'static>(
 
     let result_count = if matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {}) {
         let component = instance.id().get(store.0).component();
-        if raw_options.async_ {
-            usize::from(raw_options.callback.is_some())
-        } else {
-            component.types().module_types()[raw_options.core_type]
-                .composite_type
-                .inner
-                .unwrap_func()
-                .results()
-                .len()
-        }
+        component.types().module_types()[raw_options.core_type]
+            .composite_type
+            .inner
+            .unwrap_func()
+            .results()
+            .len()
     } else {
         1
     };

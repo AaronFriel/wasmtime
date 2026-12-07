@@ -124,6 +124,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
 
     /// Returns the `OptionsIndex` being used during lowering.
     #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn options_index(&self) -> OptionsIndex {
         self.options
     }
@@ -136,12 +137,14 @@ impl<'a, T: 'static> LowerContext<'a, T> {
 
     /// Returns the [`Engine`] associated with the store being lowered into.
     #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn engine(&self) -> &Engine {
         self.instance().component().engine()
     }
 
     /// Returns the core Wasm function type for the current canonical options.
     #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn core_func_type(&self) -> &WasmFuncType {
         self.types.module_types()[self.options().core_type]
             .composite_type
@@ -150,6 +153,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     }
 
     /// Ensures that the store's `GcStore` is allocated before host GC allocations.
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn ensure_gc_store(&mut self) -> Result<()> {
         if self.store.0.optional_gc_store_mut().is_some() {
             return Ok(());
@@ -420,7 +424,9 @@ pub struct LiftContext<'a> {
 
     instance: Pin<&'a mut ComponentInstance>,
     instance_handle: Instance,
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     gc_store: Option<&'a GcStore>,
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     engine: &'a Engine,
 
     host_table: &'a mut HandleTable,
@@ -507,6 +513,7 @@ impl<'a> LiftContext<'a> {
 
     /// Returns the store's `GcStore`, if allocated.
     #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn gc_store(&self) -> Result<&'a GcStore> {
         self.gc_store
             .ok_or_else(|| format_err!("GC store not initialized"))
@@ -514,12 +521,14 @@ impl<'a> LiftContext<'a> {
 
     /// Returns the [`Engine`] associated with this lifting context.
     #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn engine(&self) -> &'a Engine {
         self.engine
     }
 
     /// Returns the core Wasm function type for the current canonical options.
     #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn core_func_type(&self) -> &WasmFuncType {
         self.types.module_types()[self.options().core_type]
             .composite_type

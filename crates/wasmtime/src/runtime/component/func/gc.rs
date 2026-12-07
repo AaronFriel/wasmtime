@@ -41,6 +41,7 @@ pub(crate) fn gc_flat_count(
 
 /// Computes the total flat core Wasm value count for `tys` under the `gc`
 /// canonical ABI (`#773` `flatten_types`), returning `None` if it exceeds `max`.
+#[cfg_attr(not(feature = "gc"), allow(dead_code))]
 pub(crate) fn gc_flat_count_list(
     types: &ComponentTypes,
     tys: &[InterfaceType],
@@ -109,6 +110,7 @@ fn gc_flat_count_into(
 /// `record`/`tuple` arguments (1 `(ref struct)` per product) rather than
 /// `#773` flattened fields.
 #[cfg(feature = "gc")]
+#[cfg_attr(not(feature = "gc"), allow(dead_code))]
 pub(crate) fn is_legacy_boxed_products(
     types: &ComponentTypes,
     engine: &Engine,
@@ -134,6 +136,7 @@ pub(crate) fn is_legacy_boxed_products(
 }
 
 #[cfg(not(feature = "gc"))]
+#[cfg_attr(not(feature = "gc"), allow(dead_code))]
 pub(crate) fn is_legacy_boxed_products(
     _types: &ComponentTypes,
     _engine: &Engine,
@@ -141,6 +144,47 @@ pub(crate) fn is_legacy_boxed_products(
     _core_tys: &[WasmValType],
 ) -> bool {
     false
+}
+
+#[cfg(feature = "gc")]
+fn interface_singleton_chain_depth(types: &ComponentTypes, mut ty: InterfaceType) -> usize {
+    let mut depth = 0;
+    loop {
+        match ty {
+            InterfaceType::Record(ri) if types[ri].fields.len() == 1 => {
+                depth += 1;
+                ty = types[ri].fields[0].ty;
+            }
+            InterfaceType::Tuple(ti) if types[ti].types.len() == 1 => {
+                depth += 1;
+                ty = types[ti].types[0];
+            }
+            _ => break,
+        }
+    }
+    depth
+}
+
+#[cfg(feature = "gc")]
+fn core_singleton_struct_depth(engine: &Engine, mut st: StructType) -> usize {
+    let mut depth = 0;
+    loop {
+        let fields = &st.registered_type().unwrap_struct().fields;
+        if fields.len() != 1 {
+            break;
+        }
+        depth += 1;
+        match fields[0].element_type {
+            WasmStorageType::Val(WasmValType::Ref(r)) => {
+                match struct_type_from_heap(engine, &r.heap_type) {
+                    Ok(next) => st = next,
+                    Err(_) => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    depth
 }
 
 /// Detects whether GC parameters overflow `max_flat` and are therefore boxed
@@ -162,15 +206,8 @@ pub(crate) fn is_gc_overflow_params(
     if tys.len() == 1 && gc_flat_count_list(types, tys, max_flat).is_none() {
         if let WasmValType::Ref(r) = core_params[0] {
             if let Ok(st) = struct_type_from_heap(engine, &r.heap_type) {
-                return match tys[0] {
-                    InterfaceType::Record(ri) => {
-                        st.fields().len() == 1 && types[ri].fields.len() != 1
-                    }
-                    InterfaceType::Tuple(ti) => {
-                        st.fields().len() == 1 && types[ti].types.len() != 1
-                    }
-                    _ => false,
-                };
+                return core_singleton_struct_depth(engine, st)
+                    > interface_singleton_chain_depth(types, tys[0]);
             }
         }
     }
@@ -178,6 +215,7 @@ pub(crate) fn is_gc_overflow_params(
 }
 
 #[cfg(not(feature = "gc"))]
+#[allow(dead_code)]
 pub(crate) fn is_gc_overflow_params(
     _types: &ComponentTypes,
     _engine: &Engine,
@@ -243,7 +281,8 @@ impl GcLiftStorage {
         }
     }
 
-    pub(crate) fn from_raw_anyref(raw: ValRaw) -> Result<Self> {
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+pub(crate) fn from_raw_anyref(raw: ValRaw) -> Result<Self> {
         #[cfg(feature = "gc")]
         {
             Ok(Self {
@@ -406,6 +445,20 @@ impl GcLiftStorage {
                         layout.fields[0].offset,
                     )?)
                     .as_u32()?;
+                    let indices = actual_ty.registered_type().rec_group_shared_indices();
+                    let expected_idx = usize::try_from(disc)
+                        .ok()
+                        .and_then(|d| d.checked_add(1))
+                        .and_then(|idx| indices.get(idx))
+                        .ok_or_else(|| {
+                            format_err!(
+                                "variant discriminant {disc} out of range for GC rec group"
+                            )
+                        })?;
+                    ensure!(
+                        *expected_idx == ty_idx,
+                        "GC variant ref_test failed: runtime type {ty_idx:?} != expected case {disc} type {expected_idx:?}"
+                    );
                     let payload = if fields.len() >= 2 {
                         Some(GcLiftStorage::from_read(gc_read_storage_val(
                             gc_store,
@@ -516,11 +569,14 @@ pub struct GcLowerContext<'a, 'b, T: 'static> {
     pub types: &'b ComponentTypes,
     #[cfg(feature = "gc")]
     pub(crate) encoding: StringEncoding,
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) instance: Instance,
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) options: OptionsIndex,
 }
 
 impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn run_with_lower_context(
         cx: &'b mut LowerContext<'a, T>,
         f: impl FnOnce(&mut GcLowerContext<'_, 'b, T>) -> Result<Vec<GcLowered>>,
@@ -786,11 +842,13 @@ pub(crate) fn gc_read_storage_val(
 }
 
 /// Lifts a `list<u8>` (or `list<s8>` raw bytes) from a GC `(array i8)` via a
-/// single `memcpy` without boxing `Val` elements.
+/// single `memcpy` without boxing `Val` elements, charging `fuel_per_elem` per
+/// byte of host allocation.
 #[cfg(feature = "gc")]
-pub(crate) fn gc_lift_i8_array_bytes<'a>(
+pub(crate) fn gc_lift_i8_array_bytes_with_elem_size<'a>(
     cx: &mut LiftContext<'a>,
     gc_ref: &VMGcRef,
+    fuel_per_elem: usize,
 ) -> Result<&'a [u8]> {
     let gc_store = cx.gc_store()?;
     if gc_ref.is_i31() || !gc_store.kind(gc_ref)?.matches(VMGcKind::ArrayRef) {
@@ -819,8 +877,18 @@ pub(crate) fn gc_lift_i8_array_bytes<'a>(
         .ok_or_else(|| format_err!("missing array layout"))?
         .unwrap_array();
     let len_usize = usize::try_from(len)?;
-    cx.consume_fuel(len_usize)?;
+    cx.consume_fuel_array(len_usize, fuel_per_elem)?;
     gc_store.gc_object_data(gc_ref)?.slice(layout.base_size, len)
+}
+
+/// Lifts a `list<u8>` (or `list<s8>` raw bytes) from a GC `(array i8)` via a
+/// single `memcpy` without boxing `Val` elements.
+#[cfg(feature = "gc")]
+pub(crate) fn gc_lift_i8_array_bytes<'a>(
+    cx: &mut LiftContext<'a>,
+    gc_ref: &VMGcRef,
+) -> Result<&'a [u8]> {
+    gc_lift_i8_array_bytes_with_elem_size(cx, gc_ref, 1)
 }
 
 /// Lifts a `String` from a GC `(array i8)` or `(array i16)` according to
@@ -974,4 +1042,236 @@ pub(crate) fn root_gc_async_result_struct<T: 'static>(
 pub fn gc_next_core_ty<'a>(iter: &mut core::slice::Iter<'a, WasmValType>) -> Result<&'a WasmValType> {
     iter.next()
         .ok_or_else(|| format_err!("missing core Wasm type slot during GC lift/lower"))
+}
+
+#[cfg(all(test, feature = "gc", feature = "component-model"))]
+mod tests {
+    use super::*;
+    use crate::component::{Component, Linker, Val};
+    use crate::{AsContextMut, Config, Engine, Module, Store};
+    use wasmtime_environ::component::MAX_FLAT_PARAMS;
+    use wasmtime_environ::{EngineOrModuleTypeIndex, WasmRefType};
+
+    fn gc_test_engine() -> Result<Engine> {
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true);
+        cfg.wasm_function_references(true);
+        cfg.wasm_component_model_gc(true);
+        Engine::new(&cfg)
+    }
+
+    #[test]
+    fn variant_ref_test_rejects_forged_base_and_wrong_case() -> Result<()> {
+        let engine = gc_test_engine()?;
+        let component = Component::new(
+            &engine,
+            r#"
+            (component
+              (type $v_def (variant (case "a" u32) (case "b" f32)))
+              (export "v" (type $v_def))
+              (core module $m
+                (func (export "f") (result i32) i32.const 0)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "f") (result u32)
+                (canon lift (core func $i "f") gc))
+            )
+            "#,
+        )?;
+        let core_module = Module::new(
+            &engine,
+            r#"
+            (module
+              (rec
+                (type $base (sub (struct (field i8))))
+                (type $c0 (sub final $base (struct (field i8) (field i32))))
+                (type $c1 (sub final $base (struct (field i8) (field f32))))
+              )
+              (func (export "make-base") (result (ref null $base))
+                i32.const 0
+                struct.new $base)
+              (func (export "make-c0-valid") (result (ref null $base))
+                i32.const 0
+                i32.const 42
+                struct.new $c0)
+              (func (export "make-c0-forged-disc1") (result (ref null $base))
+                i32.const 1
+                i32.const 42
+                struct.new $c0)
+            )
+            "#,
+        )?;
+
+        let mut store = Store::new(&engine, ());
+        let comp_inst = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let core_inst = crate::Instance::new(&mut store, &core_module, &[])?;
+
+        let variant_ty = component
+            .env_component()
+            .export_items
+            .values()
+            .find_map(|item| match item {
+                wasmtime_environ::component::Export::Type(
+                    wasmtime_environ::component::TypeDef::Interface(ty),
+                ) => Some(*ty),
+                _ => None,
+            })
+            .expect("expected variant type export");
+        let raw_base = {
+            let f = core_inst.get_typed_func::<(), Option<Rooted<AnyRef>>>(&mut store, "make-base")?;
+            let r = f.call(&mut store, ())?.unwrap();
+            let mut no_gc = AutoAssertNoGc::new(store.as_context_mut().0);
+            r._to_raw(&mut no_gc)?
+        };
+        let raw_c0_valid = {
+            let f =
+                core_inst.get_typed_func::<(), Option<Rooted<AnyRef>>>(&mut store, "make-c0-valid")?;
+            let r = f.call(&mut store, ())?.unwrap();
+            let mut no_gc = AutoAssertNoGc::new(store.as_context_mut().0);
+            r._to_raw(&mut no_gc)?
+        };
+        let raw_c0_forged = {
+            let f = core_inst
+                .get_typed_func::<(), Option<Rooted<AnyRef>>>(&mut store, "make-c0-forged-disc1")?;
+            let r = f.call(&mut store, ())?.unwrap();
+            let mut no_gc = AutoAssertNoGc::new(store.as_context_mut().0);
+            r._to_raw(&mut no_gc)?
+        };
+
+        let mut lift_cx = LiftContext::new(
+            store.as_context_mut().0,
+            OptionsIndex::from_u32(0),
+            comp_inst,
+        )?;
+
+        // Valid case 0 struct succeeds in both read_variant and Val::lift_gc_variant.
+        let (disc, payload) = GcLiftStorage::from_raw_anyref(ValRaw::anyref(raw_c0_valid))?
+            .read_variant(&mut lift_cx)?;
+        assert_eq!(disc, 0);
+        assert!(payload.is_some());
+        let lifted = Val::lift_gc_storage(
+            &mut lift_cx,
+            variant_ty,
+            GcStorageRead::Ref(VMGcRef::from_raw_u32(raw_c0_valid)),
+        )?;
+        assert_eq!(
+            lifted,
+            Val::Variant("a".to_string(), Some(Box::new(Val::U32(42))))
+        );
+
+        // Forged base struct (not concrete case_0) must fail ref_test in both paths.
+        assert!(
+            GcLiftStorage::from_raw_anyref(ValRaw::anyref(raw_base))?
+                .read_variant(&mut lift_cx)
+                .is_err()
+        );
+        assert!(
+            Val::lift_gc_storage(
+                &mut lift_cx,
+                variant_ty,
+                GcStorageRead::Ref(VMGcRef::from_raw_u32(raw_base)),
+            )
+            .is_err()
+        );
+
+        // Forged wrong-case subtype (case_0 struct carrying disc=1) must fail ref_test.
+        assert!(
+            GcLiftStorage::from_raw_anyref(ValRaw::anyref(raw_c0_forged))?
+                .read_variant(&mut lift_cx)
+                .is_err()
+        );
+        assert!(
+            Val::lift_gc_storage(
+                &mut lift_cx,
+                variant_ty,
+                GcStorageRead::Ref(VMGcRef::from_raw_u32(raw_c0_forged)),
+            )
+            .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_params_distinguishes_singleton_nested_big_record() -> Result<()> {
+        let engine = gc_test_engine()?;
+        let fields: String = (0..17).map(|i| format!("(field \"f{i}\" u32)")).collect();
+        let core_fields = "(field i32)".repeat(17);
+        let wat = format!(
+            r#"
+            (component
+              (type $big17_def (record {fields}))
+              (export $big17 "big17" (type $big17_def))
+              (type $outer_def (record (field "inner" $big17)))
+              (export $outer "outer" (type $outer_def))
+              (core module $m
+                (type $big_s (struct {core_fields}))
+                (type $outer_s (struct (field (ref null $big_s))))
+                (func (export "take-outer") (param (ref null $outer_s)))
+              )
+              (core instance $i (instantiate $m))
+              (func (export "take-outer") (param "o" $outer)
+                (canon lift (core func $i "take-outer") gc))
+            )
+            "#
+        );
+        let component = Component::new(&engine, &wat)?;
+        let types = component.types();
+        let func_idx = component
+            .env_component()
+            .export_items
+            .values()
+            .find_map(|item| match item {
+                wasmtime_environ::component::Export::LiftedFunction { ty, .. } => Some(*ty),
+                _ => None,
+            })
+            .expect("expected lifted function export");
+        let outer_ty = types[types[func_idx].params].types[0];
+        let options_core_ty = component.env_component().options[OptionsIndex::from_u32(0)].core_type;
+        let core_params = types.module_types()[options_core_ty]
+            .composite_type
+            .inner
+            .unwrap_func()
+            .params();
+
+        // Transitional boxed 1-field Outer { inner: BigRecord17 } must NOT be misdetected as $params overflow.
+        assert!(!is_gc_overflow_params(
+            types,
+            &engine,
+            &[outer_ty],
+            core_params,
+            MAX_FLAT_PARAMS
+        ));
+
+        // Wrapping that same boxed $Outer in a #773 $params struct MUST be detected as overflow.
+        let WasmValType::Ref(outer_ref) = core_params[0] else {
+            panic!("expected struct ref param");
+        };
+        let outer_struct_ty = struct_type_from_heap(&engine, &outer_ref.heap_type)?;
+        let params_struct = StructType::new(
+            &engine,
+            [FieldType::new(
+                Mutability::Const,
+                StorageType::ValType(crate::ValType::Ref(crate::RefType::new(
+                    false,
+                    crate::HeapType::ConcreteStruct(outer_struct_ty),
+                ))),
+            )],
+        )?;
+        let params_core_ty = WasmValType::Ref(WasmRefType {
+            nullable: false,
+            heap_type: WasmHeapType::ConcreteStruct(EngineOrModuleTypeIndex::Engine(
+                params_struct.registered_type().index(),
+            )),
+        });
+        assert!(is_gc_overflow_params(
+            types,
+            &engine,
+            &[outer_ty],
+            &[params_core_ty],
+            MAX_FLAT_PARAMS
+        ));
+
+        Ok(())
+    }
 }

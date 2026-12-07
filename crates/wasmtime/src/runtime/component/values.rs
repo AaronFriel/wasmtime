@@ -4,9 +4,9 @@ use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
 #[cfg(feature = "gc")]
 use crate::component::func::{
-    GcStorageRead, LoweredGcVal, array_type_from_heap, gc_flat_count_list, gc_lift_i8_array_bytes,
-    gc_lift_string, gc_lower_string, gc_lower_u8_slice, gc_read_storage_val,
-    gc_variant_case_struct_type, is_legacy_boxed_products, struct_type_from_heap,
+    GcStorageRead, LoweredGcVal, array_type_from_heap, gc_flat_count_list, gc_lift_string,
+    gc_lower_string, gc_lower_u8_slice, gc_read_storage_val, gc_variant_case_struct_type,
+    is_gc_overflow_params, is_legacy_boxed_products, struct_type_from_heap,
     write_gc_lowered_slots,
 };
 use crate::prelude::*;
@@ -411,7 +411,7 @@ impl Val {
     }
 
     #[cfg(feature = "gc")]
-    fn lift_gc_storage(
+    pub(crate) fn lift_gc_storage(
         cx: &mut LiftContext<'_>,
         ty: InterfaceType,
         val: GcStorageRead,
@@ -664,8 +664,11 @@ impl Val {
         if matches!(elem_ty, InterfaceType::U8 | InterfaceType::S8)
             && elem_storage_ty == WasmStorageType::I8
         {
-            cx.consume_fuel_array(usize::try_from(len)?, size_of::<Val>())?;
-            let bytes = gc_lift_i8_array_bytes(cx, gc_ref)?;
+            let bytes = crate::component::func::gc_lift_i8_array_bytes_with_elem_size(
+                cx,
+                gc_ref,
+                size_of::<Val>(),
+            )?;
             return Ok(if matches!(elem_ty, InterfaceType::U8) {
                 bytes.iter().copied().map(Val::U8).collect()
             } else {
@@ -726,6 +729,16 @@ impl Val {
             GcStorageRead::I32(w) => w as u32,
             other => bail!("invalid discriminant storage {other:?}"),
         };
+        let indices = actual_ty.registered_type().rec_group_shared_indices();
+        let expected_idx = usize::try_from(disc)
+            .ok()
+            .and_then(|d| d.checked_add(1))
+            .and_then(|idx| indices.get(idx))
+            .ok_or_else(|| format_err!("variant discriminant {disc} out of range for GC rec group"))?;
+        ensure!(
+            *expected_idx == ty_idx,
+            "GC variant ref_test failed: runtime type {ty_idx:?} != expected case {disc} type {expected_idx:?}"
+        );
         let payload_ty = match ty {
             InterfaceType::Variant(i) => *cx.types[i]
                 .cases
@@ -804,40 +817,13 @@ impl Val {
         let options = cx.options_index();
 
         let boxed_products = is_legacy_boxed_products(types, &engine, tys, &core_params);
-        let is_overflow_tuple = if core_params.len() == 1 {
-            if tys.len() > 1 {
-                true
-            } else if tys.len() == 1
-                && gc_flat_count_list(
-                    types,
-                    tys,
-                    wasmtime_environ::component::MAX_FLAT_PARAMS,
-                )
-                .is_none()
-            {
-                if let WasmValType::Ref(r) = core_params[0] {
-                    if let Ok(st) = struct_type_from_heap(&engine, &r.heap_type) {
-                        match tys[0] {
-                            InterfaceType::Record(ri) => {
-                                st.fields().len() == 1 && types[ri].fields.len() != 1
-                            }
-                            InterfaceType::Tuple(ti) => {
-                                st.fields().len() == 1 && types[ti].types.len() != 1
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let is_overflow_tuple = is_gc_overflow_params(
+            types,
+            &engine,
+            tys,
+            &core_params,
+            wasmtime_environ::component::MAX_FLAT_PARAMS,
+        );
 
         let mut scope = RootScope::new(cx.store.as_context_mut());
         let lowered = {
