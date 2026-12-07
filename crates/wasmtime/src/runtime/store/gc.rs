@@ -29,6 +29,12 @@ pub(crate) struct StoreGcData {
     gc_roots_list: GcRootsList,
     // Types for which the embedder has created an allocator for.
     gc_host_alloc_types: StoreGcHostAllocTypes,
+    /// Cached canonical `(array i8)` allocator pre-object for component-model
+    /// GC string reads/allocations, avoiding per-call signature locks.
+    gc_string_i8_pre: Option<crate::ArrayRefPre>,
+    /// Cached canonical `(array i16)` allocator pre-object for component-model
+    /// GC string reads/allocations.
+    gc_string_i16_pre: Option<crate::ArrayRefPre>,
     /// Pending exception, if any. This is also a GC root, because it
     /// needs to be rooted somewhere between the time that a pending
     /// exception is set and the time that the handling code takes the
@@ -950,6 +956,34 @@ impl StoreOpaque {
         self.gc_data
             .gc_host_alloc_types
             .insert(ty.index(), (ty, trace_info));
+    }
+
+    /// Returns the cached canonical immutable singleton `(array i8)` or
+    /// `(array i16)` shared type index and GC array layout for this store.
+    pub(crate) fn gc_string_array_pre(
+        &mut self,
+        storage: crate::StorageType,
+    ) -> (wasmtime_environ::VMSharedTypeIndex, wasmtime_environ::GcArrayLayout) {
+        let already = match &storage {
+            crate::StorageType::I8 => self.gc_data.gc_string_i8_pre.as_ref(),
+            crate::StorageType::I16 => self.gc_data.gc_string_i16_pre.as_ref(),
+            _ => unreachable!("GC strings only use I8 or I16 storage"),
+        };
+        if let Some(pre) = already {
+            return (pre.type_index(), pre.layout().clone());
+        }
+        let arr_ty = crate::ArrayType::new(
+            self.engine(),
+            crate::FieldType::new(crate::Mutability::Const, storage.clone()),
+        );
+        let pre = crate::ArrayRefPre::_new(self, arr_ty);
+        let result = (pre.type_index(), pre.layout().clone());
+        match storage {
+            crate::StorageType::I8 => self.gc_data.gc_string_i8_pre = Some(pre),
+            crate::StorageType::I16 => self.gc_data.gc_string_i16_pre = Some(pre),
+            _ => unreachable!(),
+        }
+        result
     }
 
     /// Performs a lazy allocation of the `GcStore` within this store, returning

@@ -314,6 +314,7 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
 
     (core module $m
       (type $u8_arr (array i8))
+      (type $f32_arr (array f32))
       (type $c_arr (array i32))
       (type $pair (struct (field i32) (field i64)))
       (type $box (struct (field i32) (field (ref $pair))))
@@ -345,6 +346,8 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
         local.get 0)
       (func (export "echo-fixed4") (param (ref $u8_arr)) (result (ref $u8_arr))
         local.get 0)
+      (func (export "echo-f32s") (param (ref $f32_arr)) (result (ref $f32_arr))
+        local.get 0)
     )
     (core instance $i (instantiate $m))
     (func (export "echo-bytes") (param "x" (list u8)) (result (list u8))
@@ -365,6 +368,8 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (canon lift (core func $i "echo-var") gc))
     (func (export "echo-fixed4") (param "x" (list u8 4)) (result (list u8 4))
       (canon lift (core func $i "echo-fixed4") gc))
+    (func (export "echo-f32s") (param "x" (list f32)) (result (list f32))
+      (canon lift (core func $i "echo-f32s") gc))
   )
 
   (instance $cal (instantiate $Callee (with "f20" (type $f20))))
@@ -377,8 +382,10 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
   (alias export $cal "echo-str" (func $echo_str))
   (alias export $cal "echo-var" (func $echo_var))
   (alias export $cal "echo-fixed4" (func $echo_fixed4))
+  (alias export $cal "echo-f32s" (func $echo_f32s))
 
   (core type $u8_arr (array i8))
+  (core type $f32_arr (array f32))
   (core type $c_arr (array i32))
   (core type $c_pair (struct (field i32) (field i64)))
   (core type $c_box (struct (field i32) (field (ref $c_pair))))
@@ -393,6 +400,7 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
   )
 
   (core type $sig_bytes (func (param (ref $u8_arr)) (result (ref $u8_arr))))
+  (core type $sig_f32s (func (param (ref $f32_arr)) (result (ref $f32_arr))))
   (core type $sig_boxes (func (param (ref $c_box_arr)) (result (ref $c_box_arr))))
   (core type $sig_pairs (func (param (ref $c_pair_arr)) (result (ref $c_pair_arr))))
   (core type $sig_ov (func (param (ref $c_ov_params)) (result (ref $c_ov))))
@@ -408,9 +416,11 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
   (core func $l_str (canon lower (func $echo_str) string-encoding=utf8 gc (core-type $sig_bytes)))
   (core func $l_var (canon lower (func $echo_var) gc (core-type $sig_var)))
   (core func $l_fixed4 (canon lower (func $echo_fixed4) gc (core-type $sig_bytes)))
+  (core func $l_f32s (canon lower (func $echo_f32s) gc (core-type $sig_f32s)))
 
   (core module $m
     (type $u8_arr (array i8))
+    (type $f32_arr (array f32))
     (type $c_arr (array i32))
     (type $c_pair (struct (field i32) (field i64)))
     (type $c_box (struct (field i32) (field (ref $c_pair))))
@@ -432,6 +442,7 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
     (import "" "str" (func $str (param (ref $u8_arr)) (result (ref $u8_arr))))
     (import "" "var" (func $var (param (ref $v)) (result (ref $v))))
     (import "" "fixed4" (func $fixed4 (param (ref $u8_arr)) (result (ref $u8_arr))))
+    (import "" "f32s" (func $f32s (param (ref $f32_arr)) (result (ref $f32_arr))))
 
     (func (export "eq-bytes") (result i32)
       (local $in (ref $u8_arr))
@@ -461,10 +472,17 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (local $vr (ref $v))
       (local $f4 (ref $u8_arr))
       (local $bo (ref $u8_arr))
+      (local $fs (ref $f32_arr))
+      (local $fso (ref $f32_arr))
       (local.set $b (array.new_fixed $u8_arr 2 (i32.const 0) (i32.const 255)))
       (local.set $bo (call $bools (local.get $b)))
       ;; Canonicalization 255 -> 1 must always run even under zero_copy=true.
       (if (i32.ne (array.get_u $u8_arr (local.get $bo) (i32.const 1)) (i32.const 1))
+        (then (unreachable)))
+      ;; `list<f32>` must still copy (`ref.eq == 0`) even under `zero_copy=true`.
+      (local.set $fs (array.new_fixed $f32_arr 1 (f32.reinterpret_i32 (i32.const 0x7fc0_0001))))
+      (local.set $fso (call $f32s (local.get $fs)))
+      (if (i32.ne (i32.reinterpret_f32 (array.get $f32_arr (local.get $fso) (i32.const 0))) (i32.const 0x7fc0_0001))
         (then (unreachable)))
       (local.set $s (array.new_fixed $u8_arr 2 (i32.const 0x6f) (i32.const 0x6b)))
       (local.set $vr (struct.new $v1 (i32.const 1) (i32.const 42)))
@@ -472,8 +490,10 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (i32.or
         (i32.or (ref.eq (local.get $b) (local.get $bo))
                 (ref.eq (local.get $s) (call $str (local.get $s))))
-        (i32.or (ref.eq (local.get $vr) (call $var (local.get $vr)))
-                (ref.eq (local.get $f4) (call $fixed4 (local.get $f4))))))
+        (i32.or
+          (i32.or (ref.eq (local.get $vr) (call $var (local.get $vr)))
+                  (ref.eq (local.get $f4) (call $fixed4 (local.get $f4))))
+          (ref.eq (local.get $fs) (local.get $fso)))))
 
     (func (export "bad-char") (result i32)
       (call $chars (array.new_fixed $c_arr 1 (i32.const 0xd800))))
@@ -489,7 +509,8 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (export "chars" (func $l_chars))
       (export "str" (func $l_str))
       (export "var" (func $l_var))
-      (export "fixed4" (func $l_fixed4))))))
+      (export "fixed4" (func $l_fixed4))
+      (export "f32s" (func $l_f32s))))))
 
   (func (export "eq-bytes") (result s32) (canon lift (core func $mi "eq-bytes") gc))
   (func (export "eq-nested-pair") (result s32) (canon lift (core func $mi "eq-nested-pair") gc))
@@ -575,6 +596,7 @@ fn bench_cm_gc_zero_copy_ab() -> Result<()> {
   (core type $c_rec20 (struct {struct_fields}))
   (core type $c_rec20_params (struct (field (ref $c_rec20))))
   (core type $sig_bytes (func (param (ref $u8_arr)) (result (ref $u8_arr))))
+  (core type $sig_f32s (func (param (ref $f32_arr)) (result (ref $f32_arr))))
   (core type $sig_rec (func (param (ref $c_rec20_params)) (result (ref $c_rec20))))
   (core func $l_bytes (canon lower (func $echo_bytes) gc (core-type $sig_bytes)))
   (core func $l_rec (canon lower (func $echo_rec) gc (core-type $sig_rec)))

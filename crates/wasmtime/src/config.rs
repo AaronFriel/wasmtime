@@ -2918,13 +2918,6 @@ impl Config {
             tunables.inlining = Inlining::No;
         }
 
-        // Allows running the Slice G zero-copy experiment against `.wast` or
-        // external tests without modifying callers, while explicit `Config`
-        // overrides via `self.tunables.configure` below still take precedence.
-        if let Some(val) = std::env::var_os("Q_CM_GC_ZERO_COPY") {
-            tunables.cm_gc_zero_copy = val == "1" || val.eq_ignore_ascii_case("true");
-        }
-
         self.tunables.configure(&mut tunables);
 
         // Debuggers set watchpoints through linear memories' shadows.
