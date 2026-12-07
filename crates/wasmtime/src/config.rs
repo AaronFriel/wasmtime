@@ -1474,6 +1474,15 @@ impl Config {
         self
     }
 
+    /// Configures whether zero-copy GC pass-through is enabled for identical
+    /// validated immutable GC aggregates across component boundaries.
+    #[doc(hidden)]
+    #[cfg(feature = "component-model")]
+    pub fn wasm_component_model_gc_zero_copy(&mut self, enable: bool) -> &mut Self {
+        self.tunables.cm_gc_zero_copy = Some(enable);
+        self
+    }
+
     /// Configures whether the component model map type is enabled or not.
     ///
     /// This corresponds to the 🗺️ emoji in the component model specification
@@ -2907,6 +2916,13 @@ impl Config {
                 bail!("cannot enable compiler inlining when stack switching is enabled");
             }
             tunables.inlining = Inlining::No;
+        }
+
+        // Allows running the Slice G zero-copy experiment against `.wast` or
+        // external tests without modifying callers, while explicit `Config`
+        // overrides via `self.tunables.configure` below still take precedence.
+        if let Some(val) = std::env::var_os("Q_CM_GC_ZERO_COPY") {
+            tunables.cm_gc_zero_copy = val == "1" || val.eq_ignore_ascii_case("true");
         }
 
         self.tunables.configure(&mut tunables);

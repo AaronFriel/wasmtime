@@ -113,6 +113,10 @@ pub enum Waitable {
 /// component resource/waitable handle.
 #[cfg_attr(not(feature = "gc"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "gc"),
+    allow(dead_code, reason = "used by the gc feature")
+)]
 pub struct ComponentHandleRef {
     pub store_id: crate::store::StoreId,
     pub instance_id: Option<crate::component::store::StoreComponentInstanceId>,

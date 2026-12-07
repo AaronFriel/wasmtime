@@ -45,7 +45,10 @@ mod handle_table;
 mod libcalls;
 mod resources;
 
-#[cfg(feature = "gc")]
+#[cfg_attr(
+    not(feature = "gc"),
+    allow(unused_imports, reason = "used by the gc feature")
+)]
 pub use self::handle_table::ComponentHandleRef;
 pub use self::handle_table::{
     HandleCounter, HandleTable, HandleTableInsertion, RemovedResource,

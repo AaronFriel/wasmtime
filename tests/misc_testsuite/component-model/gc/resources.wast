@@ -472,3 +472,68 @@
     (canon lift (core func $mi2 "move-while-borrowed") gc))
 )
 (assert_trap (invoke "move-while-borrowed") "cannot remove owned resource while borrowed")
+
+;; 7. Linear caller -> GC owner compound `list<borrow<R>>` (`Destination::Array` rep pass-through).
+(component
+  (component $GcOwner
+    (core module $m
+      (type $rep_arr (array i32))
+      (func (export "dtor") (param i32))
+      (func (export "sum-borrows") (param $xs (ref $rep_arr)) (result i32)
+        (i32.add
+          (array.get $rep_arr (local.get $xs) (i32.const 0))
+          (array.get $rep_arr (local.get $xs) (i32.const 1))))
+    )
+    (core instance $mi (instantiate $m))
+    (type $r' (resource (rep i32) (dtor (core func $mi "dtor"))))
+    (export $r "r" (type $r'))
+    (core func $new (canon gc.resource.new $r))
+    (core module $impl
+      (import "" "new" (func $new (param i32) (result (ref extern))))
+      (func (export "make") (param i32) (result (ref extern)) (call $new (local.get 0)))
+    )
+    (core instance $ii (instantiate $impl (with "" (instance (export "new" (func $new))))))
+    (func (export "make") (param "v" s32) (result (own $r)) (canon lift (core func $ii "make") gc))
+    (func (export "sum-borrows") (param "xs" (list (borrow $r))) (result s32)
+      (canon lift (core func $mi "sum-borrows") gc))
+  )
+  (instance $go (instantiate $GcOwner))
+  (alias export $go "r" (type $gr))
+  (alias export $go "make" (func $go_make))
+  (alias export $go "sum-borrows" (func $go_sum))
+
+  (core module $mem_mod
+    (memory (export "m") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+  )
+  (core instance $mem (instantiate $mem_mod))
+  (core func $l_make (canon lower (func $go_make)))
+  (core func $l_sum (canon lower (func $go_sum) (memory (core memory $mem "m")) (realloc (core func $mem "realloc"))))
+  (core func $l_drop (canon resource.drop $gr))
+
+  (core module $lin_caller
+    (import "mem" "m" (memory 1))
+    (import "" "make" (func $make (param i32) (result i32)))
+    (import "" "sum" (func $sum (param i32 i32) (result i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (func (export "test") (result i32)
+      (local $h0 i32)
+      (local $h1 i32)
+      (local $res i32)
+      (local.set $h0 (call $make (i32.const 19)))
+      (local.set $h1 (call $make (i32.const 23)))
+      (i32.store (i32.const 64) (local.get $h0))
+      (i32.store offset=4 (i32.const 64) (local.get $h1))
+      (local.set $res (call $sum (i32.const 64) (i32.const 2)))
+      (call $drop (local.get $h0))
+      (call $drop (local.get $h1))
+      (local.get $res)))
+  (core instance $ci (instantiate $lin_caller
+    (with "mem" (instance (export "m" (memory $mem "m"))))
+    (with "" (instance
+      (export "make" (func $l_make))
+      (export "sum" (func $l_sum))
+      (export "drop" (func $l_drop))))))
+  (func (export "test") (result s32) (canon lift (core func $ci "test")))
+)
+(assert_return (invoke "test") (s32.const 42))

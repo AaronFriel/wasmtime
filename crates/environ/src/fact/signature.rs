@@ -280,7 +280,7 @@ impl ComponentTypesBuilder {
     ///
     /// Works one type at a time, so it cannot describe a GC-lowered
     /// reference; see `Options::lowering`.
-    fn flat_val_types(&self, opts: &Options, ty: &InterfaceType) -> Option<Vec<ValType>> {
+    pub(super) fn flat_val_types(&self, opts: &Options, ty: &InterfaceType) -> Option<Vec<ValType>> {
         match opts.lowering(ty, self) {
             Lowering::Scalars(flat) => Some(flat.iter().map(|ty| (*ty).into()).collect()),
 

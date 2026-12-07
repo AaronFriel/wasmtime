@@ -374,7 +374,10 @@ impl Instance {
     }
 
     /// Returns the live handle generation token for `(ty, index)`.
-    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "gc"),
+        allow(dead_code, reason = "used by the gc feature")
+    )]
     pub(crate) fn resource_handle_generation(
         self,
         store: &mut StoreOpaque,
