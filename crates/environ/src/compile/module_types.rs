@@ -9,6 +9,7 @@ use crate::{
 use std::{
     collections::{HashMap, hash_map::Entry},
     ops::Index,
+    vec::Vec,
 };
 use wasmparser::{UnpackedIndex, Validator, ValidatorId};
 
@@ -111,6 +112,96 @@ impl ModuleTypesBuilder {
         self.define_new_rec_group(validator_types, rec_group_id)
     }
 
+    fn intern_dep_type_index(
+        &mut self,
+        validator_types: wasmparser::types::TypesRef<'_>,
+        rec_group_id: wasmparser::types::RecGroupId,
+        idx: wasmparser::UnpackedIndex,
+    ) -> WasmResult<()> {
+        if let UnpackedIndex::Id(dep_id) = idx {
+            let dep_rg = validator_types.rec_group_id_of(dep_id);
+            if dep_rg != rec_group_id && !self.already_seen.contains_key(&dep_rg) {
+                self.intern_rec_group(validator_types, dep_rg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn intern_dep_val_type(
+        &mut self,
+        validator_types: wasmparser::types::TypesRef<'_>,
+        rec_group_id: wasmparser::types::RecGroupId,
+        val: wasmparser::ValType,
+    ) -> WasmResult<()> {
+        if let wasmparser::ValType::Ref(r) = val {
+            if let wasmparser::HeapType::Concrete(idx) = r.heap_type() {
+                self.intern_dep_type_index(validator_types, rec_group_id, idx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn intern_dep_storage_type(
+        &mut self,
+        validator_types: wasmparser::types::TypesRef<'_>,
+        rec_group_id: wasmparser::types::RecGroupId,
+        st: wasmparser::StorageType,
+    ) -> WasmResult<()> {
+        if let wasmparser::StorageType::Val(v) = st {
+            self.intern_dep_val_type(validator_types, rec_group_id, v)?;
+        }
+        Ok(())
+    }
+
+    fn intern_rec_group_deps(
+        &mut self,
+        validator_types: wasmparser::types::TypesRef<'_>,
+        rec_group_id: wasmparser::types::RecGroupId,
+    ) -> WasmResult<()> {
+        // Synthesized `#773` component core GC function types can reference
+        // nested synthesized rec groups before any TypeSection payload visits them.
+        let elem_ids: Vec<_> = validator_types.rec_group_elements(rec_group_id).collect();
+        for id in elem_ids {
+            let supertypes: Vec<_> = validator_types[id].supertype_idxs.to_vec();
+            for sup in supertypes {
+                self.intern_dep_type_index(validator_types, rec_group_id, sup.unpack())?;
+            }
+            enum DepBatch {
+                Vals(Vec<wasmparser::ValType>),
+                Storage(Vec<wasmparser::StorageType>),
+                Index(wasmparser::UnpackedIndex),
+            }
+            let batch = match &validator_types[id].composite_type.inner {
+                wasmparser::CompositeInnerType::Func(f) => {
+                    DepBatch::Vals(f.params().iter().chain(f.results().iter()).copied().collect())
+                }
+                wasmparser::CompositeInnerType::Struct(s) => {
+                    DepBatch::Storage(s.fields.iter().map(|f| f.element_type).collect())
+                }
+                wasmparser::CompositeInnerType::Array(a) => {
+                    DepBatch::Storage(std::vec![a.0.element_type])
+                }
+                wasmparser::CompositeInnerType::Cont(c) => DepBatch::Index(c.0.unpack()),
+            };
+            match batch {
+                DepBatch::Vals(vals) => {
+                    for v in vals {
+                        self.intern_dep_val_type(validator_types, rec_group_id, v)?;
+                    }
+                }
+                DepBatch::Storage(sts) => {
+                    for st in sts {
+                        self.intern_dep_storage_type(validator_types, rec_group_id, st)?;
+                    }
+                }
+                DepBatch::Index(idx) => {
+                    self.intern_dep_type_index(validator_types, rec_group_id, idx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Define a new recursion group that we haven't already interned.
     fn define_new_rec_group(
         &mut self,
@@ -118,6 +209,7 @@ impl ModuleTypesBuilder {
         rec_group_id: wasmparser::types::RecGroupId,
     ) -> WasmResult<ModuleInternedRecGroupIndex> {
         assert_eq!(validator_types.id(), self.validator_id);
+        self.intern_rec_group_deps(validator_types, rec_group_id)?;
 
         self.start_rec_group(
             validator_types,

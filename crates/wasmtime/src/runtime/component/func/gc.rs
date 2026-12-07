@@ -1050,7 +1050,6 @@ mod tests {
     use crate::component::{Component, Linker, Val};
     use crate::{AsContextMut, Config, Engine, Module, Store};
     use wasmtime_environ::component::MAX_FLAT_PARAMS;
-    use wasmtime_environ::{EngineOrModuleTypeIndex, WasmRefType};
 
     fn gc_test_engine() -> Result<Engine> {
         let mut cfg = Config::new();
@@ -1206,8 +1205,9 @@ mod tests {
               (export $outer "outer" (type $outer_def))
               (core module $m
                 (type $big_s (struct {core_fields}))
-                (type $outer_s (struct (field (ref null $big_s))))
-                (func (export "take-outer") (param (ref null $outer_s)))
+                (type $outer_s (struct (field (ref $big_s))))
+                (type $params_s (struct (field (ref $outer_s))))
+                (func (export "take-outer") (param (ref $params_s)))
               )
               (core instance $i (instantiate $m))
               (func (export "take-outer") (param "o" $outer)
@@ -1234,8 +1234,8 @@ mod tests {
             .unwrap_func()
             .params();
 
-        // Transitional boxed 1-field Outer { inner: BigRecord17 } must NOT be misdetected as $params overflow.
-        assert!(!is_gc_overflow_params(
+        // The `#773` `$params_s` wrapper around 1-field `Outer { inner: BigRecord17 }` MUST be overflow.
+        assert!(is_gc_overflow_params(
             types,
             &engine,
             &[outer_ty],
@@ -1243,32 +1243,21 @@ mod tests {
             MAX_FLAT_PARAMS
         ));
 
-        // Wrapping that same boxed $Outer in a #773 $params struct MUST be detected as overflow.
-        let WasmValType::Ref(outer_ref) = core_params[0] else {
+        // Passing the unwrapped `$outer_s` directly (1-level singleton struct) must NOT be misdetected as `$params`.
+        let WasmValType::Ref(params_ref) = core_params[0] else {
             panic!("expected struct ref param");
         };
-        let outer_struct_ty = struct_type_from_heap(&engine, &outer_ref.heap_type)?;
-        let params_struct = StructType::new(
-            &engine,
-            [FieldType::new(
-                Mutability::Const,
-                StorageType::ValType(crate::ValType::Ref(crate::RefType::new(
-                    false,
-                    crate::HeapType::ConcreteStruct(outer_struct_ty),
-                ))),
-            )],
-        )?;
-        let params_core_ty = WasmValType::Ref(WasmRefType {
-            nullable: false,
-            heap_type: WasmHeapType::ConcreteStruct(EngineOrModuleTypeIndex::Engine(
-                params_struct.registered_type().index(),
-            )),
-        });
-        assert!(is_gc_overflow_params(
+        let params_struct_ty = struct_type_from_heap(&engine, &params_ref.heap_type)?;
+        let WasmStorageType::Val(outer_core_ty) =
+            params_struct_ty.registered_type().unwrap_struct().fields[0].element_type
+        else {
+            panic!("expected val field0 on $params_s");
+        };
+        assert!(!is_gc_overflow_params(
             types,
             &engine,
             &[outer_ty],
-            &[params_core_ty],
+            &[outer_core_ty],
             MAX_FLAT_PARAMS
         ));
 

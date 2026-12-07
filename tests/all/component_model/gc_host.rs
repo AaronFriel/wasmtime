@@ -48,6 +48,39 @@ enum Color {
     Blue,
 }
 
+#[derive(ComponentType, Lift, Lower, Debug, PartialEq, Clone)]
+#[component(variant)]
+enum Shape {
+    #[component(name = "empty")]
+    Empty,
+    #[component(name = "circle")]
+    Circle(f32),
+    #[component(name = "label")]
+    Label(String),
+}
+
+#[derive(ComponentType, Lift, Lower, Debug, PartialEq, Clone)]
+#[component(record)]
+struct Big17 {
+    f0: u32,
+    f1: u32,
+    f2: u32,
+    f3: u32,
+    f4: u32,
+    f5: u32,
+    f6: u32,
+    f7: u32,
+    f8: u32,
+    f9: u32,
+    f10: u32,
+    f11: u32,
+    f12: u32,
+    f13: u32,
+    f14: u32,
+    f15: u32,
+    f16: u16,
+}
+
 #[test]
 fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Result<()> {
     let component_wat = r#"
@@ -62,21 +95,15 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
   (export $outer "outer" (type $outer_def))
 
   (core module $m
-    (type $bytes (array (mut i8)))
-    (type $utf16 (array (mut i16)))
-    (type $point_s (struct (field (mut f32)) (field (mut f32))))
-    (type $outer_s (struct (field (mut i8)) (field (mut (ref null $point_s))) (field (mut (ref null $bytes)))))
-    (type $outer_list (array (mut (ref null $outer_s))))
-
-    (type $scalars_s
-      (struct
-        (field i8) (field i8) (field i16) (field i16)
-        (field i32) (field i32) (field i64) (field i64)
-        (field f32) (field f64) (field i8) (field i32)))
+    (type $bytes (array i8))
+    (type $utf16 (array i16))
+    (type $point_s (struct (field f32) (field f32)))
+    (type $outer_s (struct (field i8) (field (ref $point_s)) (field (ref $bytes))))
+    (type $outer_list (array (ref $outer_s)))
 
     (func (export "scalars")
       (param i32 i32 i32 i32 i32 i32 i64 i64 f32 f64 i32 i32)
-      (result (ref null $scalars_s))
+      (result i32 i32 i32 i32 i32 i32 i64 i64 f32 f64 i32 i32)
       local.get 0
       local.get 1
       local.get 2
@@ -88,42 +115,41 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
       local.get 8
       local.get 9
       local.get 10
-      local.get 11
-      struct.new $scalars_s)
+      local.get 11)
 
     (func (export "bad-char") (result i32)
       i32.const 0xD800)
 
-    (type $tup_s (struct (field i8) (field (mut i64)) (field f64)))
-    (func (export "tuple-roundtrip") (param (ref null $tup_s)) (result (ref null $tup_s))
+    (func (export "tuple-roundtrip") (param i32 i64 f64) (result i32 i64 f64)
+      local.get 0
+      local.get 1
+      local.get 2)
+
+    (func (export "outer-roundtrip")
+      (param i32 f32 f32 (ref $bytes))
+      (result i32 f32 f32 (ref $bytes))
+      local.get 0
+      local.get 1
+      local.get 2
+      local.get 3)
+
+    (func (export "bytes-roundtrip") (param (ref $bytes)) (result (ref $bytes))
       local.get 0)
 
-    (func (export "tuple-null") (result (ref null $tup_s))
-      ref.null $tup_s)
-
-    (func (export "outer-roundtrip") (param (ref null $outer_s)) (result (ref null $outer_s))
+    (func (export "outer-list-roundtrip") (param (ref $outer_list)) (result (ref $outer_list))
       local.get 0)
 
-    (func (export "bytes-roundtrip") (param (ref null $bytes)) (result (ref null $bytes))
+    (func (export "str-utf8") (param (ref $bytes)) (result (ref $bytes))
       local.get 0)
 
-    (func (export "bytes-null") (result (ref null $bytes))
-      ref.null $bytes)
-
-    (func (export "outer-list-roundtrip") (param (ref null $outer_list)) (result (ref null $outer_list))
-      local.get 0)
-
-    (func (export "str-utf8") (param (ref null $bytes)) (result (ref null $bytes))
-      local.get 0)
-
-    (func (export "bad-utf8") (result (ref null $bytes))
+    (func (export "bad-utf8") (result (ref $bytes))
       i32.const 0xff
       array.new_fixed $bytes 1)
 
-    (func (export "str-utf16") (param (ref null $utf16)) (result (ref null $utf16))
+    (func (export "str-utf16") (param (ref $utf16)) (result (ref $utf16))
       local.get 0)
 
-    (func (export "str-compact") (param (ref null $bytes)) (result (ref null $bytes))
+    (func (export "str-compact") (param (ref array)) (result (ref array))
       local.get 0)
 
     (func (export "color-roundtrip") (param i32) (result i32)
@@ -156,17 +182,11 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
     (result (tuple u8 u64 f64))
     (canon lift (core func $i "tuple-roundtrip") gc))
 
-  (func (export "tuple-null") (result (tuple u8 u64 f64))
-    (canon lift (core func $i "tuple-null") gc))
-
   (func (export "outer-roundtrip") (param "o" $outer) (result $outer)
     (canon lift (core func $i "outer-roundtrip") gc))
 
   (func (export "bytes-roundtrip") (param "b" (list u8)) (result (list u8))
     (canon lift (core func $i "bytes-roundtrip") gc))
-
-  (func (export "bytes-null") (result (list u8))
-    (canon lift (core func $i "bytes-null") gc))
 
   (func (export "outer-list-roundtrip") (param "l" (list $outer)) (result (list $outer))
     (canon lift (core func $i "outer-list-roundtrip") gc))
@@ -200,7 +220,7 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
     let mut store = Store::new(&engine, ());
     let instance = linker.instantiate(&mut store, &component)?;
 
-    // Multi-scalar params + boxed tuple result via Val + TypedFunc.
+    // Multi-scalar params + flattened 12-tuple result via Val.
     let scalars_fn = instance.get_func(&mut store, "scalars").unwrap();
     let scalar_vals = [
         Val::U8(0xFE),
@@ -223,14 +243,18 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
     let echo_u32 = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "echo-u32")?;
     assert_eq!(echo_u32.call(&mut store, (123_456,))?.0, 123_456);
 
-    // Tuple roundtrip via Val.
+    // Flattened tuple roundtrip via Val.
     let tup_fn = instance.get_func(&mut store, "tuple-roundtrip").unwrap();
-    let tup_val = Val::Tuple(vec![Val::U8(0xFE), Val::U64(0x0123_4567_89AB_CDEF), Val::Float64(3.25)]);
+    let tup_val = Val::Tuple(vec![
+        Val::U8(0xFE),
+        Val::U64(0x0123_4567_89AB_CDEF),
+        Val::Float64(3.25),
+    ]);
     let mut tup_out = [Val::Bool(false)];
     tup_fn.call(&mut store, std::slice::from_ref(&tup_val), &mut tup_out)?;
     assert_eq!(tup_out[0], tup_val);
 
-    // Nested record roundtrip via Val and TypedFunc.
+    // Nested record roundtrip via Val and TypedFunc (flattened on top-level ABI).
     let outer_fn = instance.get_func(&mut store, "outer-roundtrip").unwrap();
     let outer_val = Val::Record(vec![
         ("flag".to_string(), Val::Bool(true)),
@@ -253,7 +277,10 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
         point: Point { x: 9.0, y: 12.5 },
         note: "zero linear memory".to_string(),
     };
-    assert_eq!(outer_typed.call(&mut store, (expected_outer.clone(),))?.0, expected_outer);
+    assert_eq!(
+        outer_typed.call(&mut store, (expected_outer.clone(),))?.0,
+        expected_outer
+    );
 
     // List<u8> empty + populated.
     let bytes_fn = instance.get_func(&mut store, "bytes-roundtrip").unwrap();
@@ -264,18 +291,19 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
         assert_eq!(out[0], list_val);
     }
 
-    // List<record> roundtrip via Val.
+    // List<record> roundtrip via Val (nested records boxed inside GC struct refs).
     let list_rec_fn = instance.get_func(&mut store, "outer-list-roundtrip").unwrap();
     let list_rec = Val::List(vec![outer_val.clone(), outer_val]);
     list_rec_fn.call(&mut store, std::slice::from_ref(&list_rec), &mut out)?;
     assert_eq!(out[0], list_rec);
 
-    // Strings: utf8, utf16, compact-utf16 (Latin1 incl. >0x7F).
+    // Strings: utf8, utf16, compact-utf16 (`(ref array)` covering both Latin1 `(array i8)` and UTF-16 `(array i16)`).
     for (export, s) in [
         ("str-utf8", "hello 🦀 world"),
         ("str-utf16", "hello utf16 🚀"),
         ("str-compact", "latin1-ascii-only"),
         ("str-compact", "latin1 café"),
+        ("str-compact", "non-latin1 Ω🦀"),
     ] {
         let f = instance.get_func(&mut store, export).unwrap();
         let v = Val::String(s.to_string());
@@ -296,23 +324,8 @@ fn host_val_roundtrip_scalars_tuples_records_lists_strings_flags_enum() -> Resul
     perms_fn.call(&mut store, std::slice::from_ref(&perms_val), &mut out)?;
     assert_eq!(out[0], perms_val);
 
-    // Non-Latin1 compact-utf16 error check on a fresh instance (lowering errors
-    // after entering the instance clear may_enter).
-    let compact_err_inst = linker.instantiate(&mut store, &component)?;
-    let str_compact = compact_err_inst.get_func(&mut store, "str-compact").unwrap();
-    assert!(
-        str_compact
-            .call(
-                &mut store,
-                &[Val::String("non-latin1 Ω🦀".to_string())],
-                &mut out,
-            )
-            .is_err(),
-        "non-latin1 string must not silently truncate into transitional `(array i8)`"
-    );
-
     // Invalid guest return values trap cleanly (fresh instance per trap because a trap clears may_enter).
-    for trap_export in ["bad-char", "tuple-null", "bytes-null", "bad-utf8", "bad-color"] {
+    for trap_export in ["bad-char", "bad-utf8", "bad-color"] {
         let trap_inst = linker.instantiate(&mut store, &component)?;
         let trap_fn = trap_inst.get_func(&mut store, trap_export).unwrap();
         assert!(
@@ -332,15 +345,13 @@ async fn host_val_async_and_linker_func_new_async() -> Result<()> {
   (import "point" (type $point (eq $point_def)))
   (import "transform" (func $host_transform (param "p" $point) (result $point)))
 
-  (core type $point_s (struct (field (mut f32)) (field (mut f32))))
-  (core type $sig (func (param (ref null $point_s)) (result (ref null $point_s))))
-  (core func $lower_transform (canon lower (func $host_transform) gc (core-type $sig)))
+  (core func $lower_transform (canon lower (func $host_transform) gc))
 
   (core module $m
-    (type $point_s (struct (field (mut f32)) (field (mut f32))))
-    (import "" "transform" (func $t (param (ref null $point_s)) (result (ref null $point_s))))
-    (func (export "run") (param (ref null $point_s)) (result (ref null $point_s))
+    (import "" "transform" (func $t (param f32 f32) (result f32 f32)))
+    (func (export "run") (param f32 f32) (result f32 f32)
       local.get 0
+      local.get 1
       call $t)
   )
   (core instance $i (instantiate $m (with "" (instance (export "transform" (func $lower_transform))))))
@@ -390,7 +401,9 @@ async fn host_val_async_and_linker_func_new_async() -> Result<()> {
 
     // Also test TypedFunc::call_async.
     let typed = run.typed::<(Point,), (Point,)>(&store)?;
-    let out = typed.call_async(&mut store, (Point { x: 2.0, y: 4.0 },)).await?;
+    let out = typed
+        .call_async(&mut store, (Point { x: 2.0, y: 4.0 },))
+        .await?;
     assert_eq!(out.0, Point { x: 12.0, y: 8.0 });
 
     Ok(())
@@ -405,29 +418,25 @@ fn host_typed_and_linker_fast_bytes_and_gc_during_call() -> Result<()> {
   (import "roundtrip-packet" (func $host_pkt (param "p" $packet) (result $packet)))
   (import "roundtrip-bytes" (func $host_bytes (param "b" (list u8)) (result (list u8))))
 
-  (core type $bytes (array (mut i8)))
-  (core type $pkt_s (struct (field (mut i32)) (field (mut (ref null $bytes))) (field (mut (ref null $bytes)))))
-  (core type $pkt_sig (func (param (ref null $pkt_s)) (result (ref null $pkt_s))))
-  (core type $bytes_sig (func (param (ref null $bytes)) (result (ref null $bytes))))
-
-  (core func $lower_pkt (canon lower (func $host_pkt) gc (core-type $pkt_sig)))
-  (core func $lower_bytes (canon lower (func $host_bytes) gc (core-type $bytes_sig)))
+  (core func $lower_pkt (canon lower (func $host_pkt) gc))
+  (core func $lower_bytes (canon lower (func $host_bytes) gc))
 
   (core module $m
-    (type $bytes (array (mut i8)))
-    (type $pkt_s (struct (field (mut i32)) (field (mut (ref null $bytes))) (field (mut (ref null $bytes)))))
-    (import "" "roundtrip-packet" (func $hp (param (ref null $pkt_s)) (result (ref null $pkt_s))))
-    (import "" "roundtrip-bytes" (func $hb (param (ref null $bytes)) (result (ref null $bytes))))
+    (type $bytes (array i8))
+    (import "" "roundtrip-packet" (func $hp (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))))
+    (import "" "roundtrip-bytes" (func $hb (param (ref $bytes)) (result (ref $bytes))))
 
-    (func (export "echo-pkt") (param (ref null $pkt_s)) (result (ref null $pkt_s))
+    (func (export "echo-pkt") (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))
       local.get 0
+      local.get 1
+      local.get 2
       call $hp)
 
-    (func (export "echo-bytes") (param (ref null $bytes)) (result (ref null $bytes))
+    (func (export "echo-bytes") (param (ref $bytes)) (result (ref $bytes))
       local.get 0
       call $hb)
 
-    (func (export "echo-bytes-direct") (param (ref null $bytes)) (result (ref null $bytes))
+    (func (export "echo-bytes-direct") (param (ref $bytes)) (result (ref $bytes))
       local.get 0)
   )
   (core instance $i
@@ -498,6 +507,189 @@ fn host_typed_and_linker_fast_bytes_and_gc_during_call() -> Result<()> {
 }
 
 #[test]
+fn host_773_overflow_17_and_variants_options_results() -> Result<()> {
+    let fields17: String = (0..16)
+        .map(|i| format!("(field \"f{i}\" u32)"))
+        .chain(std::iter::once("(field \"f16\" u16)".to_string()))
+        .collect();
+    let core_fields17 = format!("{}(field i16)", "(field i32)".repeat(16));
+    let component_wat = format!(
+        r#"
+(component
+  (type $big17_def (record {fields17}))
+  (import "big17" (type $big17 (eq $big17_def)))
+  (type $shape_def (variant (case "empty") (case "circle" f32) (case "label" string)))
+  (import "shape" (type $shape (eq $shape_def)))
+  (import "host-big17" (func $host_big17 (param "a" $big17) (param "extra" u32) (result $big17)))
+  (import "host-shape" (func $host_shape (param "s" $shape) (result $shape)))
+
+  (core func $lower_big17 (canon lower (func $host_big17) gc))
+  (core func $lower_shape (canon lower (func $host_shape) gc))
+
+  (core module $m
+    (type $bytes (array i8))
+    (type $s17 (struct {core_fields17}))
+    (type $params2 (struct (field (ref $s17)) (field i32)))
+    (rec
+      (type $base (sub (struct (field i8))))
+      (type $c0 (sub final $base (struct (field i8))))
+      (type $c1 (sub final $base (struct (field i8) (field f32))))
+      (type $c2 (sub final $base (struct (field i8) (field (ref $bytes)))))
+    )
+    (rec
+      (type $opt_base (sub (struct (field i8))))
+      (type $opt0 (sub final $opt_base (struct (field i8))))
+      (type $opt1 (sub final $opt_base (struct (field i8) (field (ref $bytes)))))
+    )
+    (rec
+      (type $res_base (sub (struct (field i8))))
+      (type $res0 (sub final $res_base (struct (field i8) (field i32))))
+      (type $res1 (sub final $res_base (struct (field i8) (field (ref $bytes)))))
+    )
+
+    (import "" "host-big17" (func $hb (param (ref $params2)) (result (ref $s17))))
+    (import "" "host-shape" (func $hs (param (ref $base)) (result (ref $base))))
+
+    (func (export "echo-big17") (param (ref $params2)) (result (ref $s17))
+      local.get 0
+      call $hb)
+
+    (func (export "echo-shape") (param (ref $base)) (result (ref $base))
+      local.get 0
+      call $hs)
+
+    (func (export "opt-str") (param (ref $opt_base)) (result (ref $opt_base))
+      local.get 0)
+
+    (func (export "res-u32") (param (ref $res_base)) (result (ref $res_base))
+      local.get 0)
+
+    (func (export "forged-base") (result (ref $base))
+      i32.const 0
+      struct.new $base)
+  )
+  (core instance $i
+    (instantiate $m
+      (with "" (instance
+        (export "host-big17" (func $lower_big17))
+        (export "host-shape" (func $lower_shape))))))
+
+  (func (export "echo-big17") (param "a" $big17) (param "extra" u32) (result $big17)
+    (canon lift (core func $i "echo-big17") gc))
+  (func (export "echo-shape") (param "s" $shape) (result $shape)
+    (canon lift (core func $i "echo-shape") gc))
+  (func (export "opt-str") (param "o" (option string)) (result (option string))
+    (canon lift (core func $i "opt-str") gc))
+  (func (export "res-u32") (param "r" (result u32 (error string))) (result (result u32 (error string)))
+    (canon lift (core func $i "res-u32") gc))
+  (func (export "forged-base") (result $shape)
+    (canon lift (core func $i "forged-base") gc))
+)
+"#
+    );
+
+    let engine = gc_engine()?;
+    let component = Component::new(&engine, &component_wat)?;
+    let mut linker = Linker::new(&engine);
+    linker.root().func_wrap(
+        "host-big17",
+        |_store, (mut b, extra): (Big17, u32)| -> Result<(Big17,)> {
+            b.f0 = b.f0.wrapping_add(extra);
+            b.f16 = b.f16.wrapping_add(1);
+            Ok((b,))
+        },
+    )?;
+    linker.root().func_wrap(
+        "host-shape",
+        |_store, (s,): (Shape,)| -> Result<(Shape,)> {
+            Ok((match s {
+                Shape::Empty => Shape::Circle(1.0),
+                Shape::Circle(r) => Shape::Circle(r * 2.0),
+                Shape::Label(mut lbl) => {
+                    lbl.push_str("!");
+                    Shape::Label(lbl)
+                }
+            },))
+        },
+    )?;
+
+    let mut store = Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &component)?;
+
+    // >16 param + result overflow via TypedFunc & Val.
+    let big17_typed =
+        instance.get_typed_func::<(Big17, u32), (Big17,)>(&mut store, "echo-big17")?;
+    let input_big = Big17 {
+        f0: 10,
+        f1: 1,
+        f2: 2,
+        f3: 3,
+        f4: 4,
+        f5: 5,
+        f6: 6,
+        f7: 7,
+        f8: 8,
+        f9: 9,
+        f10: 10,
+        f11: 11,
+        f12: 12,
+        f13: 13,
+        f14: 14,
+        f15: 15,
+        f16: 99,
+    };
+    let (out_big,) = big17_typed.call(&mut store, (input_big.clone(), 5))?;
+    assert_eq!(out_big.f0, 15);
+    assert_eq!(out_big.f16, 100);
+
+    // Payload-bearing variant via TypedFunc + Val.
+    let shape_typed = instance.get_typed_func::<(Shape,), (Shape,)>(&mut store, "echo-shape")?;
+    assert_eq!(shape_typed.call(&mut store, (Shape::Empty,))?.0, Shape::Circle(1.0));
+    assert_eq!(shape_typed.call(&mut store, (Shape::Circle(2.5),))?.0, Shape::Circle(5.0));
+    assert_eq!(
+        shape_typed
+            .call(&mut store, (Shape::Label("hi".to_string()),))?
+            .0,
+        Shape::Label("hi!".to_string())
+    );
+
+    // Option<String> & Result<u32, String> via TypedFunc and Val.
+    let opt_typed =
+        instance.get_typed_func::<(Option<String>,), (Option<String>,)>(&mut store, "opt-str")?;
+    assert_eq!(opt_typed.call(&mut store, (None,))?.0, None);
+    assert_eq!(
+        opt_typed
+            .call(&mut store, (Some("ok".to_string()),))?
+            .0
+            .as_deref(),
+        Some("ok")
+    );
+
+    let res_typed = instance
+        .get_typed_func::<(std::result::Result<u32, String>,), (std::result::Result<u32, String>,)>(
+            &mut store,
+            "res-u32",
+        )?;
+    assert_eq!(res_typed.call(&mut store, (Ok(7),))?.0, Ok(7));
+    assert_eq!(
+        res_typed.call(&mut store, (Err("boom".to_string()),))?.0,
+        Err("boom".to_string())
+    );
+
+    // End-to-end forged base struct returned from core Wasm must fail ref.test in both Val and TypedFunc.
+    let forged_inst_1 = linker.instantiate(&mut store, &component)?;
+    let forged_val = forged_inst_1.get_func(&mut store, "forged-base").unwrap();
+    let mut out = [Val::Bool(false)];
+    assert!(forged_val.call(&mut store, &[], &mut out).is_err());
+
+    let forged_inst_2 = linker.instantiate(&mut store, &component)?;
+    let forged_typed = forged_inst_2.get_typed_func::<(), (Shape,)>(&mut store, "forged-base")?;
+    assert!(forged_typed.call(&mut store, ()).is_err());
+
+    Ok(())
+}
+
+#[test]
 fn host_gc_resource_limiter_oom() -> Result<()> {
     struct LimiterState {
         limits: StoreLimits,
@@ -506,8 +698,8 @@ fn host_gc_resource_limiter_oom() -> Result<()> {
     let component_wat = r#"
 (component
   (core module $m
-    (type $bytes (array (mut i8)))
-    (func (export "echo-bytes") (param (ref null $bytes)) (result (ref null $bytes))
+    (type $bytes (array i8))
+    (func (export "echo-bytes") (param (ref $bytes)) (result (ref $bytes))
       local.get 0)
   )
   (core instance $i (instantiate $m))
