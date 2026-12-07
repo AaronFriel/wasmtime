@@ -4518,9 +4518,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
         match dst {
             Destination::Memory(mem) => self.i32_store(mem),
             Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
-            }
+            // Compound GC destination (`record`/`tuple`/`variant`/`list<borrow<R>>`):
+            // leave the transferred `i32` rep on the operand stack for the enclosing
+            // `struct.new` / `array.set`.
+            Destination::Struct(_) | Destination::Array(_) => {}
+            Destination::GcRef(_) => todo!("CM+GC"),
         }
     }
 
@@ -5651,6 +5653,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
             let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
             if self.gc_array_is_immutable_match(src_ref_ty, dst_ref_ty) {
                 let (src_arr_local, _) = self.extract_gc_array_src(src);
+                let (_, _, _, _, src_field) = self.gc_array_type_details(src_ref_ty);
+                self.instruction(LocalGet(src_arr_local.idx));
+                self.instruction(ArrayLen);
+                let len_local = self.local_set_new_tmp(ValType::I32);
+                self.check_gc_list_byte_len(len_local.idx, &src_field.element_type);
+                self.free_temp_local(len_local);
                 self.instruction(LocalGet(src_arr_local.idx));
                 if src_ref_ty.nullable {
                     self.instruction(RefAsNonNull);
