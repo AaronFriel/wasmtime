@@ -24,6 +24,7 @@ use crate::component::{
     InterfaceType, RuntimeComponentInstanceIndex, StringEncoding, Transcode, TypeFuncIndex,
     TypeResourceTableIndex, UnsafeIntrinsic,
 };
+use crate::error::Result;
 use crate::fact::transcode::Transcoder;
 use crate::prelude::*;
 use crate::{
@@ -84,8 +85,8 @@ pub struct Module<'a> {
     /// Intern'd transcoders and what index they were assigned.
     imported_transcoders: HashMap<Transcoder, FuncIndex>,
 
-    /// Intern'd GC array copy builtins indexed by destination module type.
-    imported_gc_array_copies: HashMap<ModuleInternedTypeIndex, FuncIndex>,
+    /// Intern'd GC array copy builtins indexed by `(src_ty, dst_module_ty)`.
+    imported_gc_array_copies: HashMap<(u32, ModuleInternedTypeIndex), FuncIndex>,
 
     /// Intern'd GC-to-GC string transcode builtins indexed by destination ref type.
     imported_gc_string_from_gc: HashMap<RefType, FuncIndex>,
@@ -342,7 +343,7 @@ impl<'a> Module<'a> {
     /// The `name` provided is the export name of the adapter from the final
     /// module, and `adapter` indexes into this module's component for all the
     /// metadata necessary for compilation.
-    pub fn adapt(&mut self, name: &str, adapter: AdapterId) {
+    pub fn adapt(&mut self, name: &str, adapter: AdapterId) -> Result<()> {
         let thread_transparent = self.component.transparent_adapters.contains(adapter);
         let adapter = &self.component.adapters[adapter];
 
@@ -382,11 +383,12 @@ impl<'a> Module<'a> {
                 callee,
                 thread_transparent,
             },
-        );
+        )?;
 
         while let Some((result, helper)) = self.helper_worklist.pop() {
-            trampoline::compile_helper(self, result, helper);
+            trampoline::compile_helper(self, result, helper)?;
         }
+        Ok(())
     }
 
     fn import_options(&mut self, ty: TypeFuncIndex, options: &AdapterOptionsDfg) -> AdapterOptions {
@@ -555,24 +557,24 @@ impl<'a> Module<'a> {
 
     fn import_gc_array_copy(
         &mut self,
-        scratch_ty: u32,
+        src_ty: u32,
         dst_ty: u32,
         dst_module_ty: ModuleInternedTypeIndex,
     ) -> FuncIndex {
         *self
             .imported_gc_array_copies
-            .entry(dst_module_ty)
+            .entry((src_ty, dst_module_ty))
             .or_insert_with(|| {
                 let param = ValType::Ref(wasm_encoder::RefType {
                     nullable: false,
-                    heap_type: wasm_encoder::HeapType::Concrete(scratch_ty),
+                    heap_type: wasm_encoder::HeapType::Concrete(src_ty),
                 });
                 let result = ValType::Ref(wasm_encoder::RefType {
                     nullable: false,
                     heap_type: wasm_encoder::HeapType::Concrete(dst_ty),
                 });
                 let func_ty = self.core_types.function(&[param], &[result]);
-                let name = format!("array-copy-{}", dst_module_ty.as_u32());
+                let name = format!("array-copy-{src_ty}-{}", dst_module_ty.as_u32());
                 self.core_imports.import("gc", &name, EntityType::Function(func_ty));
                 self.imports.push(Import::GcArrayCopy {
                     dst_ty: dst_module_ty,

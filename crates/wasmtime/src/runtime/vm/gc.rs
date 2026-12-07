@@ -413,6 +413,21 @@ impl GcStore {
         self.gc_heap.get_mut().gc_object_data_mut(gc_ref)
     }
 
+    /// Copy `len` raw payload bytes from `src` at `src_offset` to `dst` at
+    /// `dst_offset` within this GC heap via a single `copy_within`.
+    pub fn copy_object_bytes(
+        &mut self,
+        src: &VMGcRef,
+        src_offset: u32,
+        dst: &VMGcRef,
+        dst_offset: u32,
+        len: u32,
+    ) -> Result<()> {
+        self.gc_heap
+            .get_mut()
+            .copy_object_bytes(src, src_offset, dst, dst_offset, len)
+    }
+
     /// Allocate an uninitialized array with the given type index.
     ///
     /// This does NOT check that the index is currently allocated in the types

@@ -575,6 +575,48 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
         };
         Ok(data.into())
     }
+
+    /// Copy `len` raw payload bytes from `src` at `src_offset` to `dst` at
+    /// `dst_offset` within this GC heap via a single `copy_within` (`memmove`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either object or byte range is out of bounds or if
+    /// either `VMGcRef` is an `i31ref`.
+    fn copy_object_bytes(
+        &mut self,
+        src: &VMGcRef,
+        src_offset: u32,
+        dst: &VMGcRef,
+        dst_offset: u32,
+        len: u32,
+    ) -> Result<()> {
+        let src_range = self.object_range(src)?;
+        let dst_range = self.object_range(dst)?;
+        let len = usize::try_from(len)?;
+        let src_start = match src_range.start.checked_add(usize::try_from(src_offset)?) {
+            Some(s) => s,
+            None => bail_bug!("gc object copy source offset overflow"),
+        };
+        let src_end = match src_start.checked_add(len) {
+            Some(e) if e <= src_range.end => e,
+            _ => bail_bug!("gc object copy source out of bounds"),
+        };
+        let dst_start = match dst_range.start.checked_add(usize::try_from(dst_offset)?) {
+            Some(s) => s,
+            None => bail_bug!("gc object copy destination offset overflow"),
+        };
+        let dst_end = match dst_start.checked_add(len) {
+            Some(e) if e <= dst_range.end => e,
+            _ => bail_bug!("gc object copy destination out of bounds"),
+        };
+        let heap = self.heap_slice_mut();
+        if src_end > heap.len() || dst_end > heap.len() {
+            bail_bug!("gc object out of bounds");
+        }
+        heap.copy_within(src_start..src_end, dst_start);
+        Ok(())
+    }
 }
 
 /// A list of GC roots.
