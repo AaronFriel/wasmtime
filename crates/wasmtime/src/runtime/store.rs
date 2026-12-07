@@ -1720,6 +1720,13 @@ impl StoreOpaque {
         (&mut self.store_data, &self.modules)
     }
 
+    #[cfg(feature = "component-model")]
+    pub(crate) fn optional_gc_store_and_store_data_mut(
+        &mut self,
+    ) -> (Option<&GcStore>, &mut StoreData) {
+        (self.gc_store.as_ref(), &mut self.store_data)
+    }
+
     /// Borrows the `VMStoreContext` and the store's data at the same time.
     ///
     /// These are disjoint fields, so JIT-visible state can be reached alongside

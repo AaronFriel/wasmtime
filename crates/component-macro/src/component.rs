@@ -458,6 +458,8 @@ impl Expander for LiftExpander {
 
         let mut lifts = TokenStream::new();
         let mut loads = TokenStream::new();
+        let mut gc_flat_lifts = TokenStream::new();
+        let mut gc_storage_lifts = TokenStream::new();
 
         for (i, syn::Field { ident, ty, .. }) in fields.iter().enumerate() {
             let field_ty = quote!(ty.fields[#i].ty);
@@ -475,10 +477,23 @@ impl Expander for LiftExpander {
                     [..<#ty as #wt::component::ComponentType>::SIZE32]
             )?,),
             );
+
+            gc_flat_lifts.extend(
+                quote!(#ident: <#ty as #wt::component::Lift>::gc_lift_flat(
+                    cx, #field_ty, core_tys, src, false
+                )?,),
+            );
+
+            gc_storage_lifts.extend(
+                quote!(#ident: <#ty as #wt::component::Lift>::gc_lift_storage(
+                    cx, #field_ty, gc_fields.next().unwrap()
+                )?,),
+            );
         }
 
         let generics = add_trait_bounds(generics, parse_quote!(#wt::component::Lift));
         let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+        let field_count = fields.len();
 
         let extract_ty = quote! {
             let ty = match ty {
@@ -518,6 +533,39 @@ impl Expander for LiftExpander {
                         #loads
                     })
                 }
+
+                fn gc_lift_flat(
+                    cx: &mut #internal::LiftContext<'_>,
+                    ty: #internal::InterfaceType,
+                    core_tys: &mut core::slice::Iter<'_, #internal::WasmValType>,
+                    src: &mut core::slice::Iter<'_, #wt::ValRaw>,
+                    boxed_products: bool,
+                ) -> #wt::Result<Self> {
+                    if boxed_products {
+                        let core_ty = #internal::gc_next_core_ty(core_tys)?;
+                        let Some(raw) = src.next().copied() else {
+                            #wt::bail!("missing ValRaw during GC record lift");
+                        };
+                        let storage = #internal::GcLiftStorage::from_flat_raw(core_ty, raw)?;
+                        return Self::gc_lift_storage(cx, ty, storage);
+                    }
+                    #extract_ty
+                    Ok(Self {
+                        #gc_flat_lifts
+                    })
+                }
+
+                fn gc_lift_storage(
+                    cx: &mut #internal::LiftContext<'_>,
+                    ty: #internal::InterfaceType,
+                    storage: #internal::GcLiftStorage,
+                ) -> #wt::Result<Self> {
+                    let mut gc_fields = storage.read_struct_fields(cx, #field_count)?.into_iter();
+                    #extract_ty
+                    Ok(Self {
+                        #gc_storage_lifts
+                    })
+                }
             }
         };
 
@@ -536,14 +584,15 @@ impl Expander for LiftExpander {
 
         let mut lifts = TokenStream::new();
         let mut loads = TokenStream::new();
+        let mut gc_lifts = TokenStream::new();
 
-        for (index, VariantCase { ident, ty, .. }) in cases.iter().enumerate() {
-            let index_u32 = u32::try_from(index).unwrap();
+        for (i, VariantCase { ident, ty, .. }) in cases.iter().enumerate() {
+            let index_u32 = u32::try_from(i).unwrap();
 
-            let index_quoted = quote(discriminant_size, index);
+            let index_quoted = quote(discriminant_size, i);
 
             if let Some(ty) = ty {
-                let payload_ty = quote!(ty.cases[#index].unwrap_or_else(#internal::bad_type_info));
+                let payload_ty = quote!(ty.cases[#i].unwrap_or_else(#internal::bad_type_info));
                 lifts.extend(
                     quote!(#index_u32 => Self::#ident(<#ty as #wt::component::Lift>::linear_lift_from_flat(
                         cx, #payload_ty, unsafe { &src.payload.#ident }
@@ -555,10 +604,21 @@ impl Expander for LiftExpander {
                         cx, #payload_ty, &payload[..<#ty as #wt::component::ComponentType>::SIZE32]
                     )?),),
                 );
+
+                gc_lifts.extend(quote!(#index_u32 => {
+                    let Some(payload) = payload else {
+                        #wt::bail!("missing payload for variant case `{}`", stringify!(#ident));
+                    };
+                    Self::#ident(<#ty as #wt::component::Lift>::gc_lift_storage(
+                        cx, #payload_ty, payload
+                    )?)
+                }));
             } else {
                 lifts.extend(quote!(#index_u32 => Self::#ident,));
 
                 loads.extend(quote!(#index_quoted => Self::#ident,));
+
+                gc_lifts.extend(quote!(#index_u32 => Self::#ident,));
             }
         }
 
@@ -607,6 +667,19 @@ impl Expander for LiftExpander {
                     #extract_ty
                     Ok(match discrim {
                         #loads
+                        discrim => #wt::bail!("unexpected discriminant: {}", discrim),
+                    })
+                }
+
+                fn gc_lift_storage(
+                    cx: &mut #internal::LiftContext<'_>,
+                    ty: #internal::InterfaceType,
+                    storage: #internal::GcLiftStorage,
+                ) -> #wt::Result<Self> {
+                    let (discrim, payload) = storage.read_variant(cx)?;
+                    #extract_ty
+                    Ok(match discrim {
+                        #gc_lifts
                         discrim => #wt::bail!("unexpected discriminant: {}", discrim),
                     })
                 }
@@ -679,6 +752,21 @@ impl Expander for LiftExpander {
                         #internal::transmute::<#discrim_ty, #name>(discrim)
                     })
                 }
+
+                fn gc_lift_storage(
+                    cx: &mut #internal::LiftContext<'_>,
+                    ty: #internal::InterfaceType,
+                    storage: #internal::GcLiftStorage,
+                ) -> #wt::Result<Self> {
+                    #extract_ty
+                    let discrim = storage.as_u32()?;
+                    if discrim >= #discrim_limit {
+                        #wt::bail!("unexpected discriminant: {discrim}");
+                    }
+                    Ok(unsafe {
+                        #internal::transmute::<#discrim_ty, #name>(discrim as #discrim_ty)
+                    })
+                }
             }
         };
 
@@ -700,6 +788,8 @@ impl Expander for LowerExpander {
 
         let mut lowers = TokenStream::new();
         let mut stores = TokenStream::new();
+        let mut gc_flat_lowers = TokenStream::new();
+        let mut gc_storage_lowers = TokenStream::new();
 
         for (i, syn::Field { ident, ty, .. }) in fields.iter().enumerate() {
             let field_ty = quote!(ty.fields[#i].ty);
@@ -713,10 +803,19 @@ impl Expander for LowerExpander {
                 #field_ty,
                 <#ty as #wt::component::ComponentType>::ABI.next_field32_size(&mut offset),
             )?;));
+
+            gc_flat_lowers.extend(quote!(#wt::component::Lower::gc_lower_flat(
+                &self.#ident, &mut *cx, #field_ty, core_tys, false, out
+            )?;));
+
+            gc_storage_lowers.extend(quote!(out.push(#wt::component::Lower::gc_lower_storage(
+                &self.#ident, &mut *cx, field_tys[#i], &storage_tys[#i]
+            )?);));
         }
 
         let generics = add_trait_bounds(generics, parse_quote!(#wt::component::Lower));
         let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+        let field_count = fields.len();
 
         let extract_ty = quote! {
             let ty = match ty {
@@ -751,6 +850,41 @@ impl Expander for LowerExpander {
                     #stores
                     Ok(())
                 }
+
+                fn gc_lower_flat<T: 'static>(
+                    &self,
+                    cx: &mut #internal::GcLowerContext<'_, '_, T>,
+                    ty: #internal::InterfaceType,
+                    core_tys: &mut core::slice::Iter<'_, #internal::WasmValType>,
+                    boxed_products: bool,
+                    out: &mut #internal::Vec<#internal::GcLowered>,
+                ) -> #wt::Result<()> {
+                    if boxed_products {
+                        let core_ty = *#internal::gc_next_core_ty(core_tys)?;
+                        out.push(self.gc_lower_storage(cx, ty, &#internal::WasmStorageType::Val(core_ty))?);
+                        return Ok(());
+                    }
+                    #extract_ty
+                    #gc_flat_lowers
+                    Ok(())
+                }
+
+                fn gc_lower_storage<T: 'static>(
+                    &self,
+                    cx: &mut #internal::GcLowerContext<'_, '_, T>,
+                    ty: #internal::InterfaceType,
+                    target: &#internal::WasmStorageType,
+                ) -> #wt::Result<#internal::GcLowered> {
+                    let field_tys: #internal::Vec<#internal::InterfaceType> = {
+                        #extract_ty
+                        ty.fields.iter().map(|f| f.ty).collect()
+                    };
+                    cx.alloc_struct(target, #field_count, |cx, storage_tys| {
+                        let mut out = #internal::Vec::with_capacity(#field_count);
+                        #gc_storage_lowers
+                        Ok(out)
+                    })
+                }
             }
         };
 
@@ -769,6 +903,7 @@ impl Expander for LowerExpander {
 
         let mut lowers = TokenStream::new();
         let mut stores = TokenStream::new();
+        let mut gc_lowers = TokenStream::new();
 
         for (index, VariantCase { ident, ty, .. }) in cases.iter().enumerate() {
             let index_u32 = u32::try_from(index).unwrap();
@@ -780,9 +915,11 @@ impl Expander for LowerExpander {
             let pattern;
             let lower;
             let store;
+            let gc_lower;
 
             if ty.is_some() {
                 let ty = quote!(ty.cases[#index].unwrap_or_else(#internal::bad_type_info));
+                let gc_case_ty = quote!(cases[#index].unwrap_or_else(#internal::bad_type_info));
                 pattern = quote!(Self::#ident(value));
                 lower = quote!(value.linear_lower_to_flat(cx, #ty, dst));
                 store = quote!(value.linear_lower_to_memory(
@@ -790,10 +927,12 @@ impl Expander for LowerExpander {
                     #ty,
                     offset + <Self as #internal::ComponentVariant>::PAYLOAD_OFFSET32,
                 ));
+                gc_lower = quote!(Ok(Some(value.gc_lower_storage(&mut *cx, #gc_case_ty, ft)?)));
             } else {
                 pattern = quote!(Self::#ident);
                 lower = quote!(Ok(()));
                 store = quote!(Ok(()));
+                gc_lower = quote!(Ok(None));
             }
 
             lowers.extend(quote!(#pattern => {
@@ -810,6 +949,13 @@ impl Expander for LowerExpander {
             stores.extend(quote!(#pattern => {
                 *cx.get::<#discriminant_size>(offset) = #index_quoted.to_le_bytes();
                 #store
+            }));
+
+            gc_lowers.extend(quote!(#pattern => {
+                cx.alloc_variant(target, #index_u32, |cx, ft| {
+                    let _ = (&cx, ft);
+                    #gc_lower
+                })
             }));
         }
 
@@ -849,6 +995,22 @@ impl Expander for LowerExpander {
                     debug_assert!(offset % (<Self as #wt::component::ComponentType>::ALIGN32 as usize) == 0);
                     match self {
                         #stores
+                    }
+                }
+
+                fn gc_lower_storage<T: 'static>(
+                    &self,
+                    cx: &mut #internal::GcLowerContext<'_, '_, T>,
+                    ty: #internal::InterfaceType,
+                    target: &#internal::WasmStorageType,
+                ) -> #wt::Result<#internal::GcLowered> {
+                    let cases = {
+                        #extract_ty
+                        ty.cases.values().copied().collect::<#internal::Vec<_>>()
+                    };
+                    let _ = &cases;
+                    match self {
+                        #gc_lowers
                     }
                 }
             }
@@ -907,6 +1069,17 @@ impl Expander for LowerExpander {
                     let discrim = *self as #ty;
                     *cx.get::<#size>(offset) = discrim.to_le_bytes();
                     Ok(())
+                }
+
+                #[inline]
+                fn gc_lower_storage<T: 'static>(
+                    &self,
+                    _cx: &mut #internal::GcLowerContext<'_, '_, T>,
+                    ty: #internal::InterfaceType,
+                    _target: &#internal::WasmStorageType,
+                ) -> #wt::Result<#internal::GcLowered> {
+                    let _ = ty;
+                    Ok(#internal::GcLowered::raw(#wt::ValRaw::u32(*self as u32)))
                 }
             }
         };
@@ -1512,6 +1685,23 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
                 )*
                 Ok(())
             }
+
+            fn gc_lower_storage<T: 'static>(
+                &self,
+                cx: &mut #internal::GcLowerContext<'_, '_, T>,
+                _ty: #internal::InterfaceType,
+                target: &#internal::WasmStorageType,
+            ) -> #wt::Result<#internal::GcLowered> {
+                match #count {
+                    0 => Ok(#internal::GcLowered::raw(#wt::ValRaw::u32(0))),
+                    1 => {
+                        let bits = self.as_array()[0];
+                        let _ = (&cx, target);
+                        Ok(#internal::GcLowered::raw(#wt::ValRaw::u32(bits)))
+                    }
+                    _ => #wt::bail!("GC ABI does not support flags with >32 labels"),
+                }
+            }
         }
 
         unsafe impl #wt::component::Lift for #name {
@@ -1550,6 +1740,32 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
                     )?;
                 )*
                 Ok(Self { #(#field_names,)* })
+            }
+
+            fn gc_lift_storage(
+                cx: &mut #internal::LiftContext<'_>,
+                _ty: #internal::InterfaceType,
+                storage: #internal::GcLiftStorage,
+            ) -> #wt::Result<Self> {
+                match #count {
+                    0 => Ok(Self::default()),
+                    1 => {
+                        let bits = storage.as_u32()?;
+                        let mut out = Self::default();
+                        #(
+                            out.#field_names = #wt::component::Lift::gc_lift_storage(
+                                cx,
+                                #field_interface_type,
+                                #internal::GcLiftStorage::from_flat_raw(
+                                    &#internal::WasmValType::I32,
+                                    #wt::ValRaw::u32(bits),
+                                )?,
+                            )?;
+                        )*
+                        Ok(out)
+                    }
+                    _ => #wt::bail!("GC ABI does not support flags with >32 labels"),
+                }
             }
         }
     };

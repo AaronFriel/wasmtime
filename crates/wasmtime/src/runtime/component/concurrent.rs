@@ -3444,19 +3444,15 @@ impl Instance {
                         )
                     })?;
 
-                    let post_return_arg = match result_count {
-                        0 => ValRaw::i32(0),
-                        // SAFETY: `result_count` represents the number of
-                        // core Wasm results returned, per `wasmparser`.
-                        1 => unsafe { storage[0].assume_init() },
-                        _ => unreachable!(),
+                    let post_return_args = unsafe {
+                        mem::transmute::<&[MaybeUninit<ValRaw>], &[ValRaw]>(&storage[..result_count])
                     };
 
                     unsafe {
                         call_post_return(
                             token.as_context_mut(store),
                             post_return.map(|v| v.as_non_null()),
-                            post_return_arg,
+                            post_return_args,
                             flags,
                         )?;
                     }
@@ -7277,6 +7273,22 @@ fn stage_call0<T: 'static>(
         SendSyncPtr::new(instance.runtime_callback(i))
     });
 
+    let result_count = if matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {}) {
+        let component = instance.id().get(store.0).component();
+        if raw_options.async_ {
+            usize::from(raw_options.callback.is_some())
+        } else {
+            component.types().module_types()[raw_options.core_type]
+                .composite_type
+                .inner
+                .unwrap_func()
+                .results()
+                .len()
+        }
+    } else {
+        1
+    };
+
     log::trace!("queueing call {guest_thread:?}");
 
     // SAFETY: `callee`, `callback`, and `post_return` are valid pointers
@@ -7288,7 +7300,7 @@ fn stage_call0<T: 'static>(
             guest_thread,
             SendSyncPtr::new(callee),
             param_count,
-            1,
+            result_count,
             is_concurrent,
             callback,
             post_return.map(SendSyncPtr::new),

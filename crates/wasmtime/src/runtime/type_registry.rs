@@ -510,6 +510,11 @@ impl RegisteredType {
     pub fn layout(&self) -> Option<&GcLayout> {
         self.layout.as_ref()
     }
+
+    /// Get all shared type indices in this type's canonicalized `rec` group.
+    pub(crate) fn rec_group_shared_indices(&self) -> &[VMSharedTypeIndex] {
+        &self.entry.0.shared_type_indices
+    }
 }
 
 /// An entry in the type registry.

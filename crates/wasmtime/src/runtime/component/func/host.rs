@@ -3,7 +3,13 @@
 use crate::component::concurrent::EnteredHostTask;
 #[cfg(feature = "component-model-async")]
 use crate::component::concurrent::{self, Accessor, HostTask, Status, table::TableId};
-use crate::component::func::{LiftContext, LowerContext};
+#[cfg(all(feature = "component-model-async", feature = "gc"))]
+use crate::component::func::root_gc_async_result_struct;
+#[cfg_attr(not(feature = "gc"), allow(unused_imports))]
+use crate::component::func::{
+    GcLiftStorage, GcLowerContext, GcLowered, LiftContext, LowerContext, MAX_FLAT_GC_RESULTS,
+    gc_flat_count_list, is_gc_overflow_params, is_legacy_boxed_products,
+};
 use crate::component::matching::InstanceType;
 use crate::component::storage::{slice_to_storage, slice_to_storage_mut};
 use crate::component::types::ComponentFunc;
@@ -310,6 +316,9 @@ enum Source<'a> {
     /// The parameters come from linear memory at the provided offset, which is
     /// already validated to be in-bounds.
     Memory(usize),
+    /// The parameters come from a single `#773` `$params` GC overflow struct.
+    #[cfg(feature = "gc")]
+    GcOverflow(&'a ValRaw),
 }
 
 /// Argument to [`HostFn::lower_result`]
@@ -319,6 +328,12 @@ enum Destination<'a> {
     /// The result is stored in linear memory at the provided offset, which is
     /// already validated to be in-bounds.
     Memory(usize),
+    /// The result is stored in GC canonical ABI slots (flat or single overflow ref).
+    #[cfg(feature = "gc")]
+    Gc(&'a mut [MaybeUninit<ValRaw>]),
+    /// The result is written into field 0 of a `#773` `gc_async_results_type` struct.
+    #[cfg(all(feature = "component-model-async", feature = "gc"))]
+    GcAsyncResult(Option<crate::OwnedRooted<crate::StructRef>>),
 }
 
 /// Consolidation of functionality of invoking a host function.
@@ -454,20 +469,31 @@ where
             .finish_sync(store.0, entered_host_task)?;
 
         let mut lower = LowerContext::new(store, options, instance);
-        let fty = &lower.types[ty];
-        let result_tys = &lower.types[fty.results];
-        let dst = if let Some(cnt) = result_tys.abi.flat_count(MAX_FLAT_RESULTS) {
-            Destination::Flat(&mut storage[..cnt])
+        let dst = if lower.is_gc() {
+            #[cfg(feature = "gc")]
+            {
+                lower.ensure_gc_store()?;
+                let core_result_len = lower.core_func_type().results().len();
+                Destination::Gc(&mut storage[..core_result_len])
+            }
+            #[cfg(not(feature = "gc"))]
+            bail!("GC canonical ABI requires the `gc` crate feature")
         } else {
-            // SAFETY: due to the contract of `entrypoint` we know that the
-            // return pointer, located after the parameters, is initialized
-            // by wasm and safe to read.
-            let ptr = unsafe { rest[0].assume_init_ref() };
-            Destination::Memory(validate_inbounds_dynamic(
-                &result_tys.abi,
-                lower.as_slice(),
-                ptr,
-            )?)
+            let fty = &lower.types[ty];
+            let result_tys = &lower.types[fty.results];
+            if let Some(cnt) = result_tys.abi.flat_count(MAX_FLAT_RESULTS) {
+                Destination::Flat(&mut storage[..cnt])
+            } else {
+                // SAFETY: due to the contract of `entrypoint` we know that the
+                // return pointer, located after the parameters, is initialized
+                // by wasm and safe to read.
+                let ptr = unsafe { rest[0].assume_init_ref() };
+                Destination::Memory(validate_inbounds_dynamic(
+                    &result_tys.abi,
+                    lower.as_slice(),
+                    ptr,
+                )?)
+            }
         };
         lower.validate_scope_exit()?;
         // Check if running the future created an actual host task in the store.
@@ -501,13 +527,23 @@ where
         let fty = &types[ty];
         let entered_host_task = store.0.host_task_create()?;
 
-        // Lift the parameters, either from flat storage or from linear
+        // Lift the parameters, either from flat storage, GC overflow, or linear
         // memory.
         let mut lift = LiftContext::new(&mut **store.0, options, instance)?;
+        let is_gc = lift.is_gc();
+        let has_results = !lift.types[fty.results].types.is_empty();
         let (params, rest) = self.load_params(&mut lift, ty, MAX_FLAT_ASYNC_PARAMS, storage)?;
 
-        // Load/validate the return pointer, if present.
-        let retptr = if !lift.types[fty.results].types.is_empty() {
+        #[cfg(feature = "gc")]
+        let gc_out_struct = if is_gc && has_results {
+            let raw = unsafe { *rest[0].assume_init_ref() };
+            Some(root_gc_async_result_struct(store.as_context_mut(), raw)?)
+        } else {
+            None
+        };
+
+        // Load/validate the return pointer for linear memory, if present.
+        let retptr = if !is_gc && has_results {
             let lower = LowerContext::new(store.as_context_mut(), options, instance);
             // SAFETY: see `load_params` below about how the return pointer
             // should be safe to use.
@@ -515,20 +551,17 @@ where
             let result_tys = &lower.types[fty.results];
             validate_inbounds_dynamic(&result_tys.abi, lower.as_slice(), ptr)?
         } else {
-            // If there's no return pointer then `R` should have an
-            // empty flat representation. In this situation pretend the return
-            // pointer was 0 so we have something to shepherd along into the
-            // closure below.
             0
         };
 
+        let may_require_realloc = Self::RESULT_MAY_REQUIRE_REALLOC || is_gc;
         let rc = self.run(store.as_context_mut(), params).finish_async(
             store.as_context_mut(),
             instance,
             entered_host_task,
-            Self::RESULT_MAY_REQUIRE_REALLOC,
+            may_require_realloc,
             move |store, ret, immediate, materialized_host_task| {
-                let mut lower = if Self::RESULT_MAY_REQUIRE_REALLOC {
+                let mut lower = if may_require_realloc {
                     LowerContext::new(store, options, instance)
                 } else {
                     LowerContext::new_without_realloc(store, options, instance)
@@ -546,13 +579,26 @@ where
                 // non-immediate exit which is not correct. There's no real
                 // right answer here, hence the upstream issue.
                 if let Some(result) = ret {
-                    Self::lower_result(&mut lower, ty, result, Destination::Memory(retptr))?;
+                    let dst = if is_gc {
+                        #[cfg(feature = "gc")]
+                        {
+                            Destination::GcAsyncResult(gc_out_struct)
+                        }
+                        #[cfg(not(feature = "gc"))]
+                        bail!("GC canonical ABI requires the `gc` crate feature")
+                    } else {
+                        Destination::Memory(retptr)
+                    };
+                    Self::lower_result(&mut lower, ty, result, dst)?;
                 }
                 Ok(())
             },
         )?;
 
         storage[0].write(ValRaw::u32(rc));
+        if is_gc {
+            storage[1].write(ValRaw::externref(0));
+        }
 
         Ok(())
     }
@@ -570,6 +616,34 @@ where
     ) -> Result<(P, &'a [MaybeUninit<ValRaw>])> {
         let fty = &lift.types[ty];
         let param_tys = &lift.types[fty.params];
+        if lift.is_gc() {
+            #[cfg(feature = "gc")]
+            {
+                let core_params = lift.core_func_type().params();
+                let is_overflow = is_gc_overflow_params(
+                    lift.types,
+                    lift.engine(),
+                    &param_tys.types,
+                    core_params,
+                    max_flat_params,
+                );
+                if is_overflow {
+                    let raw = unsafe { storage[0].assume_init_ref() };
+                    let params = Self::lift_params(lift, ty, Source::GcOverflow(raw))?;
+                    return Ok((params, &storage[1..]));
+                } else {
+                    let cnt = core_params.len();
+                    let params_slice = &storage[..cnt];
+                    let src = Source::Flat(unsafe {
+                        mem::transmute::<&[MaybeUninit<ValRaw>], &[ValRaw]>(params_slice)
+                    });
+                    let params = Self::lift_params(lift, ty, src)?;
+                    return Ok((params, &storage[cnt..]));
+                }
+            }
+            #[cfg(not(feature = "gc"))]
+            bail!("GC canonical ABI requires the `gc` crate feature");
+        }
         let param_flat_count = param_tys.abi.flat_count(max_flat_params);
         let src = match param_flat_count {
             Some(cnt) => {
@@ -678,6 +752,24 @@ where
     fn lift_params(cx: &mut LiftContext<'_>, ty: TypeFuncIndex, src: Source<'_>) -> Result<P> {
         let ty = InterfaceType::Tuple(cx.types[ty].params);
         match src {
+            Source::Flat(storage) if cx.is_gc() => {
+                #[cfg(feature = "gc")]
+                {
+                    let core_params = cx.core_func_type().params().to_vec();
+                    let param_tys = match ty {
+                        InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+                        _ => unreachable!(),
+                    };
+                    let boxed_products =
+                        is_legacy_boxed_products(cx.types, cx.engine(), &param_tys, &core_params);
+                    P::gc_lift_named_list(cx, ty, &core_params, boxed_products, storage)
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = storage;
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
             Source::Flat(storage) => {
                 // SAFETY: the contract of `ComponentType` for `P` means that
                 // it's safe to interpret the parameters `storage` as
@@ -688,6 +780,10 @@ where
             }
             Source::Memory(offset) => {
                 P::linear_lift_from_memory(cx, ty, &cx.memory()[offset..][..P::SIZE32])
+            }
+            #[cfg(feature = "gc")]
+            Source::GcOverflow(raw) => {
+                P::gc_lift_storage(cx, ty, GcLiftStorage::from_raw_anyref(*raw)?)
             }
         }
     }
@@ -709,6 +805,49 @@ where
                 ret.linear_lower_to_flat(cx, ty, storage)
             }
             Destination::Memory(ptr) => ret.linear_lower_to_memory(cx, ty, ptr),
+            #[cfg(feature = "gc")]
+            Destination::Gc(storage) => {
+                let core_results = cx.core_func_type().results().to_vec();
+                let result_tys = match ty {
+                    InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+                    _ => unreachable!(),
+                };
+                let is_overflow =
+                    gc_flat_count_list(cx.types, &result_tys, MAX_FLAT_GC_RESULTS).is_none();
+                let boxed_products = is_overflow
+                    || is_legacy_boxed_products(cx.types, cx.engine(), &result_tys, &core_results);
+                GcLowerContext::run_with_lower_context(
+                    cx,
+                    |gcx| {
+                        let mut out = Vec::with_capacity(core_results.len());
+                        ret.gc_lower_named_list(gcx, ty, &core_results, boxed_products, &mut out)?;
+                        Ok(out)
+                    },
+                    storage,
+                )
+            }
+            #[cfg(all(feature = "component-model-async", feature = "gc"))]
+            Destination::GcAsyncResult(out_struct) => {
+                let Some(out_struct) = out_struct else {
+                    return Ok(());
+                };
+                let result_tys = match ty {
+                    InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+                    _ => unreachable!(),
+                };
+                ensure!(
+                    result_tys.len() == 1,
+                    "async GC result must be a single value"
+                );
+                GcLowerContext::write_struct_field0(cx, &out_struct, |gcx, field0_ty| {
+                    let mut out = Vec::with_capacity(1);
+                    let wasmtime_environ::WasmStorageType::Val(wt) = *field0_ty else {
+                        bail!("unexpected packed storage in gc_async_results_type");
+                    };
+                    ret.gc_lower_named_list(gcx, ty, &[wt], true, &mut out)?;
+                    Ok(out.into_iter().next().unwrap())
+                })
+            }
         }
     }
 }
@@ -762,25 +901,54 @@ where
         ty: TypeFuncIndex,
         src: Source<'_>,
     ) -> Result<(ComponentFunc, Vec<Val>)> {
-        let param_tys = &cx.types[cx.types[ty].params];
-        let mut params = Vec::new();
-        match src {
+        let param_tys = cx.types[cx.types[ty].params].types.try_clone()?;
+        let params = match src {
+            Source::Flat(storage) if cx.is_gc() => {
+                #[cfg(feature = "gc")]
+                {
+                    let core_params = cx.core_func_type().params().to_vec();
+                    Val::lift_gc_slice(cx, &param_tys, &core_params, storage)?
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = storage;
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
             Source::Flat(storage) => {
+                let mut params = Vec::new();
                 let mut iter = storage.iter();
-                for ty in param_tys.types.iter() {
+                for ty in param_tys.iter() {
                     params.push(Val::lift(cx, *ty, &mut iter)?);
                 }
                 assert!(iter.next().is_none());
+                params
             }
             Source::Memory(mut offset) => {
-                for ty in param_tys.types.iter() {
+                let mut params = Vec::new();
+                for ty in param_tys.iter() {
                     let abi = cx.types.canonical_abi(ty);
                     let size = usize::try_from(abi.size32).unwrap();
                     let memory = &cx.memory()[abi.next_field32_size(&mut offset)..][..size];
                     params.push(Val::load(cx, *ty, memory)?);
                 }
+                params
             }
-        }
+            #[cfg(feature = "gc")]
+            Source::GcOverflow(raw) => {
+                let core_ty = cx.core_func_type().params()[0];
+                let tuple_val = Val::lift_gc_single(
+                    cx,
+                    InterfaceType::Tuple(cx.types[ty].params),
+                    &core_ty,
+                    raw,
+                )?;
+                match tuple_val {
+                    Val::Tuple(vals) => vals,
+                    other => bail!("expected tuple for GC overflow params, got {other:?}"),
+                }
+            }
+        };
 
         Ok((ComponentFunc::from(ty, &cx.instance_type()), params))
     }
@@ -792,22 +960,51 @@ where
         dst: Destination<'_>,
     ) -> Result<()> {
         let fty = &cx.types[ty];
-        let param_tys = &cx.types[fty.params];
-        let result_tys = &cx.types[fty.results];
-        let result_vals = &result_vals[param_tys.types.len()..];
+        let param_tys_len = cx.types[fty.params].types.len();
+        let result_tys = cx.types[fty.results].types.try_clone()?;
+        let result_vals = &result_vals[param_tys_len..];
         match dst {
             Destination::Flat(storage) => {
                 let mut dst = storage.iter_mut();
-                for (val, ty) in result_vals.iter().zip(result_tys.types.iter()) {
+                for (val, ty) in result_vals.iter().zip(result_tys.iter()) {
                     val.lower(cx, *ty, &mut dst)?;
                 }
                 assert!(dst.next().is_none());
             }
             Destination::Memory(mut ptr) => {
-                for (val, ty) in result_vals.iter().zip(result_tys.types.iter()) {
+                for (val, ty) in result_vals.iter().zip(result_tys.iter()) {
                     let offset = cx.types.canonical_abi(ty).next_field32_size(&mut ptr);
                     val.store(cx, *ty, offset)?;
                 }
+            }
+            #[cfg(feature = "gc")]
+            Destination::Gc(storage) => {
+                let core_results = cx.core_func_type().results().to_vec();
+                Val::lower_gc_results(cx, &result_tys, result_vals, &core_results, storage)?;
+            }
+            #[cfg(all(feature = "component-model-async", feature = "gc"))]
+            Destination::GcAsyncResult(out_struct) => {
+                let Some(out_struct) = out_struct else {
+                    return Ok(());
+                };
+                ensure!(
+                    result_tys.len() == 1 && result_vals.len() == 1,
+                    "async GC result must be a single value"
+                );
+                let result_ty = result_tys[0];
+                let result_val = &result_vals[0];
+                GcLowerContext::write_struct_field0(cx, &out_struct, |gcx, field0_ty| {
+                    let mut val_ctx = crate::component::values::GcValLowerCtx {
+                        scope: &mut gcx.scope,
+                        engine: &gcx.engine,
+                        types: gcx.types,
+                        encoding: gcx.encoding,
+                        instance: gcx.instance,
+                        options: gcx.options,
+                    };
+                    let lv = result_val.lower_gc_storage(&mut val_ctx, result_ty, field0_ty)?;
+                    Ok(GcLowered::from_inner(lv))
+                })?;
             }
         }
         Ok(())

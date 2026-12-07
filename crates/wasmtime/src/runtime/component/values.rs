@@ -2,10 +2,28 @@ use crate::ValRaw;
 use crate::component::ResourceAny;
 use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
+#[cfg(feature = "gc")]
+use crate::component::func::{
+    GcStorageRead, LoweredGcVal, array_type_from_heap, gc_flat_count_list, gc_lift_i8_array_bytes,
+    gc_lift_string, gc_lower_string, gc_lower_u8_slice, gc_read_storage_val,
+    gc_variant_case_struct_type, is_legacy_boxed_products, struct_type_from_heap,
+    write_gc_lowered_slots,
+};
 use crate::prelude::*;
+#[cfg(feature = "gc")]
+use crate::runtime::vm::VMGcRef;
+#[cfg(feature = "gc")]
+use crate::{
+    ArrayRef, ArrayRefPre, ArrayType, AsContextMut, Engine, RootScope, StoreContextMut, StructRef,
+    StructRefPre,
+};
 use core::mem::MaybeUninit;
 use core::slice::{Iter, IterMut};
 use wasmtime_component_util::{DiscriminantSize, FlagsSize};
+#[cfg(feature = "gc")]
+use wasmtime_environ::component::StringEncoding;
+#[cfg(feature = "gc")]
+use wasmtime_environ::{VMGcKind, WasmStorageType, WasmValType};
 use wasmtime_environ::component::{
     CanonicalAbiInfo, InterfaceType, TypeEnum, TypeFlags, TypeListIndex, TypeMap, TypeMapIndex,
     TypeOption, TypeResult, TypeVariant, VariantInfo,
@@ -114,6 +132,1172 @@ pub enum Val {
 }
 
 impl Val {
+    /// Lift a list of `gc`-ABI component values from flat core Wasm stack slots.
+    #[cfg(feature = "gc")]
+    pub(crate) fn lift_gc_slice(
+        cx: &mut LiftContext<'_>,
+        tys: &[InterfaceType],
+        core_tys: &[WasmValType],
+        src: &[ValRaw],
+    ) -> Result<Vec<Val>> {
+        let boxed_products = is_legacy_boxed_products(cx.types, cx.engine(), tys, core_tys);
+        let mut core_iter = core_tys.iter();
+        let mut src_iter = src.iter();
+        let mut out = Vec::with_capacity(tys.len());
+        for ty in tys {
+            out.push(Self::lift_gc_flat(
+                cx,
+                *ty,
+                &mut core_iter,
+                &mut src_iter,
+                boxed_products,
+            )?);
+        }
+        ensure!(
+            core_iter.next().is_none(),
+            "unconsumed core Wasm result types during GC lift"
+        );
+        Ok(out)
+    }
+
+    /// Lift a single `gc`-ABI value from one `ValRaw` using its `gc_storage_type`
+    /// core type (e.g. for `> MAX_FLAT_GC_RESULTS` overflow returns).
+    #[cfg(feature = "gc")]
+    pub(crate) fn lift_gc_single(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        core_ty: &WasmValType,
+        raw: &ValRaw,
+    ) -> Result<Val> {
+        match core_ty {
+            WasmValType::Ref(_) => {
+                let gc_ref = VMGcRef::from_raw_u32(raw.get_anyref())
+                    .ok_or_else(|| format_err!("null GC reference in component value"))?;
+                Self::lift_gc_ref(cx, ty, &gc_ref)
+            }
+            _ => Self::lift_gc_flat(
+                cx,
+                ty,
+                &mut core::slice::from_ref(core_ty).iter(),
+                &mut core::slice::from_ref(raw).iter(),
+                false,
+            ),
+        }
+    }
+
+    #[cfg(feature = "gc")]
+    fn lift_gc_flat(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        core_tys: &mut Iter<'_, WasmValType>,
+        src: &mut Iter<'_, ValRaw>,
+        boxed_products: bool,
+    ) -> Result<Val> {
+        Ok(match ty {
+            InterfaceType::Bool => {
+                let _ = next_core_ty(core_tys)?;
+                Val::Bool(next(src).get_i32() != 0)
+            }
+            InterfaceType::S8 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::S8(next(src).get_i32() as i8)
+            }
+            InterfaceType::U8 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::U8(next(src).get_u32() as u8)
+            }
+            InterfaceType::S16 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::S16(next(src).get_i32() as i16)
+            }
+            InterfaceType::U16 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::U16(next(src).get_u32() as u16)
+            }
+            InterfaceType::S32 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::S32(next(src).get_i32())
+            }
+            InterfaceType::U32 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::U32(next(src).get_u32())
+            }
+            InterfaceType::S64 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::S64(next(src).get_i64())
+            }
+            InterfaceType::U64 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::U64(next(src).get_u64())
+            }
+            InterfaceType::Float32 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::Float32(f32::from_bits(next(src).get_f32()))
+            }
+            InterfaceType::Float64 => {
+                let _ = next_core_ty(core_tys)?;
+                Val::Float64(f64::from_bits(next(src).get_f64()))
+            }
+            InterfaceType::Char => {
+                let _ = next_core_ty(core_tys)?;
+                Val::Char(char::try_from(next(src).get_u32())?)
+            }
+            InterfaceType::Enum(i) => {
+                let _ = next_core_ty(core_tys)?;
+                let disc = next(src).get_u32();
+                let ety = &cx.types[i];
+                let name = ety
+                    .names
+                    .get_index(disc as usize)
+                    .ok_or_else(|| format_err!("enum discriminant {disc} out of range"))?;
+                cx.consume_fuel(name.len())?;
+                Val::Enum(name.to_string())
+            }
+            InterfaceType::Flags(i) => {
+                let _ = next_core_ty(core_tys)?;
+                let bits = next(src).get_u32();
+                let fty = &cx.types[i];
+                ensure!(
+                    fty.names.len() <= 32,
+                    "GC ABI does not support flags with >32 labels"
+                );
+                let mut flags = Vec::new();
+                push_flags(cx, fty, &mut flags, 0, bits)?;
+                Val::Flags(flags)
+            }
+            InterfaceType::Record(i) if !boxed_products => {
+                let field_count = cx.types[i].fields.len();
+                cx.consume_fuel_array(field_count, size_of::<(String, Val)>())?;
+                let mut fields = Vec::with_capacity(field_count);
+                for idx in 0..field_count {
+                    let (name_len, field_ty) = {
+                        let f = &cx.types[i].fields[idx];
+                        (f.name.len(), f.ty)
+                    };
+                    cx.consume_fuel(name_len)?;
+                    let val = Self::lift_gc_flat(cx, field_ty, core_tys, src, false)?;
+                    let name = cx.types[i].fields[idx].name.to_string();
+                    fields.push((name, val));
+                }
+                Val::Record(fields)
+            }
+            InterfaceType::Tuple(i) if !boxed_products => {
+                let tuple_len = cx.types[i].types.len();
+                cx.consume_fuel_array(tuple_len, size_of::<Val>())?;
+                let mut vals = Vec::with_capacity(tuple_len);
+                for idx in 0..tuple_len {
+                    let elem_ty = cx.types[i].types[idx];
+                    vals.push(Self::lift_gc_flat(cx, elem_ty, core_tys, src, false)?);
+                }
+                Val::Tuple(vals)
+            }
+            InterfaceType::Record(_)
+            | InterfaceType::Tuple(_)
+            | InterfaceType::String
+            | InterfaceType::List(_)
+            | InterfaceType::FixedLengthList(_) => {
+                let _ = next_core_ty(core_tys)?;
+                let raw = next(src);
+                let gc_ref = VMGcRef::from_raw_u32(raw.get_anyref())
+                    .ok_or_else(|| format_err!("null GC reference for {}", desc(&ty)))?;
+                Self::lift_gc_ref(cx, ty, &gc_ref)?
+            }
+            InterfaceType::Variant(_) | InterfaceType::Option(_) | InterfaceType::Result(_) => {
+                let core_ty = next_core_ty(core_tys)?;
+                let raw = next(src);
+                match core_ty {
+                    WasmValType::I32 => Self::lift_gc_payload_free_sum(cx, ty, raw.get_u32())?,
+                    WasmValType::Ref(_) => {
+                        let gc_ref = VMGcRef::from_raw_u32(raw.get_anyref())
+                            .ok_or_else(|| format_err!("null GC reference for {}", desc(&ty)))?;
+                        Self::lift_gc_ref(cx, ty, &gc_ref)?
+                    }
+                    other => bail!("unexpected core type `{other}` for {}", desc(&ty)),
+                }
+            }
+            InterfaceType::Own(_) | InterfaceType::Borrow(_) => {
+                let core_ty = next_core_ty(core_tys)?;
+                let raw = next(src);
+                match core_ty {
+                    WasmValType::I32 => {
+                        Val::Resource(ResourceAny::linear_lift_from_flat(cx, ty, raw)?)
+                    }
+                    WasmValType::Ref(_) => {
+                        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                    }
+                    other => bail!("unexpected core type `{other}` for resource"),
+                }
+            }
+            InterfaceType::Future(_) => {
+                let core_ty = next_core_ty(core_tys)?;
+                let raw = next(src);
+                match core_ty {
+                    WasmValType::I32 => {
+                        Val::Future(FutureAny::linear_lift_from_flat(cx, ty, raw)?)
+                    }
+                    WasmValType::Ref(_) => {
+                        bail!("GC `(ref extern)` future HandleRef requires Phase 2")
+                    }
+                    other => bail!("unexpected core type `{other}` for future"),
+                }
+            }
+            InterfaceType::Stream(_) => {
+                let core_ty = next_core_ty(core_tys)?;
+                let raw = next(src);
+                match core_ty {
+                    WasmValType::I32 => {
+                        Val::Stream(StreamAny::linear_lift_from_flat(cx, ty, raw)?)
+                    }
+                    WasmValType::Ref(_) => {
+                        bail!("GC `(ref extern)` stream HandleRef requires Phase 2")
+                    }
+                    other => bail!("unexpected core type `{other}` for stream"),
+                }
+            }
+            InterfaceType::ErrorContext(_) => {
+                let core_ty = next_core_ty(core_tys)?;
+                let raw = next(src);
+                match core_ty {
+                    WasmValType::I32 => {
+                        ErrorContext::linear_lift_from_flat(cx, ty, raw)?.into_val()
+                    }
+                    WasmValType::Ref(_) => {
+                        bail!("GC `(ref extern)` error-context HandleRef requires Phase 2")
+                    }
+                    other => bail!("unexpected core type `{other}` for error-context"),
+                }
+            }
+            InterfaceType::Map(_) => bail!("GC lifting for component `map` type is not yet implemented"),
+        })
+    }
+
+    #[cfg(feature = "gc")]
+    fn lift_gc_payload_free_sum(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        disc: u32,
+    ) -> Result<Val> {
+        match ty {
+            InterfaceType::Variant(i) => {
+                let vty = &cx.types[i];
+                let (name, payload_ty) = vty
+                    .cases
+                    .get_index(disc as usize)
+                    .ok_or_else(|| format_err!("variant discriminant {disc} out of range"))?;
+                ensure!(
+                    payload_ty.is_none(),
+                    "expected payload-bearing GC variant ref for case `{name}`"
+                );
+                cx.consume_fuel(name.len())?;
+                Ok(Val::Variant(name.to_string(), None))
+            }
+            InterfaceType::Result(i) => {
+                let rty = &cx.types[i];
+                match disc {
+                    0 => {
+                        ensure!(rty.ok.is_none(), "expected `ok` payload ref");
+                        Ok(Val::Result(Ok(None)))
+                    }
+                    1 => {
+                        ensure!(rty.err.is_none(), "expected `err` payload ref");
+                        Ok(Val::Result(Err(None)))
+                    }
+                    _ => bail!("result discriminant {disc} out of range"),
+                }
+            }
+            InterfaceType::Option(_) => bail!("option always has a payload in GC ABI"),
+            other => bail!("expected sum type, found {}", desc(&other)),
+        }
+    }
+
+    #[cfg(feature = "gc")]
+    fn lift_gc_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        val: GcStorageRead,
+    ) -> Result<Val> {
+        let as_u32 = |v: GcStorageRead| -> Result<u32> {
+            match v {
+                GcStorageRead::I8(b) => Ok(u32::from(b)),
+                GcStorageRead::I16(s) => Ok(u32::from(s)),
+                GcStorageRead::I32(w) => Ok(w as u32),
+                other => bail!("expected integer GC storage value, got {other:?}"),
+            }
+        };
+        Ok(match ty {
+            InterfaceType::Bool => Val::Bool(as_u32(val)? != 0),
+            InterfaceType::U8 => Val::U8(u8::try_from(as_u32(val)?)?),
+            InterfaceType::S8 => Val::S8(as_u32(val)? as i8),
+            InterfaceType::U16 => Val::U16(u16::try_from(as_u32(val)?)?),
+            InterfaceType::S16 => Val::S16(as_u32(val)? as i16),
+            InterfaceType::U32 => Val::U32(as_u32(val)?),
+            InterfaceType::S32 => Val::S32(as_u32(val)? as i32),
+            InterfaceType::U64 => match val {
+                GcStorageRead::I64(v) => Val::U64(v as u64),
+                other => bail!("expected i64 GC storage value, got {other:?}"),
+            },
+            InterfaceType::S64 => match val {
+                GcStorageRead::I64(v) => Val::S64(v),
+                other => bail!("expected i64 GC storage value, got {other:?}"),
+            },
+            InterfaceType::Float32 => match val {
+                GcStorageRead::F32(bits) => Val::Float32(f32::from_bits(bits)),
+                other => bail!("expected f32 GC storage value, got {other:?}"),
+            },
+            InterfaceType::Float64 => match val {
+                GcStorageRead::F64(bits) => Val::Float64(f64::from_bits(bits)),
+                other => bail!("expected f64 GC storage value, got {other:?}"),
+            },
+            InterfaceType::Char => Val::Char(char::try_from(as_u32(val)?)?),
+            InterfaceType::Enum(i) => {
+                let disc = as_u32(val)?;
+                let name = cx.types[i]
+                    .names
+                    .get_index(disc as usize)
+                    .ok_or_else(|| format_err!("enum discriminant {disc} out of range"))?;
+                cx.consume_fuel(name.len())?;
+                Val::Enum(name.to_string())
+            }
+            InterfaceType::Flags(i) => {
+                let bits = as_u32(val)?;
+                let fty = &cx.types[i];
+                ensure!(
+                    fty.names.len() <= 32,
+                    "GC ABI does not support flags with >32 labels"
+                );
+                let mut flags = Vec::new();
+                push_flags(cx, fty, &mut flags, 0, bits)?;
+                Val::Flags(flags)
+            }
+            InterfaceType::Variant(_) | InterfaceType::Option(_) | InterfaceType::Result(_) => {
+                match val {
+                    GcStorageRead::I8(_) | GcStorageRead::I16(_) | GcStorageRead::I32(_) => {
+                        Self::lift_gc_payload_free_sum(cx, ty, as_u32(val)?)?
+                    }
+                    GcStorageRead::Ref(opt_ref) => {
+                        let gc_ref = opt_ref
+                            .ok_or_else(|| format_err!("null GC reference for {}", desc(&ty)))?;
+                        Self::lift_gc_ref(cx, ty, &gc_ref)?
+                    }
+                    other => bail!("unexpected GC storage value {other:?} for {}", desc(&ty)),
+                }
+            }
+            InterfaceType::Record(_)
+            | InterfaceType::Tuple(_)
+            | InterfaceType::List(_)
+            | InterfaceType::FixedLengthList(_)
+            | InterfaceType::String => {
+                let gc_ref = match val {
+                    GcStorageRead::Ref(Some(r)) => r,
+                    GcStorageRead::Ref(None) => bail!("null GC reference for {}", desc(&ty)),
+                    other => bail!("expected GC ref for {}, got {other:?}", desc(&ty)),
+                };
+                Self::lift_gc_ref(cx, ty, &gc_ref)?
+            }
+            InterfaceType::Own(_)
+            | InterfaceType::Borrow(_)
+            | InterfaceType::Future(_)
+            | InterfaceType::Stream(_)
+            | InterfaceType::ErrorContext(_) => {
+                bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+            }
+            InterfaceType::Map(_) => {
+                bail!("GC lifting for component `map` type is not yet implemented")
+            }
+        })
+    }
+
+    #[cfg(feature = "gc")]
+    fn lift_gc_ref(cx: &mut LiftContext<'_>, ty: InterfaceType, gc_ref: &VMGcRef) -> Result<Val> {
+        let gc_store = cx.gc_store()?;
+        if gc_ref.is_i31() {
+            bail!("unexpected i31ref for {}", desc(&ty));
+        }
+        match ty {
+            InterfaceType::Record(i) => {
+                ensure!(
+                    gc_store.kind(gc_ref)?.matches(VMGcKind::StructRef),
+                    "expected structref for record"
+                );
+                let ty_idx = gc_store
+                    .header(gc_ref)?
+                    .ty()
+                    .ok_or_else(|| format_err!("missing concrete struct type"))?;
+                let struct_ty =
+                    crate::StructType::from_shared_type_index(cx.engine(), ty_idx)
+                        .ok_or_else(|| format_err!("invalid struct type index"))?;
+                let layout = struct_ty
+                    .registered_type()
+                    .layout()
+                    .ok_or_else(|| format_err!("missing struct layout"))?
+                    .unwrap_struct()
+                    .clone();
+                let wasm_fields = struct_ty
+                    .registered_type()
+                    .unwrap_struct()
+                    .fields
+                    .clone();
+                let field_count = cx.types[i].fields.len();
+                ensure!(
+                    wasm_fields.len() == field_count,
+                    "struct field count {} does not match record field count {field_count}",
+                    wasm_fields.len()
+                );
+                cx.consume_fuel_array(field_count, size_of::<(String, Val)>())?;
+                let mut fields = Vec::with_capacity(field_count);
+                for idx in 0..field_count {
+                    let (name_len, field_ty) = {
+                        let f = &cx.types[i].fields[idx];
+                        (f.name.len(), f.ty)
+                    };
+                    cx.consume_fuel(name_len)?;
+                    let raw = gc_read_storage_val(
+                        gc_store,
+                        gc_ref,
+                        &wasm_fields[idx].element_type,
+                        layout.fields[idx].offset,
+                    )?;
+                    let val = Self::lift_gc_storage(cx, field_ty, raw)?;
+                    let name = cx.types[i].fields[idx].name.to_string();
+                    fields.push((name, val));
+                }
+                Ok(Val::Record(fields))
+            }
+            InterfaceType::Tuple(i) => {
+                ensure!(
+                    gc_store.kind(gc_ref)?.matches(VMGcKind::StructRef),
+                    "expected structref for tuple"
+                );
+                let ty_idx = gc_store
+                    .header(gc_ref)?
+                    .ty()
+                    .ok_or_else(|| format_err!("missing concrete struct type"))?;
+                let struct_ty =
+                    crate::StructType::from_shared_type_index(cx.engine(), ty_idx)
+                        .ok_or_else(|| format_err!("invalid struct type index"))?;
+                let layout = struct_ty
+                    .registered_type()
+                    .layout()
+                    .ok_or_else(|| format_err!("missing struct layout"))?
+                    .unwrap_struct()
+                    .clone();
+                let wasm_fields = struct_ty
+                    .registered_type()
+                    .unwrap_struct()
+                    .fields
+                    .clone();
+                let tuple_len = cx.types[i].types.len();
+                ensure!(
+                    wasm_fields.len() == tuple_len,
+                    "struct field count {} does not match tuple length {tuple_len}",
+                    wasm_fields.len()
+                );
+                cx.consume_fuel_array(tuple_len, size_of::<Val>())?;
+                let mut vals = Vec::with_capacity(tuple_len);
+                for idx in 0..tuple_len {
+                    let elem_ty = cx.types[i].types[idx];
+                    let raw = gc_read_storage_val(
+                        gc_store,
+                        gc_ref,
+                        &wasm_fields[idx].element_type,
+                        layout.fields[idx].offset,
+                    )?;
+                    vals.push(Self::lift_gc_storage(cx, elem_ty, raw)?);
+                }
+                Ok(Val::Tuple(vals))
+            }
+            InterfaceType::List(i) => {
+                let elem_ty = cx.types[i].element;
+                let vals = Self::lift_gc_array_elems(cx, elem_ty, None, gc_ref)?;
+                Ok(Val::List(vals))
+            }
+            InterfaceType::FixedLengthList(i) => {
+                let elem_ty = cx.types[i].element;
+                let expected_len = cx.types[i].size;
+                let vals = Self::lift_gc_array_elems(cx, elem_ty, Some(expected_len), gc_ref)?;
+                Ok(Val::FixedLengthList(vals))
+            }
+            InterfaceType::String => Ok(Val::String(gc_lift_string(cx, gc_ref)?)),
+            InterfaceType::Variant(_) | InterfaceType::Option(_) | InterfaceType::Result(_) => {
+                Self::lift_gc_variant(cx, ty, gc_ref)
+            }
+            other => bail!("unexpected GC heap ref for {}", desc(&other)),
+        }
+    }
+
+    #[cfg(feature = "gc")]
+    fn lift_gc_array_elems(
+        cx: &mut LiftContext<'_>,
+        elem_ty: InterfaceType,
+        expected_len: Option<u32>,
+        gc_ref: &VMGcRef,
+    ) -> Result<Vec<Val>> {
+        let gc_store = cx.gc_store()?;
+        ensure!(
+            gc_store.kind(gc_ref)?.matches(VMGcKind::ArrayRef),
+            "expected arrayref for list"
+        );
+        let arrayref = gc_ref
+            .as_arrayref(&**gc_store.gc_heap.get())
+            .ok_or_else(|| format_err!("expected arrayref for list"))?;
+        let len = gc_store.array_len(arrayref)?;
+        if let Some(expected) = expected_len {
+            ensure!(
+                len == expected,
+                "expected fixed-length list of length {expected}, got {len}"
+            );
+        }
+        let ty_idx = gc_store
+            .header(gc_ref)?
+            .ty()
+            .ok_or_else(|| format_err!("missing concrete array type"))?;
+        let array_ty = ArrayType::from_shared_type_index(cx.engine(), ty_idx)
+            .ok_or_else(|| format_err!("invalid array type index"))?;
+        let elem_storage_ty = array_ty.registered_type().unwrap_array().0.element_type;
+        let layout = array_ty
+            .registered_type()
+            .layout()
+            .ok_or_else(|| format_err!("missing array layout"))?
+            .unwrap_array()
+            .clone();
+
+        if matches!(elem_ty, InterfaceType::U8 | InterfaceType::S8)
+            && elem_storage_ty == WasmStorageType::I8
+        {
+            cx.consume_fuel_array(usize::try_from(len)?, size_of::<Val>())?;
+            let bytes = gc_lift_i8_array_bytes(cx, gc_ref)?;
+            return Ok(if matches!(elem_ty, InterfaceType::U8) {
+                bytes.iter().copied().map(Val::U8).collect()
+            } else {
+                bytes.iter().copied().map(|b| Val::S8(b as i8)).collect()
+            });
+        }
+
+        cx.consume_fuel_array(usize::try_from(len)?, size_of::<Val>())?;
+        let mut vals = Vec::with_capacity(usize::try_from(len)?);
+        for idx in 0..len {
+            let offset = layout
+                .elem_offset(idx)
+                .ok_or_else(|| format_err!("array element offset overflow"))?;
+            let raw = gc_read_storage_val(gc_store, gc_ref, &elem_storage_ty, offset)?;
+            vals.push(Self::lift_gc_storage(cx, elem_ty, raw)?);
+        }
+        Ok(vals)
+    }
+
+    #[cfg(feature = "gc")]
+    fn lift_gc_variant(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        gc_ref: &VMGcRef,
+    ) -> Result<Val> {
+        let gc_store = cx.gc_store()?;
+        ensure!(
+            gc_store.kind(gc_ref)?.matches(VMGcKind::StructRef),
+            "expected structref for {}",
+            desc(&ty)
+        );
+        let ty_idx = gc_store
+            .header(gc_ref)?
+            .ty()
+            .ok_or_else(|| format_err!("missing concrete struct type"))?;
+        let actual_ty = crate::StructType::from_shared_type_index(cx.engine(), ty_idx)
+            .ok_or_else(|| format_err!("invalid struct type index"))?;
+        let actual_fields = actual_ty.registered_type().unwrap_struct().fields.clone();
+        ensure!(
+            !actual_fields.is_empty(),
+            "variant GC struct must have discriminant field"
+        );
+        let actual_layout = actual_ty
+            .registered_type()
+            .layout()
+            .ok_or_else(|| format_err!("missing variant struct layout"))?
+            .unwrap_struct()
+            .clone();
+        let disc_read = gc_read_storage_val(
+            gc_store,
+            gc_ref,
+            &actual_fields[0].element_type,
+            actual_layout.fields[0].offset,
+        )?;
+        let disc = match disc_read {
+            GcStorageRead::I8(b) => u32::from(b),
+            GcStorageRead::I16(s) => u32::from(s),
+            GcStorageRead::I32(w) => w as u32,
+            other => bail!("invalid discriminant storage {other:?}"),
+        };
+        let payload_ty = match ty {
+            InterfaceType::Variant(i) => *cx.types[i]
+                .cases
+                .get_index(disc as usize)
+                .ok_or_else(|| format_err!("variant discriminant {disc} out of range"))?
+                .1,
+            InterfaceType::Option(i) => match disc {
+                0 => None,
+                1 => Some(cx.types[i].ty),
+                _ => bail!("option discriminant {disc} out of range"),
+            },
+            InterfaceType::Result(i) => match disc {
+                0 => cx.types[i].ok,
+                1 => cx.types[i].err,
+                _ => bail!("result discriminant {disc} out of range"),
+            },
+            _ => unreachable!(),
+        };
+        let payload = match payload_ty {
+            Some(pty) => {
+                ensure!(
+                    actual_fields.len() == 2,
+                    "expected 2 fields in variant case struct for disc {disc}, got {}",
+                    actual_fields.len()
+                );
+                cx.consume_fuel(size_of::<Val>())?;
+                let raw = gc_read_storage_val(
+                    gc_store,
+                    gc_ref,
+                    &actual_fields[1].element_type,
+                    actual_layout.fields[1].offset,
+                )?;
+                Some(Box::new(Self::lift_gc_storage(cx, pty, raw)?))
+            }
+            None => None,
+        };
+        Ok(match ty {
+            InterfaceType::Variant(i) => {
+                let (name, _) = cx.types[i].cases.get_index(disc as usize).unwrap();
+                cx.consume_fuel(name.len())?;
+                Val::Variant(name.to_string(), payload)
+            }
+            InterfaceType::Option(_) => Val::Option(payload),
+            InterfaceType::Result(_) => {
+                if disc == 0 {
+                    Val::Result(Ok(payload))
+                } else {
+                    Val::Result(Err(payload))
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    /// Lower a slice of `gc`-ABI values into `dst` (flat or `#773` overflow
+    /// tuple struct), keeping every allocation rooted in one `RootScope`.
+    #[cfg(feature = "gc")]
+    pub(crate) fn lower_gc_params<T: 'static>(
+        cx: &mut LowerContext<'_, T>,
+        tys: &[InterfaceType],
+        vals: &[Val],
+        dst: &mut [MaybeUninit<ValRaw>],
+    ) -> Result<()> {
+        ensure!(
+            tys.len() == vals.len(),
+            "expected {} argument(s), got {}",
+            tys.len(),
+            vals.len()
+        );
+        cx.ensure_gc_store()?;
+        let core_params: Vec<WasmValType> = cx.core_func_type().params().to_vec();
+        let engine = cx.engine().clone();
+        let encoding = cx.options().string_encoding;
+        let types = cx.types;
+        let instance = cx.instance_handle();
+        let options = cx.options_index();
+
+        let boxed_products = is_legacy_boxed_products(types, &engine, tys, &core_params);
+        let is_overflow_tuple = if core_params.len() == 1 {
+            if tys.len() > 1 {
+                true
+            } else if tys.len() == 1
+                && gc_flat_count_list(
+                    types,
+                    tys,
+                    wasmtime_environ::component::MAX_FLAT_PARAMS,
+                )
+                .is_none()
+            {
+                if let WasmValType::Ref(r) = core_params[0] {
+                    if let Ok(st) = struct_type_from_heap(&engine, &r.heap_type) {
+                        match tys[0] {
+                            InterfaceType::Record(ri) => {
+                                st.fields().len() == 1 && types[ri].fields.len() != 1
+                            }
+                            InterfaceType::Tuple(ti) => {
+                                st.fields().len() == 1 && types[ti].types.len() != 1
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut scope = RootScope::new(cx.store.as_context_mut());
+        let lowered = {
+            let mut gcx = GcValLowerCtx {
+                scope: &mut scope,
+                engine: &engine,
+                types,
+                encoding,
+                instance,
+                options,
+            };
+            if is_overflow_tuple {
+                let WasmValType::Ref(r) = core_params[0] else {
+                    bail!("expected struct ref for GC overflow params");
+                };
+                let struct_ty = struct_type_from_heap(&engine, &r.heap_type)?;
+                let wasm_fields = struct_ty
+                    .registered_type()
+                    .unwrap_struct()
+                    .fields
+                    .clone();
+                ensure!(
+                    wasm_fields.len() == vals.len(),
+                    "overflow params struct field count {} != {}",
+                    wasm_fields.len(),
+                    vals.len()
+                );
+                let mut field_vals = Vec::with_capacity(vals.len());
+                for ((val, ty), wf) in vals.iter().zip(tys.iter()).zip(wasm_fields.iter()) {
+                    let lv = val.lower_gc_storage(&mut gcx, *ty, &wf.element_type)?;
+                    field_vals.push(lv.to_core_val(&wf.element_type)?);
+                }
+                let pre = StructRefPre::_new(gcx.scope.as_context_mut().0, struct_ty);
+                let s = StructRef::new(&mut *gcx.scope, &pre, &field_vals)?;
+                vec![LoweredGcVal::Any(s.to_anyref())]
+            } else {
+                let mut core_iter = core_params.iter();
+                let mut out = Vec::with_capacity(core_params.len());
+                for (val, ty) in vals.iter().zip(tys.iter()) {
+                    val.lower_gc_flat(&mut gcx, *ty, &mut core_iter, boxed_products, &mut out)?;
+                }
+                ensure!(
+                    core_iter.next().is_none(),
+                    "unconsumed core param types during GC lower"
+                );
+                out
+            }
+        };
+        write_gc_lowered_slots(scope.as_context_mut().0, &lowered, dst)
+    }
+
+    /// Lower a slice of `gc`-ABI results into `dst` (flat or `> 16` single-ref
+    /// overflow), keeping every allocation rooted in one `RootScope`.
+    #[cfg(feature = "gc")]
+    pub(crate) fn lower_gc_results<T: 'static>(
+        cx: &mut LowerContext<'_, T>,
+        tys: &[InterfaceType],
+        vals: &[Val],
+        core_results: &[WasmValType],
+        dst: &mut [MaybeUninit<ValRaw>],
+    ) -> Result<()> {
+        ensure!(
+            tys.len() == vals.len(),
+            "expected {} result(s), got {}",
+            tys.len(),
+            vals.len()
+        );
+        cx.ensure_gc_store()?;
+        let engine = cx.engine().clone();
+        let encoding = cx.options().string_encoding;
+        let types = cx.types;
+        let instance = cx.instance_handle();
+        let options = cx.options_index();
+        let is_overflow = gc_flat_count_list(
+            types,
+            tys,
+            crate::component::func::MAX_FLAT_GC_RESULTS,
+        )
+        .is_none();
+        let boxed_products =
+            !is_overflow && is_legacy_boxed_products(types, &engine, tys, core_results);
+
+        let mut scope = RootScope::new(cx.store.as_context_mut());
+        let lowered = {
+            let mut gcx = GcValLowerCtx {
+                scope: &mut scope,
+                engine: &engine,
+                types,
+                encoding,
+                instance,
+                options,
+            };
+            if is_overflow {
+                ensure!(
+                    vals.len() == 1 && core_results.len() == 1,
+                    "GC overflow result must be a single value"
+                );
+                let storage_ty = WasmStorageType::Val(core_results[0]);
+                vec![vals[0].lower_gc_storage(&mut gcx, tys[0], &storage_ty)?]
+            } else {
+                let mut core_iter = core_results.iter();
+                let mut out = Vec::with_capacity(core_results.len());
+                for (val, ty) in vals.iter().zip(tys.iter()) {
+                    val.lower_gc_flat(&mut gcx, *ty, &mut core_iter, boxed_products, &mut out)?;
+                }
+                ensure!(
+                    core_iter.next().is_none(),
+                    "unconsumed core result types during GC lower"
+                );
+                out
+            }
+        };
+        write_gc_lowered_slots(scope.as_context_mut().0, &lowered, dst)
+    }
+
+    #[cfg(feature = "gc")]
+    fn lower_gc_flat<T: 'static>(
+        &self,
+        gcx: &mut GcValLowerCtx<'_, '_, T>,
+        ty: InterfaceType,
+        core_tys: &mut Iter<'_, WasmValType>,
+        boxed_products: bool,
+        out: &mut Vec<LoweredGcVal>,
+    ) -> Result<()> {
+        match (ty, self) {
+            (InterfaceType::Record(i), Val::Record(values)) if !boxed_products => {
+                let rty = &gcx.types[i];
+                if rty.fields.len() != values.len() {
+                    bail!(
+                        "expected {} fields, got {}",
+                        rty.fields.len(),
+                        values.len()
+                    );
+                }
+                for ((name, value), field) in values.iter().zip(rty.fields.iter()) {
+                    if **name != *field.name {
+                        bail!("expected field `{}`, got `{name}`", field.name);
+                    }
+                    value.lower_gc_flat(gcx, field.ty, core_tys, false, out)?;
+                }
+                Ok(())
+            }
+            (InterfaceType::Tuple(i), Val::Tuple(values)) if !boxed_products => {
+                let tty = &gcx.types[i];
+                if tty.types.len() != values.len() {
+                    bail!("expected {} types, got {}", tty.types.len(), values.len());
+                }
+                for (value, fty) in values.iter().zip(tty.types.iter()) {
+                    value.lower_gc_flat(gcx, *fty, core_tys, false, out)?;
+                }
+                Ok(())
+            }
+            _ => {
+                let core_ty = *next_core_ty(core_tys)?;
+                let storage_ty = WasmStorageType::Val(core_ty);
+                out.push(self.lower_gc_storage(gcx, ty, &storage_ty)?);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "gc")]
+    pub(crate) fn lower_gc_storage<T: 'static>(
+        &self,
+        gcx: &mut GcValLowerCtx<'_, '_, T>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<LoweredGcVal> {
+        Ok(match (ty, self) {
+            (InterfaceType::Bool, Val::Bool(v)) => LoweredGcVal::Raw(ValRaw::i32(*v as i32)),
+            (InterfaceType::S8, Val::S8(v)) => LoweredGcVal::Raw(ValRaw::i32(i32::from(*v))),
+            (InterfaceType::U8, Val::U8(v)) => LoweredGcVal::Raw(ValRaw::u32(u32::from(*v))),
+            (InterfaceType::S16, Val::S16(v)) => LoweredGcVal::Raw(ValRaw::i32(i32::from(*v))),
+            (InterfaceType::U16, Val::U16(v)) => LoweredGcVal::Raw(ValRaw::u32(u32::from(*v))),
+            (InterfaceType::S32, Val::S32(v)) => LoweredGcVal::Raw(ValRaw::i32(*v)),
+            (InterfaceType::U32, Val::U32(v)) => LoweredGcVal::Raw(ValRaw::u32(*v)),
+            (InterfaceType::S64, Val::S64(v)) => LoweredGcVal::Raw(ValRaw::i64(*v)),
+            (InterfaceType::U64, Val::U64(v)) => LoweredGcVal::Raw(ValRaw::u64(*v)),
+            (InterfaceType::Float32, Val::Float32(v)) => {
+                LoweredGcVal::Raw(ValRaw::f32(v.to_bits()))
+            }
+            (InterfaceType::Float64, Val::Float64(v)) => {
+                LoweredGcVal::Raw(ValRaw::f64(v.to_bits()))
+            }
+            (InterfaceType::Char, Val::Char(v)) => LoweredGcVal::Raw(ValRaw::u32(u32::from(*v))),
+            (InterfaceType::Enum(i), Val::Enum(name)) => {
+                let disc = get_enum_discriminant(&gcx.types[i], name)?;
+                LoweredGcVal::Raw(ValRaw::u32(disc))
+            }
+            (InterfaceType::Flags(i), Val::Flags(flags)) => {
+                let fty = &gcx.types[i];
+                ensure!(
+                    fty.names.len() <= 32,
+                    "GC ABI does not support flags with >32 labels"
+                );
+                let storage = flags_to_storage(fty, flags)?;
+                let bits = storage.first().copied().unwrap_or(0);
+                LoweredGcVal::Raw(ValRaw::u32(bits))
+            }
+            (InterfaceType::String, Val::String(s)) => {
+                let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+                    bail!("expected ref target for GC string, got `{target}`");
+                };
+                LoweredGcVal::Any(gc_lower_string(
+                    gcx.scope,
+                    gcx.engine,
+                    gcx.encoding,
+                    &r.heap_type,
+                    s,
+                )?)
+            }
+            (InterfaceType::Record(i), Val::Record(values)) => {
+                let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+                    bail!("expected struct ref target for record, got `{target}`");
+                };
+                let rty = &gcx.types[i];
+                if rty.fields.len() != values.len() {
+                    bail!(
+                        "expected {} fields, got {}",
+                        rty.fields.len(),
+                        values.len()
+                    );
+                }
+                let struct_ty = struct_type_from_heap(gcx.engine, &r.heap_type)?;
+                let wasm_fields = struct_ty
+                    .registered_type()
+                    .unwrap_struct()
+                    .fields
+                    .clone();
+                ensure!(
+                    wasm_fields.len() == values.len(),
+                    "struct field count {} != {}",
+                    wasm_fields.len(),
+                    values.len()
+                );
+                let mut core_fields = Vec::with_capacity(values.len());
+                for (((name, val), field), wf) in values
+                    .iter()
+                    .zip(rty.fields.iter())
+                    .zip(wasm_fields.iter())
+                {
+                    if **name != *field.name {
+                        bail!("expected field `{}`, got `{name}`", field.name);
+                    }
+                    let lv = val.lower_gc_storage(gcx, field.ty, &wf.element_type)?;
+                    core_fields.push(lv.to_core_val(&wf.element_type)?);
+                }
+                let pre = StructRefPre::_new(gcx.scope.as_context_mut().0, struct_ty);
+                LoweredGcVal::Any(StructRef::new(&mut *gcx.scope, &pre, &core_fields)?.to_anyref())
+            }
+            (InterfaceType::Tuple(i), Val::Tuple(values)) => {
+                let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+                    bail!("expected struct ref target for tuple, got `{target}`");
+                };
+                let tty = &gcx.types[i];
+                if tty.types.len() != values.len() {
+                    bail!("expected {} types, got {}", tty.types.len(), values.len());
+                }
+                let struct_ty = struct_type_from_heap(gcx.engine, &r.heap_type)?;
+                let wasm_fields = struct_ty
+                    .registered_type()
+                    .unwrap_struct()
+                    .fields
+                    .clone();
+                ensure!(
+                    wasm_fields.len() == values.len(),
+                    "struct field count {} != {}",
+                    wasm_fields.len(),
+                    values.len()
+                );
+                let mut core_fields = Vec::with_capacity(values.len());
+                for ((val, fty), wf) in values
+                    .iter()
+                    .zip(tty.types.iter())
+                    .zip(wasm_fields.iter())
+                {
+                    let lv = val.lower_gc_storage(gcx, *fty, &wf.element_type)?;
+                    core_fields.push(lv.to_core_val(&wf.element_type)?);
+                }
+                let pre = StructRefPre::_new(gcx.scope.as_context_mut().0, struct_ty);
+                LoweredGcVal::Any(StructRef::new(&mut *gcx.scope, &pre, &core_fields)?.to_anyref())
+            }
+            (InterfaceType::List(i), Val::List(values)) => {
+                let elem_ty = gcx.types[i].element;
+                Self::lower_gc_array(gcx, elem_ty, values, target)?
+            }
+            (InterfaceType::FixedLengthList(i), Val::FixedLengthList(values)) => {
+                let fty = &gcx.types[i];
+                if fty.size as usize != values.len() {
+                    bail!("expected vec of size {}, got {}", fty.size, values.len());
+                }
+                Self::lower_gc_array(gcx, fty.element, values, target)?
+            }
+            (InterfaceType::Variant(i), Val::Variant(name, payload)) => {
+                let gv = GenericVariant::variant(&gcx.types[i], name, payload)?;
+                Self::lower_gc_variant(gcx, gv.discriminant, gv.payload, target)?
+            }
+            (InterfaceType::Option(i), Val::Option(payload)) => {
+                let gv = GenericVariant::option(&gcx.types[i], payload);
+                Self::lower_gc_variant(gcx, gv.discriminant, gv.payload, target)?
+            }
+            (InterfaceType::Result(i), Val::Result(r)) => {
+                let gv = GenericVariant::result(&gcx.types[i], r)?;
+                Self::lower_gc_variant(gcx, gv.discriminant, gv.payload, target)?
+            }
+            (InterfaceType::Own(_) | InterfaceType::Borrow(_), Val::Resource(res)) => {
+                match target {
+                    WasmStorageType::Val(WasmValType::I32) => {
+                        let mut lower =
+                            LowerContext::new_without_realloc(gcx.scope.as_context_mut(), gcx.options, gcx.instance);
+                        let mut slot = MaybeUninit::uninit();
+                        res.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
+                        LoweredGcVal::Raw(unsafe { slot.assume_init() })
+                    }
+                    WasmStorageType::Val(WasmValType::Ref(_)) => {
+                        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+                    }
+                    other => bail!("unexpected target `{other}` for resource"),
+                }
+            }
+            (InterfaceType::Future(_), Val::Future(f)) => match target {
+                WasmStorageType::Val(WasmValType::I32) => {
+                    let mut lower =
+                        LowerContext::new_without_realloc(gcx.scope.as_context_mut(), gcx.options, gcx.instance);
+                    let mut slot = MaybeUninit::uninit();
+                    f.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
+                    LoweredGcVal::Raw(unsafe { slot.assume_init() })
+                }
+                WasmStorageType::Val(WasmValType::Ref(_)) => {
+                    bail!("GC `(ref extern)` future HandleRef requires Phase 2")
+                }
+                other => bail!("unexpected target `{other}` for future"),
+            },
+            (InterfaceType::Stream(_), Val::Stream(s)) => match target {
+                WasmStorageType::Val(WasmValType::I32) => {
+                    let mut lower =
+                        LowerContext::new_without_realloc(gcx.scope.as_context_mut(), gcx.options, gcx.instance);
+                    let mut slot = MaybeUninit::uninit();
+                    s.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
+                    LoweredGcVal::Raw(unsafe { slot.assume_init() })
+                }
+                WasmStorageType::Val(WasmValType::Ref(_)) => {
+                    bail!("GC `(ref extern)` stream HandleRef requires Phase 2")
+                }
+                other => bail!("unexpected target `{other}` for stream"),
+            },
+            (InterfaceType::ErrorContext(_), Val::ErrorContext(ErrorContextAny(rep))) => {
+                match target {
+                    WasmStorageType::Val(WasmValType::I32) => {
+                        let mut lower = LowerContext::new_without_realloc(
+                            gcx.scope.as_context_mut(),
+                            gcx.options,
+                            gcx.instance,
+                        );
+                        let idx = concurrent::lower_error_context_to_index(*rep, &mut lower, ty)?;
+                        LoweredGcVal::Raw(ValRaw::u32(idx))
+                    }
+                    WasmStorageType::Val(WasmValType::Ref(_)) => {
+                        bail!("GC `(ref extern)` error-context HandleRef requires Phase 2")
+                    }
+                    other => bail!("unexpected target `{other}` for error-context"),
+                }
+            }
+            (InterfaceType::Map(_), Val::Map(_)) => {
+                bail!("GC lowering for component `map` type is not yet implemented")
+            }
+            _ => return unexpected(ty, self),
+        })
+    }
+
+    #[cfg(feature = "gc")]
+    fn lower_gc_array<T: 'static>(
+        gcx: &mut GcValLowerCtx<'_, '_, T>,
+        elem_ty: InterfaceType,
+        values: &[Val],
+        target: &WasmStorageType,
+    ) -> Result<LoweredGcVal> {
+        let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+            bail!("expected array ref target for list, got `{target}`");
+        };
+        let array_ty = array_type_from_heap(gcx.engine, &r.heap_type)?;
+        let elem_storage_ty = array_ty.registered_type().unwrap_array().0.element_type;
+
+        if matches!(elem_ty, InterfaceType::U8 | InterfaceType::S8)
+            && elem_storage_ty == WasmStorageType::I8
+        {
+            let mut bytes = Vec::with_capacity(values.len());
+            for val in values {
+                match (elem_ty, val) {
+                    (InterfaceType::U8, Val::U8(b)) => bytes.push(*b),
+                    (InterfaceType::S8, Val::S8(b)) => bytes.push(*b as u8),
+                    _ => return unexpected(elem_ty, val),
+                }
+            }
+            return Ok(LoweredGcVal::Any(gc_lower_u8_slice(
+                gcx.scope,
+                gcx.engine,
+                &r.heap_type,
+                &bytes,
+            )?));
+        }
+
+        let mut elems = Vec::with_capacity(values.len());
+        for val in values {
+            let lv = val.lower_gc_storage(gcx, elem_ty, &elem_storage_ty)?;
+            elems.push(lv.to_core_val(&elem_storage_ty)?);
+        }
+        let pre = ArrayRefPre::_new(gcx.scope.as_context_mut().0, array_ty);
+        Ok(LoweredGcVal::Any(
+            ArrayRef::new_fixed(&mut *gcx.scope, &pre, &elems)?.to_anyref(),
+        ))
+    }
+
+    #[cfg(feature = "gc")]
+    fn lower_gc_variant<T: 'static>(
+        gcx: &mut GcValLowerCtx<'_, '_, T>,
+        disc: u32,
+        payload: Option<(&Val, InterfaceType)>,
+        target: &WasmStorageType,
+    ) -> Result<LoweredGcVal> {
+        match target {
+            WasmStorageType::I8 | WasmStorageType::I16 | WasmStorageType::Val(WasmValType::I32) => {
+                ensure!(
+                    payload.is_none(),
+                    "unexpected payload for scalar-lowered variant"
+                );
+                Ok(LoweredGcVal::Raw(ValRaw::u32(disc)))
+            }
+            WasmStorageType::Val(WasmValType::Ref(r)) => {
+                let base_ty = struct_type_from_heap(gcx.engine, &r.heap_type)?;
+                if base_ty.registered_type().rec_group_shared_indices().len() <= 1
+                    && base_ty.fields().len() == 0
+                {
+                    bail!("variant GC representation requires component-model#773 wasm-tools");
+                }
+                let case_ty = gc_variant_case_struct_type(gcx.engine, &base_ty, disc)?;
+                let wasm_fields = case_ty
+                    .registered_type()
+                    .unwrap_struct()
+                    .fields
+                    .clone();
+                let mut fields = Vec::with_capacity(wasm_fields.len());
+                fields.push(crate::Val::I32(disc as i32));
+                if let Some((pval, pty)) = payload {
+                    ensure!(
+                        wasm_fields.len() == 2,
+                        "expected payload field in variant case struct {disc}"
+                    );
+                    let lv = pval.lower_gc_storage(gcx, pty, &wasm_fields[1].element_type)?;
+                    fields.push(lv.to_core_val(&wasm_fields[1].element_type)?);
+                }
+                let pre = StructRefPre::_new(gcx.scope.as_context_mut().0, case_ty);
+                Ok(LoweredGcVal::Any(
+                    StructRef::new(&mut *gcx.scope, &pre, &fields)?.to_anyref(),
+                ))
+            }
+            other => bail!("unexpected target `{other}` for variant"),
+        }
+    }
+
     /// Deserialize a value of this type from core Wasm stack values.
     pub(crate) fn lift(
         cx: &mut LiftContext<'_>,
@@ -1259,6 +2443,22 @@ fn get_variant_discriminant<'a>(
         .get_full(name)
         .ok_or_else(|| crate::format_err!("unknown variant case: `{name}`"))?;
     Ok((i.try_into().unwrap(), ty))
+}
+
+#[cfg(feature = "gc")]
+pub(crate) struct GcValLowerCtx<'a, 'b, T: 'static> {
+    pub(crate) scope: &'a mut RootScope<StoreContextMut<'b, T>>,
+    pub(crate) engine: &'a Engine,
+    pub(crate) types: &'a wasmtime_environ::component::ComponentTypes,
+    pub(crate) encoding: StringEncoding,
+    pub(crate) instance: crate::component::Instance,
+    pub(crate) options: wasmtime_environ::component::OptionsIndex,
+}
+
+#[cfg(feature = "gc")]
+fn next_core_ty<'a>(iter: &mut Iter<'a, WasmValType>) -> Result<&'a WasmValType> {
+    iter.next()
+        .ok_or_else(|| format_err!("missing core Wasm type slot during GC lift/lower"))
 }
 
 fn next<'a>(src: &mut Iter<'a, ValRaw>) -> &'a ValRaw {

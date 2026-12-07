@@ -1,5 +1,5 @@
 use crate::component::concurrent::{self, PreparedCall, TaskGroupId, TaskId};
-use crate::component::func::LowerContext;
+use crate::component::func::{LowerContext, MAX_FLAT_GC_RESULTS};
 use crate::component::{AsAccessor, ComponentNamedList, Func, Lift, Lower, TypedFunc, Val};
 use crate::prelude::*;
 use crate::runtime::vm::SendSyncPtr;
@@ -7,7 +7,9 @@ use crate::{AsContextMut, StoreContextMut, ValRaw};
 use core::marker;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use wasmtime_environ::component::{InterfaceType, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS};
+use wasmtime_environ::component::{
+    CanonicalOptionsDataModel, InterfaceType, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS,
+};
 
 /// Returned from [`Func::start_call_concurrent`] to represent a
 /// pending-but-not-yet-resolved call into wasm.
@@ -188,11 +190,27 @@ impl Func {
         let (options, _, ty, raw_options) = self.abi_info(store.0);
         let async_ = raw_options.async_;
         let instance = self.instance();
+        let is_gc = matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {});
+        let param_count = if is_gc {
+            instance
+                .id()
+                .get(store.0)
+                .component()
+                .types()
+                .module_types()[raw_options.core_type]
+                .composite_type
+                .inner
+                .unwrap_func()
+                .params()
+                .len()
+        } else {
+            MAX_FLAT_PARAMS
+        };
 
         concurrent::prepare_call(
             store,
             self,
-            MAX_FLAT_PARAMS,
+            param_count,
             move |store, params_out| {
                 Func::with_lower_context(instance, store, options, ty, |cx, ty| {
                     Self::lower_args(cx, &params, ty, params_out)
@@ -201,6 +219,8 @@ impl Func {
             move |store, results| {
                 let max_flat = if async_ {
                     MAX_FLAT_PARAMS
+                } else if is_gc {
+                    MAX_FLAT_GC_RESULTS
                 } else {
                     MAX_FLAT_RESULTS
                 };
@@ -435,15 +455,30 @@ where
         use crate::component::storage::slice_to_storage;
         debug_assert!(store.0.concurrency_support());
 
-        let param_count = if Params::flatten_count() <= MAX_FLAT_PARAMS {
+        let (options, _, ty, raw_options) = self.func().abi_info(store.0);
+        let instance = self.func().instance();
+        let is_gc = matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {});
+        let param_count = if is_gc {
+            instance
+                .id()
+                .get(store.0)
+                .component()
+                .types()
+                .module_types()[raw_options.core_type]
+                .composite_type
+                .inner
+                .unwrap_func()
+                .params()
+                .len()
+        } else if Params::flatten_count() <= MAX_FLAT_PARAMS {
             Params::flatten_count()
         } else {
             1
         };
-        let (options, _, ty, raw_options) = self.func().abi_info(store.0);
-        let instance = self.func().instance();
         let max_results = if raw_options.async_ {
             MAX_FLAT_PARAMS
+        } else if is_gc {
+            MAX_FLAT_GC_RESULTS
         } else {
             MAX_FLAT_RESULTS
         };
@@ -458,25 +493,12 @@ where
                 })
             },
             move |store, results| {
-                let result = if Return::flatten_count() <= max_results {
+                let result = if is_gc {
                     Func::with_lift_context(instance, store, options, ty, |cx, ty| {
-                        // SAFETY: Per the safety requirements documented for the
-                        // `ComponentType` trait, `Return::Lower` must be
-                        // compatible at the binary level with a `[ValRaw; N]`,
-                        // where `N` is `mem::size_of::<Return::Lower>() /
-                        // mem::size_of::<ValRaw>()`.  And since this function
-                        // is only used when `Return::flatten_count() <=
-                        // MAX_FLAT_RESULTS` and `MAX_FLAT_RESULTS == 1`, `N`
-                        // can only either be 0 or 1.
-                        //
-                        // See `ComponentInstance::exit_call` for where we use
-                        // the result count passed from
-                        // `wasmtime_environ::fact::trampoline`-generated code
-                        // to ensure the slice has the correct length, and also
-                        // `concurrent::start_call` for where we conservatively
-                        // use a slice length of 1 unconditionally.  Also note
-                        // that, as of this writing `slice_to_storage`
-                        // double-checks the slice length is sufficient.
+                        Self::gc_lift_results(cx, ty, results)
+                    })?
+                } else if Return::flatten_count() <= max_results {
+                    Func::with_lift_context(instance, store, options, ty, |cx, ty| {
                         let results: &Return::Lower = unsafe { slice_to_storage(results) };
                         Self::lift_stack_result(cx, ty, results)
                     })?

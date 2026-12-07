@@ -1,19 +1,20 @@
-use crate::StoreContextMut;
-#[cfg(feature = "component-model-async")]
-use crate::component::concurrent::ConcurrentState;
 use crate::component::matching::InstanceType;
 use crate::component::resources::{HostResourceData, HostResourceIndex, HostResourceTables};
 use crate::component::store::ComponentTaskState;
 use crate::component::{Instance, ResourceType, RuntimeInstance};
+#[cfg(feature = "component-model-async")]
+use crate::component::concurrent::ConcurrentState;
 use crate::prelude::*;
 use crate::runtime::vm::component::{
     ComponentInstance, CurrentScope, HandleCounter, HandleTable, ResourceTables,
 };
-use crate::runtime::vm::{UncaughtException, VMFuncRef};
+use crate::runtime::vm::{GcStore, UncaughtException, VMFuncRef};
 use crate::store::{StoreId, StoreOpaque};
+use crate::{Engine, StoreContextMut};
 use alloc::sync::Arc;
 use core::pin::Pin;
 use core::ptr::NonNull;
+use wasmtime_environ::WasmFuncType;
 use wasmtime_environ::component::{
     CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, OptionsIndex,
     TypeResourceTableIndex,
@@ -116,9 +117,49 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         self.instance.id().get_mut(self.store.0)
     }
 
-    /// Returns the canonical options that are being used during lifting.
+    /// Returns the canonical options that are being used during lowering.
     pub fn options(&self) -> &CanonicalOptions {
         &self.instance().component().env_component().options[self.options]
+    }
+
+    /// Returns the `OptionsIndex` being used during lowering.
+    #[inline]
+    pub(crate) fn options_index(&self) -> OptionsIndex {
+        self.options
+    }
+
+    /// Returns whether these canonical options use the GC data model.
+    #[inline]
+    pub(crate) fn is_gc(&self) -> bool {
+        matches!(self.options().data_model, CanonicalOptionsDataModel::Gc {})
+    }
+
+    /// Returns the [`Engine`] associated with the store being lowered into.
+    #[inline]
+    pub(crate) fn engine(&self) -> &Engine {
+        self.instance().component().engine()
+    }
+
+    /// Returns the core Wasm function type for the current canonical options.
+    #[inline]
+    pub(crate) fn core_func_type(&self) -> &WasmFuncType {
+        self.types.module_types()[self.options().core_type]
+            .composite_type
+            .inner
+            .unwrap_func()
+    }
+
+    /// Ensures that the store's `GcStore` is allocated before host GC allocations.
+    pub(crate) fn ensure_gc_store(&mut self) -> Result<()> {
+        if self.store.0.optional_gc_store_mut().is_some() {
+            return Ok(());
+        }
+        let (mut limiter, store) = self
+            .store
+            .0
+            .validate_sync_resource_limiter_and_store_opaque()?;
+        crate::runtime::vm::assert_ready(store.ensure_gc_store(limiter.as_mut()))?;
+        Ok(())
     }
 
     /// Returns a view into memory as a slice of bytes.
@@ -379,6 +420,8 @@ pub struct LiftContext<'a> {
 
     instance: Pin<&'a mut ComponentInstance>,
     instance_handle: Instance,
+    gc_store: Option<&'a GcStore>,
+    engine: &'a Engine,
 
     host_table: &'a mut HandleTable,
     handle_counter: &'a mut HandleCounter,
@@ -423,9 +466,10 @@ impl<'a> LiftContext<'a> {
         // at this time.
         let memory =
             instance_handle.options_memory(unsafe { &*(store as *const StoreOpaque) }, options);
-        let (task_state, host_table, handle_counter, host_resource_data, instance) =
+        let (task_state, host_table, handle_counter, host_resource_data, instance, gc_store) =
             store.lift_context_parts(instance_handle);
         let (component, instance) = instance.component_and_self();
+        let engine = component.engine();
 
         Ok(LiftContext {
             store_id,
@@ -435,6 +479,8 @@ impl<'a> LiftContext<'a> {
             types: component.types(),
             instance,
             instance_handle,
+            gc_store,
+            engine,
             task_state,
             host_table,
             handle_counter,
@@ -451,6 +497,34 @@ impl<'a> LiftContext<'a> {
     /// Returns the `OptionsIndex` being used during lifting.
     pub fn options_index(&self) -> OptionsIndex {
         self.options
+    }
+
+    /// Returns whether these canonical options use the GC data model.
+    #[inline]
+    pub(crate) fn is_gc(&self) -> bool {
+        matches!(self.options().data_model, CanonicalOptionsDataModel::Gc {})
+    }
+
+    /// Returns the store's `GcStore`, if allocated.
+    #[inline]
+    pub(crate) fn gc_store(&self) -> Result<&'a GcStore> {
+        self.gc_store
+            .ok_or_else(|| format_err!("GC store not initialized"))
+    }
+
+    /// Returns the [`Engine`] associated with this lifting context.
+    #[inline]
+    pub(crate) fn engine(&self) -> &'a Engine {
+        self.engine
+    }
+
+    /// Returns the core Wasm function type for the current canonical options.
+    #[inline]
+    pub(crate) fn core_func_type(&self) -> &WasmFuncType {
+        self.types.module_types()[self.options().core_type]
+            .composite_type
+            .inner
+            .unwrap_func()
     }
 
     /// Returns the entire contents of linear memory for this set of lifting

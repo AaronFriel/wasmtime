@@ -11,13 +11,15 @@ use crate::{AsContext, AsContextMut, StoreContextMut, ValRaw};
 use core::mem::{self, MaybeUninit};
 use core::ptr::NonNull;
 use wasmtime_environ::component::{
-    CanonicalOptions, ExportIndex, InterfaceType, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, OptionsIndex,
-    TypeFuncIndex, TypeTuple,
+    CanonicalOptions, CanonicalOptionsDataModel, ExportIndex, InterfaceType, MAX_FLAT_PARAMS,
+    MAX_FLAT_RESULTS, MAX_FLAT_TYPES, OptionsIndex, TypeFuncIndex, TypeTuple,
 };
 
+mod gc;
 mod host;
 mod options;
 mod typed;
+pub use self::gc::*;
 pub use self::host::*;
 pub use self::options::*;
 pub use self::typed::*;
@@ -373,8 +375,12 @@ impl Func {
                     let dst: &mut [MaybeUninit<ValRaw>] = dst.assume_init_mut();
                     Self::lower_args(cx, params, ty, dst)
                 },
-                |cx, results_ty, src: &[ValRaw; MAX_FLAT_RESULTS]| {
-                    let max_flat = MAX_FLAT_RESULTS;
+                |cx, results_ty, src: &[ValRaw; MAX_FLAT_TYPES]| {
+                    let max_flat = if cx.is_gc() {
+                        MAX_FLAT_GC_RESULTS
+                    } else {
+                        MAX_FLAT_RESULTS
+                    };
                     for (result, slot) in
                         Self::lift_results(cx, results_ty, src, max_flat)?.zip(results)
                     {
@@ -465,6 +471,24 @@ impl Func {
             .map(|i| self.instance.id().get(store.0).runtime_post_return(i));
         let instance = self.instance.runtime_instance(raw_options.instance);
         let async_ = raw_options.async_;
+        let core_result_count = if matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {})
+        {
+            Some(
+                self.instance
+                    .id()
+                    .get(store.0)
+                    .component()
+                    .types()
+                    .module_types()[raw_options.core_type]
+                    .composite_type
+                    .inner
+                    .unwrap_func()
+                    .results()
+                    .len(),
+            )
+        } else {
+            None
+        };
 
         store.0.enter_guest_sync_call(async_, instance)?;
 
@@ -542,17 +566,14 @@ impl Func {
         // SAFETY: it's a contract of this function that `LowerReturn` is an
         // appropriate representation of the result of this function.
         let ret_slice = unsafe { storage_as_slice(ret) };
-        let post_return_arg = match ret_slice.len() {
-            0 => ValRaw::i32(0),
-            1 => ret_slice[0],
-            _ => unreachable!(),
-        };
+        let core_result_count = core_result_count.unwrap_or_else(|| ret_slice.len().min(1));
+        let post_return_args = &ret_slice[..core_result_count];
 
         // SAFETY: `post_return` and `flags` were resolved from this function's
         // own canonical options above, and `store` is the store this call is
         // running in.
         unsafe {
-            call_post_return(&mut store, post_return, post_return_arg, flags)?;
+            call_post_return(&mut store, post_return, post_return_args, flags)?;
         }
         store.0.exit_guest_sync_call()?;
 
@@ -572,7 +593,7 @@ impl Func {
         Ok(())
     }
 
-    pub(crate) fn lower_args<T>(
+    pub(crate) fn lower_args<T: 'static>(
         cx: &mut LowerContext<'_, T>,
         params: &[Val],
         params_ty: InterfaceType,
@@ -582,6 +603,15 @@ impl Func {
             InterfaceType::Tuple(i) => &cx.types[i],
             _ => unreachable!(),
         };
+        if cx.is_gc() {
+            #[cfg(feature = "gc")]
+            {
+                let tys = params_ty.types.try_clone()?;
+                return Val::lower_gc_params(cx, &tys, params, dst);
+            }
+            #[cfg(not(feature = "gc"))]
+            bail!("GC canonical ABI requires the `gc` crate feature");
+        }
         if params_ty.abi.flat_count(MAX_FLAT_PARAMS).is_some() {
             let dst = &mut dst.iter_mut();
 
@@ -623,6 +653,25 @@ impl Func {
             InterfaceType::Tuple(i) => &cx.types[i],
             _ => unreachable!(),
         };
+        if cx.is_gc() {
+            #[cfg(feature = "gc")]
+            {
+                let core_results: Vec<_> = cx.core_func_type().results().to_vec();
+                let tys = results_ty.types.try_clone()?;
+                let vals = if gc_flat_count_list(cx.types, &tys, max_flat).is_some() {
+                    Val::lift_gc_slice(cx, &tys, &core_results, &src[..core_results.len()])?
+                } else {
+                    ensure!(
+                        tys.len() == 1 && core_results.len() == 1,
+                        "expected single overflow GC result"
+                    );
+                    vec![Val::lift_gc_single(cx, tys[0], &core_results[0], &src[0])?]
+                };
+                return Ok(try_new::<Box<_>>(vals.into_iter().map(Ok))?);
+            }
+            #[cfg(not(feature = "gc"))]
+            bail!("GC canonical ABI requires the `gc` crate feature");
+        }
         if results_ty.abi.flat_count(max_flat).is_some() {
             let mut flat = src.iter();
             Ok(try_new::<Box<_>>(
@@ -706,7 +755,7 @@ impl Func {
 pub(crate) unsafe fn call_post_return(
     mut store: impl AsContextMut,
     func: Option<NonNull<VMFuncRef>>,
-    arg: ValRaw,
+    args: &[ValRaw],
     mut flags: InstanceFlags,
 ) -> Result<()> {
     unsafe {
@@ -720,7 +769,7 @@ pub(crate) unsafe fn call_post_return(
             crate::Func::call_unchecked_raw(
                 &mut store.as_context_mut(),
                 func,
-                core::slice::from_ref(&arg).into(),
+                args.into(),
                 UncaughtException::Trap,
             )?;
         }

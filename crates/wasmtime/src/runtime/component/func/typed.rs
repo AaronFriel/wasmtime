@@ -1,9 +1,21 @@
 use crate::component::Instance;
-use crate::component::func::{Func, LiftContext, LowerContext};
+#[cfg_attr(not(feature = "gc"), allow(unused_imports))]
+use crate::component::func::{
+    Func, GcLiftStorage, GcLowerContext, GcLowered, LiftContext, LowerContext,
+    MAX_FLAT_GC_RESULTS, gc_flat_count_list, gc_next_core_ty, is_gc_overflow_params,
+    is_legacy_boxed_products,
+};
+#[cfg(feature = "gc")]
+use crate::component::func::{
+    array_type_from_heap, gc_lift_i8_array_bytes, gc_lift_string, gc_lower_string,
+    gc_lower_u8_slice, gc_read_storage_val,
+};
 use crate::component::matching::InstanceType;
 use crate::component::storage::{storage_as_slice, storage_as_slice_mut};
 use crate::hash_map::HashMap;
 use crate::prelude::*;
+#[cfg(feature = "gc")]
+use crate::{ArrayRef, ArrayRefPre, ArrayType};
 use crate::{AsContextMut, StoreContext, StoreContextMut, ValRaw};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -15,9 +27,12 @@ use core::mem::{self, MaybeUninit};
 use core::str;
 use indexmap::IndexMap;
 use wasmtime_core::array::array_try_from_fn;
+#[cfg(feature = "gc")]
+use wasmtime_environ::VMGcKind;
+use wasmtime_environ::{WasmStorageType, WasmValType};
 use wasmtime_environ::component::{
-    CanonicalAbiInfo, ComponentTypes, InterfaceType, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS,
-    OptionsIndex, StringEncoding, TypeMap, VariantInfo,
+    CanonicalAbiInfo, CanonicalOptionsDataModel, ComponentTypes, InterfaceType, MAX_FLAT_PARAMS,
+    MAX_FLAT_RESULTS, MAX_FLAT_TYPES, OptionsIndex, StringEncoding, TypeMap, VariantInfo,
 };
 
 /// A statically-typed version of [`Func`] which takes `Params` as input and
@@ -189,13 +204,17 @@ where
             .await?
     }
 
-    pub(crate) fn lower_args<T>(
+    pub(crate) fn lower_args<T: 'static>(
         cx: &mut LowerContext<T>,
         ty: InterfaceType,
         dst: &mut [MaybeUninit<ValRaw>],
         params: &Params,
     ) -> Result<()> {
         use crate::component::storage::slice_to_storage_mut;
+
+        if cx.is_gc() {
+            return Self::gc_lower_args(cx, ty, dst, params);
+        }
 
         if Params::flatten_count() <= MAX_FLAT_PARAMS {
             // SAFETY: the safety of `slice_to_storage_mut` relies on
@@ -236,37 +255,47 @@ where
         // safety requirements of `Lift` and `Lower` on `Params` and `Return` in
         // combination with checking the various possible branches here and
         // dispatching to appropriately typed functions.
-        let result = unsafe {
-            // This type is used as `LowerParams` for `call_raw` which is either
-            // `Params::Lower` or `ValRaw` representing it's either on the stack
-            // or it's on the heap. This allocates 1 extra `ValRaw` on the stack
-            // if `Params` is empty and `Return` is also empty, but that's a
-            // reasonable enough price to pay for now given the current code
-            // organization.
-            #[derive(Copy, Clone)]
-            union Union<T: Copy, U: Copy> {
-                _a: T,
-                _b: U,
-            }
+        let (_, _, _, raw_options) = self.func.abi_info(store.0);
+        let is_gc = matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {});
 
-            if Return::flatten_count() <= MAX_FLAT_RESULTS {
+        let result = if is_gc {
+            unsafe {
                 self.func.call_raw(
                     store.as_context_mut(),
-                    |cx, ty, dst: &mut MaybeUninit<Union<Params::Lower, ValRaw>>| {
-                        let dst = storage_as_slice_mut(dst);
-                        Self::lower_args(cx, ty, dst, &params)
+                    |cx, ty, dst: &mut MaybeUninit<[MaybeUninit<ValRaw>; MAX_FLAT_PARAMS]>| {
+                        let dst: &mut [MaybeUninit<ValRaw>] = dst.assume_init_mut();
+                        Self::gc_lower_args(cx, ty, dst, &params)
                     },
-                    Self::lift_stack_result,
+                    |cx, ty, src: &[ValRaw; MAX_FLAT_TYPES]| Self::gc_lift_results(cx, ty, src),
                 )
-            } else {
-                self.func.call_raw(
-                    store.as_context_mut(),
-                    |cx, ty, dst: &mut MaybeUninit<Union<Params::Lower, ValRaw>>| {
-                        let dst = storage_as_slice_mut(dst);
-                        Self::lower_args(cx, ty, dst, &params)
-                    },
-                    Self::lift_heap_result,
-                )
+            }
+        } else {
+            unsafe {
+                #[derive(Copy, Clone)]
+                union Union<T: Copy, U: Copy> {
+                    _a: T,
+                    _b: U,
+                }
+
+                if Return::flatten_count() <= MAX_FLAT_RESULTS {
+                    self.func.call_raw(
+                        store.as_context_mut(),
+                        |cx, ty, dst: &mut MaybeUninit<Union<Params::Lower, ValRaw>>| {
+                            let dst = storage_as_slice_mut(dst);
+                            Self::lower_args(cx, ty, dst, &params)
+                        },
+                        Self::lift_stack_result,
+                    )
+                } else {
+                    self.func.call_raw(
+                        store.as_context_mut(),
+                        |cx, ty, dst: &mut MaybeUninit<Union<Params::Lower, ValRaw>>| {
+                            let dst = storage_as_slice_mut(dst);
+                            Self::lower_args(cx, ty, dst, &params)
+                        },
+                        Self::lift_heap_result,
+                    )
+                }
             }
         };
 
@@ -363,6 +392,87 @@ where
             .and_then(|b| b.get(..Return::SIZE32))
             .ok_or_else(|| crate::format_err!("pointer out of bounds of memory"))?;
         Return::linear_lift_from_memory(cx, ty, bytes)
+    }
+
+    pub(crate) fn gc_lower_args<T: 'static>(
+        cx: &mut LowerContext<T>,
+        ty: InterfaceType,
+        dst: &mut [MaybeUninit<ValRaw>],
+        params: &Params,
+    ) -> Result<()> {
+        #[cfg(feature = "gc")]
+        {
+            let core_params: Vec<WasmValType> = cx.core_func_type().params().to_vec();
+            let param_tys = match ty {
+                InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+                _ => bad_type_info(),
+            };
+            let is_overflow = is_gc_overflow_params(
+                cx.types,
+                cx.engine(),
+                &param_tys,
+                &core_params,
+                MAX_FLAT_PARAMS,
+            );
+            let boxed_products =
+                !is_overflow && is_legacy_boxed_products(cx.types, cx.engine(), &param_tys, &core_params);
+            return GcLowerContext::run_with_lower_context(
+                cx,
+                |gcx| {
+                    if is_overflow {
+                        let target = WasmStorageType::Val(core_params[0]);
+                        Ok(vec![params.gc_lower_storage(gcx, ty, &target)?])
+                    } else {
+                        let mut out = Vec::with_capacity(core_params.len());
+                        params.gc_lower_named_list(
+                            gcx,
+                            ty,
+                            &core_params,
+                            boxed_products,
+                            &mut out,
+                        )?;
+                        Ok(out)
+                    }
+                },
+                dst,
+            );
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (cx, ty, dst, params);
+            bail!("GC canonical ABI requires the `gc` crate feature")
+        }
+    }
+
+    pub(crate) fn gc_lift_results(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        src: &[ValRaw],
+    ) -> Result<Return> {
+        #[cfg(feature = "gc")]
+        {
+            let core_results: Vec<WasmValType> = cx.core_func_type().results().to_vec();
+            let result_tys = match ty {
+                InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
+                _ => bad_type_info(),
+            };
+            let is_overflow =
+                gc_flat_count_list(cx.types, &result_tys, MAX_FLAT_GC_RESULTS).is_none();
+            let boxed_products = is_overflow
+                || is_legacy_boxed_products(cx.types, cx.engine(), &result_tys, &core_results);
+            return Return::gc_lift_named_list(
+                cx,
+                ty,
+                &core_results,
+                boxed_products,
+                &src[..core_results.len()],
+            );
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (cx, ty, src);
+            bail!("GC canonical ABI requires the `gc` crate feature")
+        }
     }
 
     #[doc(hidden)]
@@ -661,6 +771,81 @@ pub unsafe trait Lower: ComponentType {
         }
         Ok(())
     }
+
+    #[doc(hidden)]
+    fn gc_lower_flat<T: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        core_tys: &mut core::slice::Iter<'_, WasmValType>,
+        _boxed_products: bool,
+        out: &mut Vec<GcLowered>,
+    ) -> Result<()> {
+        let core_ty = *gc_next_core_ty(core_tys)?;
+        let target = WasmStorageType::Val(core_ty);
+        out.push(self.gc_lower_storage(cx, ty, &target)?);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn gc_lower_named_list<T: 'static>(
+        &self,
+        _cx: &mut GcLowerContext<'_, '_, T>,
+        _ty: InterfaceType,
+        _core_tys: &[WasmValType],
+        _boxed_products: bool,
+        _out: &mut Vec<GcLowered>,
+    ) -> Result<()> {
+        unreachable!("gc_lower_named_list only implemented for tuples")
+    }
+
+    #[doc(hidden)]
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        let _ = (cx, ty, target);
+        bail!(
+            "GC lowering is not yet implemented for `{}`",
+            core::any::type_name::<Self>()
+        )
+    }
+
+    #[doc(hidden)]
+    fn gc_lower_slice<T: 'static>(
+        cx: &mut GcLowerContext<'_, '_, T>,
+        elem_ty: InterfaceType,
+        items: &[Self],
+        target: &WasmStorageType,
+    ) -> Result<GcLowered>
+    where
+        Self: Sized,
+    {
+        #[cfg(feature = "gc")]
+        {
+            let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+                bail!("expected array ref target for list, got `{target}`");
+            };
+            let array_ty = array_type_from_heap(&cx.engine, &r.heap_type)?;
+            let elem_storage_ty = array_ty.registered_type().unwrap_array().0.element_type;
+            let mut elems = Vec::with_capacity(items.len());
+            for item in items {
+                let lv = item.gc_lower_storage(cx, elem_ty, &elem_storage_ty)?;
+                elems.push(lv.inner.to_core_val(&elem_storage_ty)?);
+            }
+            let pre = ArrayRefPre::_new(cx.scope.as_context_mut().0, array_ty);
+            Ok(GcLowered::any(
+                ArrayRef::new_fixed(&mut cx.scope, &pre, &elems)?.to_anyref(),
+            ))
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (cx, elem_ty, items, target);
+            bail!("GC canonical ABI requires the `gc` crate feature")
+        }
+    }
 }
 
 /// Host types which can be created from the canonical ABI.
@@ -757,6 +942,102 @@ pub unsafe trait Lift: Sized + ComponentType {
         }
         Ok(())
     }
+
+    #[doc(hidden)]
+    fn gc_lift_flat(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        core_tys: &mut core::slice::Iter<'_, WasmValType>,
+        src: &mut core::slice::Iter<'_, ValRaw>,
+        _boxed_products: bool,
+    ) -> Result<Self> {
+        let core_ty = gc_next_core_ty(core_tys)?;
+        let raw = *src
+            .next()
+            .ok_or_else(|| format_err!("missing ValRaw during GC lift"))?;
+        let storage = GcLiftStorage::from_flat_raw(core_ty, raw)?;
+        Self::gc_lift_storage(cx, ty, storage)
+    }
+
+    #[doc(hidden)]
+    fn gc_lift_named_list(
+        _cx: &mut LiftContext<'_>,
+        _ty: InterfaceType,
+        _core_tys: &[WasmValType],
+        _boxed_products: bool,
+        _src: &[ValRaw],
+    ) -> Result<Self> {
+        unreachable!("gc_lift_named_list only implemented for tuples")
+    }
+
+    #[doc(hidden)]
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Self> {
+        let _ = (cx, ty, storage);
+        bail!(
+            "GC lifting is not yet implemented for `{}`",
+            core::any::type_name::<Self>()
+        )
+    }
+
+    #[doc(hidden)]
+    fn gc_lift_list_from_storage(
+        cx: &mut LiftContext<'_>,
+        elem_ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Vec<Self>>
+    where
+        Self: Sized,
+    {
+        #[cfg(feature = "gc")]
+        {
+            let gc_ref = storage.into_gc_ref("list")?;
+            let gc_store = cx.gc_store()?;
+            ensure!(
+                !gc_ref.is_i31() && gc_store.kind(&gc_ref)?.matches(VMGcKind::ArrayRef),
+                "expected arrayref for list"
+            );
+            let arrayref = gc_ref
+                .as_arrayref(&**gc_store.gc_heap.get())
+                .ok_or_else(|| format_err!("expected arrayref"))?;
+            let len = gc_store.array_len(arrayref)?;
+            let ty_idx = gc_store
+                .header(&gc_ref)?
+                .ty()
+                .ok_or_else(|| format_err!("missing concrete array type"))?;
+            let array_ty = ArrayType::from_shared_type_index(cx.engine(), ty_idx)
+                .ok_or_else(|| format_err!("invalid array type index"))?;
+            let elem_storage_ty = array_ty.registered_type().unwrap_array().0.element_type;
+            let layout = array_ty
+                .registered_type()
+                .layout()
+                .ok_or_else(|| format_err!("missing array layout"))?
+                .unwrap_array()
+                .clone();
+            cx.consume_fuel_array(usize::try_from(len)?, size_of::<Self>())?;
+            let mut out = Vec::with_capacity(usize::try_from(len)?);
+            for idx in 0..len {
+                let offset = layout
+                    .elem_offset(idx)
+                    .ok_or_else(|| format_err!("array element offset overflow"))?;
+                let raw = gc_read_storage_val(gc_store, &gc_ref, &elem_storage_ty, offset)?;
+                out.push(Self::gc_lift_storage(
+                    cx,
+                    elem_ty,
+                    GcLiftStorage::from_read(raw),
+                )?);
+            }
+            Ok(out)
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (cx, elem_ty, storage);
+            bail!("GC canonical ABI requires the `gc` crate feature")
+        }
+    }
 }
 
 // Macro to help generate "forwarding implementations" of `ComponentType` to
@@ -819,6 +1100,26 @@ macro_rules! forward_lowers {
             ) -> Result<()> {
                 <$b as Lower>::linear_lower_to_memory(self, cx, ty, offset)
             }
+
+            fn gc_lower_flat<U: 'static>(
+                &self,
+                cx: &mut GcLowerContext<'_, '_, U>,
+                ty: InterfaceType,
+                core_tys: &mut core::slice::Iter<'_, WasmValType>,
+                boxed_products: bool,
+                out: &mut Vec<GcLowered>,
+            ) -> Result<()> {
+                <$b as Lower>::gc_lower_flat(self, cx, ty, core_tys, boxed_products, out)
+            }
+
+            fn gc_lower_storage<U: 'static>(
+                &self,
+                cx: &mut GcLowerContext<'_, '_, U>,
+                ty: InterfaceType,
+                target: &WasmStorageType,
+            ) -> Result<GcLowered> {
+                <$b as Lower>::gc_lower_storage(self, cx, ty, target)
+            }
         }
     )*)
 }
@@ -851,6 +1152,20 @@ macro_rules! forward_string_lifts {
                 let encoding = cx.options().string_encoding;
                 Ok(s.to_str_from_memory(encoding, cx.memory())?.into())
             }
+
+            #[inline]
+            fn gc_lift_storage(cx: &mut LiftContext<'_>, _ty: InterfaceType, storage: GcLiftStorage) -> Result<Self> {
+                #[cfg(feature = "gc")]
+                {
+                    let gc_ref = storage.into_gc_ref("string")?;
+                    Ok(gc_lift_string(cx, &gc_ref)?.into())
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, storage);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
         }
     )*)
 }
@@ -878,6 +1193,16 @@ macro_rules! forward_list_lifts {
             fn linear_lift_from_memory(cx: &mut LiftContext<'_>, ty: InterfaceType, bytes: &[u8]) -> Result<Self> {
                 let list = <WasmList::<$b> as Lift>::linear_lift_from_memory(cx, ty, bytes)?;
                 let vec = <$b>::linear_lift_list_from_memory(cx, &list)?;
+                $(let vec = <$c>::from(vec);)?
+                Ok(Self::from(vec))
+            }
+
+            fn gc_lift_storage(cx: &mut LiftContext<'_>, ty: InterfaceType, storage: GcLiftStorage) -> Result<Self> {
+                let elem = match ty {
+                    InterfaceType::List(i) => cx.types[i].element,
+                    _ => bad_type_info(),
+                };
+                let vec = <$b>::gc_lift_list_from_storage(cx, elem, storage)?;
                 $(let vec = <$c>::from(vec);)?
                 Ok(Self::from(vec))
             }
@@ -979,6 +1304,65 @@ macro_rules! integers {
                 }
                 Ok(())
             }
+
+            #[inline]
+            #[allow(trivial_numeric_casts, reason = "macro-generated code")]
+            fn gc_lower_storage<T: 'static>(
+                &self,
+                _cx: &mut GcLowerContext<'_, '_, T>,
+                ty: InterfaceType,
+                _target: &WasmStorageType,
+            ) -> Result<GcLowered> {
+                debug_assert!(matches!(ty, InterfaceType::$ty));
+                Ok(GcLowered::raw(ValRaw::$field(*self as $field)))
+            }
+
+            #[allow(trivial_numeric_casts, reason = "macro-generated code")]
+            fn gc_lower_slice<T: 'static>(
+                cx: &mut GcLowerContext<'_, '_, T>,
+                _elem_ty: InterfaceType,
+                items: &[Self],
+                target: &WasmStorageType,
+            ) -> Result<GcLowered> {
+                #[cfg(feature = "gc")]
+                {
+                    let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+                        bail!("expected array ref target for list, got `{target}`");
+                    };
+                    if mem::size_of::<$primitive>() == 1 {
+                        // SAFETY: `$primitive` is `u8` or `i8` (size 1, align 1).
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(items.as_ptr().cast::<u8>(), items.len())
+                        };
+                        return Ok(GcLowered::any(gc_lower_u8_slice(
+                            &mut cx.scope,
+                            &cx.engine,
+                            &r.heap_type,
+                            bytes,
+                        )?));
+                    }
+                    let array_ty = array_type_from_heap(&cx.engine, &r.heap_type)?;
+                    let elems: Vec<crate::Val> = items
+                        .iter()
+                        .map(|v| {
+                            if mem::size_of::<$primitive>() == 8 {
+                                crate::Val::I64(*v as i64)
+                            } else {
+                                crate::Val::I32(*v as i32)
+                            }
+                        })
+                        .collect();
+                    let pre = ArrayRefPre::_new(cx.scope.as_context_mut().0, array_ty);
+                    Ok(GcLowered::any(
+                        ArrayRef::new_fixed(&mut cx.scope, &pre, &elems)?.to_anyref(),
+                    ))
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, items, target);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
         }
 
         unsafe impl Lift for $primitive {
@@ -1013,6 +1397,42 @@ macro_rules! integers {
                            .map(|i| Self::from_le(*i)));
                 Ok(())
             }
+
+            #[inline]
+            #[allow(
+                trivial_numeric_casts,
+                clippy::cast_possible_truncation,
+                reason = "macro-generated code"
+            )]
+            fn gc_lift_storage(
+                _cx: &mut LiftContext<'_>,
+                ty: InterfaceType,
+                storage: GcLiftStorage,
+            ) -> Result<Self> {
+                debug_assert!(matches!(ty, InterfaceType::$ty));
+                if mem::size_of::<$primitive>() == 8 {
+                    Ok(storage.as_i64()? as $primitive)
+                } else {
+                    Ok(storage.as_u32()? as $primitive)
+                }
+            }
+
+            #[allow(trivial_numeric_casts, reason = "macro-generated code")]
+            fn gc_lift_list_from_storage(
+                cx: &mut LiftContext<'_>,
+                elem_ty: InterfaceType,
+                storage: GcLiftStorage,
+            ) -> Result<Vec<Self>> {
+                #[cfg(feature = "gc")]
+                {
+                    if mem::size_of::<$primitive>() == 1 {
+                        let gc_ref = storage.into_gc_ref("byte list")?;
+                        let bytes = gc_lift_i8_array_bytes(cx, &gc_ref)?;
+                        return Ok(bytes.iter().copied().map(|b| b as $primitive).collect());
+                    }
+                }
+                gc_lift_list_default(cx, elem_ty, storage)
+            }
         }
     )*)
 }
@@ -1029,7 +1449,7 @@ integers! {
 }
 
 macro_rules! floats {
-    ($($float:ident/$get_float:ident = $ty:ident with abi:$abi:ident)*) => ($(const _: () = {
+    ($($float:ident/$get_float:ident/$from_bits:ident = $ty:ident with abi:$abi:ident)*) => ($(const _: () = {
         unsafe impl ComponentType for $float {
             type Lower = ValRaw;
 
@@ -1102,6 +1522,17 @@ macro_rules! floats {
                 }
                 Ok(())
             }
+
+            #[inline]
+            fn gc_lower_storage<T: 'static>(
+                &self,
+                _cx: &mut GcLowerContext<'_, '_, T>,
+                ty: InterfaceType,
+                _target: &WasmStorageType,
+            ) -> Result<GcLowered> {
+                debug_assert!(matches!(ty, InterfaceType::$ty));
+                Ok(GcLowered::raw(ValRaw::$float(self.to_bits())))
+            }
         }
 
         unsafe impl Lift for $float {
@@ -1138,13 +1569,75 @@ macro_rules! floats {
                         .collect()
                 )
             }
+
+            #[inline]
+            fn gc_lift_storage(
+                _cx: &mut LiftContext<'_>,
+                ty: InterfaceType,
+                storage: GcLiftStorage,
+            ) -> Result<Self> {
+                debug_assert!(matches!(ty, InterfaceType::$ty));
+                Ok($float::from_bits(storage.$from_bits()?))
+            }
         }
     };)*)
 }
 
+fn gc_lift_list_default<T: Lift>(
+    cx: &mut LiftContext<'_>,
+    elem_ty: InterfaceType,
+    storage: GcLiftStorage,
+) -> Result<Vec<T>> {
+    #[cfg(feature = "gc")]
+    {
+        let gc_ref = storage.into_gc_ref("list")?;
+        let gc_store = cx.gc_store()?;
+        ensure!(
+            !gc_ref.is_i31() && gc_store.kind(&gc_ref)?.matches(VMGcKind::ArrayRef),
+            "expected arrayref for list"
+        );
+        let arrayref = gc_ref
+            .as_arrayref(&**gc_store.gc_heap.get())
+            .ok_or_else(|| format_err!("expected arrayref"))?;
+        let len = gc_store.array_len(arrayref)?;
+        let ty_idx = gc_store
+            .header(&gc_ref)?
+            .ty()
+            .ok_or_else(|| format_err!("missing concrete array type"))?;
+        let array_ty = ArrayType::from_shared_type_index(cx.engine(), ty_idx)
+            .ok_or_else(|| format_err!("invalid array type index"))?;
+        let elem_storage_ty = array_ty.registered_type().unwrap_array().0.element_type;
+        let layout = array_ty
+            .registered_type()
+            .layout()
+            .ok_or_else(|| format_err!("missing array layout"))?
+            .unwrap_array()
+            .clone();
+        cx.consume_fuel_array(usize::try_from(len)?, size_of::<T>())?;
+        let mut out = Vec::with_capacity(usize::try_from(len)?);
+        for idx in 0..len {
+            let offset = layout
+                .elem_offset(idx)
+                .ok_or_else(|| format_err!("array element offset overflow"))?;
+            let raw = gc_read_storage_val(gc_store, &gc_ref, &elem_storage_ty, offset)?;
+            out.push(T::gc_lift_storage(
+                cx,
+                elem_ty,
+                GcLiftStorage::from_read(raw),
+            )?);
+        }
+        Ok(out)
+    }
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (cx, elem_ty, storage);
+        bail!("GC canonical ABI requires the `gc` crate feature")
+    }
+}
+
 floats! {
-    f32/get_f32 = Float32 with abi:SCALAR4
-    f64/get_f64 = Float64 with abi:SCALAR8
+    f32/get_f32/as_f32_bits = Float32 with abi:SCALAR4
+    f64/get_f64/as_f64_bits = Float64 with abi:SCALAR8
 }
 
 unsafe impl ComponentType for bool {
@@ -1184,6 +1677,17 @@ unsafe impl Lower for bool {
         cx.get::<1>(offset)[0] = *self as u8;
         Ok(())
     }
+
+    #[inline]
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        _cx: &mut GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        _target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        debug_assert!(matches!(ty, InterfaceType::Bool));
+        Ok(GcLowered::raw(ValRaw::i32(*self as i32)))
+    }
 }
 
 unsafe impl Lift for bool {
@@ -1211,6 +1715,16 @@ unsafe impl Lift for bool {
             0 => Ok(false),
             _ => Ok(true),
         }
+    }
+
+    #[inline]
+    fn gc_lift_storage(
+        _cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Self> {
+        debug_assert!(matches!(ty, InterfaceType::Bool));
+        Ok(storage.as_u32()? != 0)
     }
 }
 
@@ -1253,6 +1767,17 @@ unsafe impl Lower for char {
         *cx.get::<4>(offset) = u32::from(*self).to_le_bytes();
         Ok(())
     }
+
+    #[inline]
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        _cx: &mut GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        _target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        debug_assert!(matches!(ty, InterfaceType::Char));
+        Ok(GcLowered::raw(ValRaw::u32(u32::from(*self))))
+    }
 }
 
 unsafe impl Lift for char {
@@ -1276,6 +1801,16 @@ unsafe impl Lift for char {
         debug_assert!((bytes.as_ptr() as usize) % Self::SIZE32 == 0);
         let bits = u32::from_le_bytes(*bytes.as_array().unwrap());
         Ok(char::try_from(bits)?)
+    }
+
+    #[inline]
+    fn gc_lift_storage(
+        _cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Self> {
+        debug_assert!(matches!(ty, InterfaceType::Char));
+        Ok(char::try_from(storage.as_u32()?)?)
     }
 }
 
@@ -1365,6 +1900,33 @@ unsafe impl Lower for str {
         let (ptr, len) = lower_string(cx, self)?;
         lower_pointer_pair_to_memory(cx, offset, ptr, len);
         Ok(())
+    }
+
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        debug_assert!(matches!(ty, InterfaceType::String));
+        #[cfg(feature = "gc")]
+        {
+            let WasmStorageType::Val(WasmValType::Ref(r)) = target else {
+                bail!("expected array ref target for string, got `{target}`");
+            };
+            Ok(GcLowered::any(gc_lower_string(
+                &mut cx.scope,
+                &cx.engine,
+                cx.encoding,
+                &r.heap_type,
+                self,
+            )?))
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (cx, target);
+            bail!("GC canonical ABI requires the `gc` crate feature")
+        }
     }
 }
 
@@ -1715,6 +2277,19 @@ where
         let (ptr, len) = lower_list(cx, elem, self)?;
         lower_pointer_pair_to_memory(cx, offset, ptr, len);
         Ok(())
+    }
+
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        let elem = match ty {
+            InterfaceType::List(i) => cx.types[i].element,
+            _ => bad_type_info(),
+        };
+        T::gc_lower_slice(cx, elem, self, target)
     }
 }
 
@@ -2516,6 +3091,24 @@ where
         }
         Ok(())
     }
+
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        let payload = match ty {
+            InterfaceType::Option(ty) => cx.types[ty].ty,
+            _ => bad_type_info(),
+        };
+        match self {
+            None => cx.alloc_variant(target, 0, |_, _| Ok(None)),
+            Some(val) => cx.alloc_variant(target, 1, |cx, ft| {
+                Ok(Some(val.gc_lower_storage(cx, payload, ft)?))
+            }),
+        }
+    }
 }
 
 unsafe impl<T> Lift for Option<T>
@@ -2554,6 +3147,26 @@ where
             0 => Ok(None),
             1 => Ok(Some(T::linear_lift_from_memory(cx, payload_ty, payload)?)),
             _ => bail!("invalid option discriminant"),
+        }
+    }
+
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Self> {
+        let payload_ty = match ty {
+            InterfaceType::Option(ty) => cx.types[ty].ty,
+            _ => bad_type_info(),
+        };
+        let (disc, payload) = storage.read_variant(cx)?;
+        match disc {
+            0 => Ok(None),
+            1 => {
+                let payload = payload.ok_or_else(|| format_err!("missing payload for Some"))?;
+                Ok(Some(T::gc_lift_storage(cx, payload_ty, payload)?))
+            }
+            _ => bail!("invalid option discriminant {disc}"),
         }
     }
 }
@@ -2780,6 +3393,31 @@ where
         }
         Ok(())
     }
+
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        let (ok, err) = match ty {
+            InterfaceType::Result(ty) => {
+                let ty = &cx.types[ty];
+                (ty.ok, ty.err)
+            }
+            _ => bad_type_info(),
+        };
+        match self {
+            Ok(val) => cx.alloc_variant(target, 0, |cx, ft| match ok {
+                Some(ok) => Ok(Some(val.gc_lower_storage(cx, ok, ft)?)),
+                None => Ok(None),
+            }),
+            Err(val) => cx.alloc_variant(target, 1, |cx, ft| match err {
+                Some(err) => Ok(Some(val.gc_lower_storage(cx, err, ft)?)),
+                None => Ok(None),
+            }),
+        }
+    }
 }
 
 unsafe impl<T, E> Lift for Result<T, E>
@@ -2846,6 +3484,38 @@ where
             0 => Ok(Ok(load_option(cx, ok, &payload[..T::SIZE32])?)),
             1 => Ok(Err(load_option(cx, err, &payload[..E::SIZE32])?)),
             _ => bail!("invalid expected discriminant"),
+        }
+    }
+
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Self> {
+        let (ok, err) = match ty {
+            InterfaceType::Result(ty) => {
+                let ty = &cx.types[ty];
+                (ty.ok, ty.err)
+            }
+            _ => bad_type_info(),
+        };
+        let (disc, payload) = storage.read_variant(cx)?;
+        match disc {
+            0 => Ok(Ok(match ok {
+                Some(ok) => {
+                    let payload = payload.ok_or_else(|| format_err!("missing ok payload"))?;
+                    T::gc_lift_storage(cx, ok, payload)?
+                }
+                None => empty_lift(),
+            })),
+            1 => Ok(Err(match err {
+                Some(err) => {
+                    let payload = payload.ok_or_else(|| format_err!("missing err payload"))?;
+                    E::gc_lift_storage(cx, err, payload)?
+                }
+                None => empty_lift(),
+            })),
+            _ => bail!("invalid result discriminant {disc}"),
         }
     }
 }
@@ -2999,6 +3669,83 @@ macro_rules! impl_component_ty_for_tuples {
                 )*
                 Ok(())
             }
+
+            fn gc_lower_flat<U: 'static>(
+                &self,
+                cx: &mut GcLowerContext<'_, '_, U>,
+                ty: InterfaceType,
+                core_tys: &mut core::slice::Iter<'_, WasmValType>,
+                boxed_products: bool,
+                out: &mut Vec<GcLowered>,
+            ) -> Result<()> {
+                if boxed_products {
+                    let core_ty = *gc_next_core_ty(core_tys)?;
+                    let target = WasmStorageType::Val(core_ty);
+                    out.push(self.gc_lower_storage(cx, ty, &target)?);
+                    return Ok(());
+                }
+                let types = match ty {
+                    InterfaceType::Tuple(t) => &cx.types[t].types,
+                    _ => bad_type_info(),
+                };
+                let ($($t,)*) = self;
+                let mut _types = types.iter();
+                $(
+                    let ty = *_types.next().unwrap_or_else(bad_type_info);
+                    $t.gc_lower_flat(cx, ty, core_tys, false, out)?;
+                )*
+                Ok(())
+            }
+
+            fn gc_lower_named_list<U: 'static>(
+                &self,
+                cx: &mut GcLowerContext<'_, '_, U>,
+                ty: InterfaceType,
+                core_tys: &[WasmValType],
+                _boxed_products: bool,
+                _out: &mut Vec<GcLowered>,
+            ) -> Result<()> {
+                let types = match ty {
+                    InterfaceType::Tuple(t) => &cx.types[t].types,
+                    _ => bad_type_info(),
+                };
+                let ($($t,)*) = self;
+                let mut _types = types.iter();
+                let mut _core = core_tys.iter();
+                $(
+                    let ty = *_types.next().unwrap_or_else(bad_type_info);
+                    $t.gc_lower_flat(cx, ty, &mut _core, _boxed_products, _out)?;
+                )*
+                ensure!(
+                    _core.next().is_none(),
+                    "unconsumed core param types during GC tuple lower"
+                );
+                Ok(())
+            }
+
+            fn gc_lower_storage<U: 'static>(
+                &self,
+                cx: &mut GcLowerContext<'_, '_, U>,
+                ty: InterfaceType,
+                target: &WasmStorageType,
+            ) -> Result<GcLowered> {
+                let types = match ty {
+                    InterfaceType::Tuple(t) => cx.types[t].types.try_clone()?,
+                    _ => bad_type_info(),
+                };
+                let ($($t,)*) = self;
+                cx.alloc_struct(target, types.len(), |_cx, _field_tys| {
+                    let mut _out = Vec::with_capacity(types.len());
+                    let mut _types = types.iter();
+                    let mut _fts = _field_tys.iter();
+                    $(
+                        let fty = *_types.next().unwrap_or_else(bad_type_info);
+                        let ft = _fts.next().unwrap();
+                        _out.push($t.gc_lower_storage(_cx, fty, ft)?);
+                    )*
+                    Ok(_out)
+                })
+            }
         }
 
         #[allow(non_snake_case, reason = "macro-generated code")]
@@ -3035,6 +3782,88 @@ macro_rules! impl_component_ty_for_tuples {
                     let $t = $t::linear_lift_from_memory(cx, ty, &bytes[$t::ABI.next_field32_size(&mut _offset)..][..$t::SIZE32])?;
                 )*
                 Ok(($($t,)*))
+            }
+
+            fn gc_lift_flat(
+                cx: &mut LiftContext<'_>,
+                ty: InterfaceType,
+                core_tys: &mut core::slice::Iter<'_, WasmValType>,
+                src: &mut core::slice::Iter<'_, ValRaw>,
+                boxed_products: bool,
+            ) -> Result<Self> {
+                if boxed_products {
+                    let core_ty = gc_next_core_ty(core_tys)?;
+                    let raw = *src
+                        .next()
+                        .ok_or_else(|| format_err!("missing ValRaw during GC tuple lift"))?;
+                    let storage = GcLiftStorage::from_flat_raw(core_ty, raw)?;
+                    return Self::gc_lift_storage(cx, ty, storage);
+                }
+                let types = match ty {
+                    InterfaceType::Tuple(t) => &cx.types[t].types,
+                    _ => bad_type_info(),
+                };
+                let mut _types = types.iter();
+                Ok(($(
+                    $t::gc_lift_flat(
+                        cx,
+                        *_types.next().unwrap_or_else(bad_type_info),
+                        core_tys,
+                        src,
+                        false,
+                    )?,
+                )*))
+            }
+
+            fn gc_lift_named_list(
+                cx: &mut LiftContext<'_>,
+                ty: InterfaceType,
+                core_tys: &[WasmValType],
+                _boxed_products: bool,
+                src: &[ValRaw],
+            ) -> Result<Self> {
+                let types = match ty {
+                    InterfaceType::Tuple(t) => &cx.types[t].types,
+                    _ => bad_type_info(),
+                };
+                let mut _types = types.iter();
+                let mut _core = core_tys.iter();
+                let mut _src = src.iter();
+                let res = ($(
+                    $t::gc_lift_flat(
+                        cx,
+                        *_types.next().unwrap_or_else(bad_type_info),
+                        &mut _core,
+                        &mut _src,
+                        _boxed_products,
+                    )?,
+                )*);
+                ensure!(
+                    _core.next().is_none(),
+                    "unconsumed core result types during GC tuple lift"
+                );
+                Ok(res)
+            }
+
+            fn gc_lift_storage(
+                cx: &mut LiftContext<'_>,
+                ty: InterfaceType,
+                storage: GcLiftStorage,
+            ) -> Result<Self> {
+                let types = match ty {
+                    InterfaceType::Tuple(t) => &cx.types[t].types,
+                    _ => bad_type_info(),
+                };
+                let fields = storage.read_struct_fields(cx, types.len())?;
+                let mut _fields = fields.into_iter();
+                let mut _types = types.iter();
+                Ok(($(
+                    $t::gc_lift_storage(
+                        cx,
+                        *_types.next().unwrap_or_else(bad_type_info),
+                        _fields.next().unwrap(),
+                    )?,
+                )*))
             }
         }
 
@@ -3106,6 +3935,19 @@ where
         }
         Ok(())
     }
+
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        let element = match ty {
+            InterfaceType::FixedLengthList(ty) => cx.types[ty].element,
+            _ => bad_type_info(),
+        };
+        T::gc_lower_slice(cx, element, self, target)
+    }
 }
 
 unsafe impl<T, const N: usize> Lift for [T; N]
@@ -3140,6 +3982,20 @@ where
             offset += T::SIZE32;
             res
         })
+    }
+
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: GcLiftStorage,
+    ) -> Result<Self> {
+        let element = match ty {
+            InterfaceType::FixedLengthList(ty) => cx.types[ty].element,
+            _ => bad_type_info(),
+        };
+        let vec = T::gc_lift_list_from_storage(cx, element, storage)?;
+        vec.try_into()
+            .map_err(|v: Vec<T>| format_err!("expected fixed-length list of size {N}, got {}", v.len()))
     }
 }
 

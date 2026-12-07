@@ -479,6 +479,32 @@ unsafe impl Lower for ResourceAny {
         self.lower_to_index(cx, ty)?
             .linear_lower_to_memory(cx, InterfaceType::U32, offset)
     }
+
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut crate::component::func::GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<crate::component::func::GcLowered> {
+        match target {
+            wasmtime_environ::WasmStorageType::Val(wasmtime_environ::WasmValType::I32) => {
+                #[cfg(feature = "gc")]
+                {
+                    let idx = cx.lower_with_temp_context(|lower| self.lower_to_index(lower, ty))?;
+                    Ok(crate::component::func::GcLowered::raw(crate::ValRaw::u32(idx)))
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, ty);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
+            wasmtime_environ::WasmStorageType::Val(wasmtime_environ::WasmValType::Ref(_)) => {
+                bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
+            }
+            other => bail!("unexpected target `{other}` for resource"),
+        }
+    }
 }
 
 unsafe impl Lift for ResourceAny {
@@ -498,5 +524,16 @@ unsafe impl Lift for ResourceAny {
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         ResourceAny::lift_from_index(cx, ty, index)
+    }
+
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: crate::component::func::GcLiftStorage,
+    ) -> Result<Self> {
+        if let Ok(index) = storage.as_u32() {
+            return ResourceAny::lift_from_index(cx, ty, index);
+        }
+        bail!("GC `(ref extern)` HandleRef requires Subplan 03 rebase")
     }
 }

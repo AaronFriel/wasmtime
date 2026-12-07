@@ -483,10 +483,12 @@ impl StoreOpaque {
         &mut HandleCounter,
         &mut HostResourceData,
         Pin<&mut ComponentInstance>,
+        Option<&crate::runtime::vm::GcStore>,
     ) {
         let instance = instance.id();
         instance.assert_belongs_to(self.id());
-        let data = self.component_data_mut();
+        let (gc_store, store_data) = self.optional_gc_store_and_store_data_mut();
+        let data = &mut store_data.components;
         (
             &mut data.task_state,
             &mut data.component_host_table,
@@ -496,6 +498,7 @@ impl StoreOpaque {
                 .as_mut()
                 .unwrap()
                 .get_mut(),
+            gc_store,
         )
     }
 
