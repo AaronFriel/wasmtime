@@ -9,6 +9,9 @@ fn gc_engine() -> Result<Engine> {
     cfg.wasm_gc(true);
     cfg.wasm_function_references(true);
     cfg.wasm_component_model_gc(true);
+    cfg.wasm_component_model_async(true);
+    cfg.wasm_component_model_more_async_builtins(true);
+    cfg.wasm_component_model_async_stackful(true);
     Engine::new(&cfg)
 }
 
@@ -738,6 +741,158 @@ fn host_gc_resource_limiter_oom() -> Result<()> {
         .expect_err("2 MiB GC array lowering should fail under 256 KiB memory limiter");
     let msg = format!("{err:?}");
     assert!(!msg.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_concurrent_async_gc_during_await() -> Result<()> {
+    let component_wat = r#"
+(component
+  (type $packet_def (record (field "id" u32) (field "tag" string) (field "payload" (list u8))))
+  (import "packet" (type $packet (eq $packet_def)))
+  (import "async-work" (func $work async (param "p" $packet) (result $packet)))
+  (import "fast-async" (func $fast async (param "p" $packet) (result $packet)))
+
+  (core func $lower_work (canon lower (func $work) gc))
+  (core func $lower_fast (canon lower (func $fast) async gc))
+
+  (core module $m
+    (type $bytes (array i8))
+    (type $pkt_box (struct (field i32) (field (ref $bytes)) (field (ref $bytes))))
+    (type $out_box (struct (field (mut (ref null $pkt_box)))))
+    (import "" "async-work" (func $w (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))))
+    (import "" "fast-async" (func $f (param i32 (ref $bytes) (ref $bytes) (ref $out_box)) (result i32 (ref null extern))))
+    (import "" "task-return" (func $ret (param i32 (ref $bytes) (ref $bytes))))
+
+    (func (export "process") (param i32 (ref $bytes) (ref $bytes))
+      (local $live_tag (ref $bytes))
+      (local $live_payload (ref $bytes))
+      (local $out (ref $out_box))
+      (local $pkt (ref $pkt_box))
+      (local $status i32)
+      (local $handle (ref null extern))
+
+      ;; Keep live GC array references across the suspending host call.
+      (local.set $live_tag (local.get 1))
+      (local.set $live_payload (local.get 2))
+
+      (local.get 0)
+      (local.get 1)
+      (local.get 2)
+      (call $w)
+
+      ;; Also invoke async-lowered host import with gc_async_results_type out-param.
+      (local.set $out (struct.new $out_box (ref.null $pkt_box)))
+      (local.get $out)
+      (call $f)
+      (local.set $handle)
+      (local.set $status)
+      (if (i32.ne (i32.and (local.get $status) (i32.const 0xf)) (i32.const 2))
+        (then (unreachable)))
+      (local.set $pkt (ref.as_non_null (struct.get $out_box 0 (local.get $out))))
+
+      ;; Return values combining the post-await result and the surviving fiber-stack GC arrays.
+      (struct.get $pkt_box 0 (local.get $pkt))
+      (local.get $live_tag)
+      (struct.get $pkt_box 2 (local.get $pkt))
+      (call $ret))
+  )
+
+  (core func $task_return (canon task.return (result $packet) gc))
+  (core instance $i
+    (instantiate $m
+      (with "" (instance
+        (export "async-work" (func $lower_work))
+        (export "fast-async" (func $lower_fast))
+        (export "task-return" (func $task_return))))))
+
+  (func (export "process") async (param "p" $packet) (result $packet)
+    (canon lift (core func $i "process") async gc))
+)
+"#;
+
+    let engine = gc_engine()?;
+    let component = Component::new(&engine, component_wat)?;
+    let mut linker = Linker::new(&engine);
+
+    // Suspending concurrent host import that triggers full store GC mid-await while
+    // guest fiber holds live GC arrays on its Wasm stack.
+    linker.root().func_wrap_concurrent(
+        "async-work",
+        |accessor, (mut pkt,): (Packet,)| {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                accessor.with(|mut store| store.as_context_mut().gc(None))?;
+                tokio::task::yield_now().await;
+                pkt.id += 10;
+                pkt.payload.push(0x99);
+                Ok((pkt,))
+            })
+        },
+    )?;
+
+    // Immediately-returning async-lowered host import exercising `gc_async_results_type`
+    // out-param struct write and `(Status::Returned, null)` return tuple.
+    linker.root().func_wrap_concurrent(
+        "fast-async",
+        |_accessor, (mut pkt,): (Packet,)| {
+            Box::pin(async move {
+                pkt.id += 1;
+                pkt.payload.push(0xAA);
+                Ok((pkt,))
+            })
+        },
+    )?;
+
+    let mut store = Store::new(&engine, ());
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+
+    let input = Packet {
+        id: 5,
+        tag: "fiber-root".to_string(),
+        payload: vec![1, 2, 3],
+    };
+
+    let process_typed = instance.get_typed_func::<(Packet,), (Packet,)>(&mut store, "process")?;
+    let (out_typed,) = store
+        .run_concurrent(async |accessor| {
+            let call = process_typed.call_concurrent(accessor, (input.clone(),));
+            let res = call.await?;
+            accessor.with(|mut s| s.as_context_mut().gc(None))?;
+            wasmtime::error::Ok(res)
+        })
+        .await??;
+    assert_eq!(out_typed.id, 16);
+    assert_eq!(out_typed.tag, "fiber-root");
+    assert_eq!(out_typed.payload, vec![1, 2, 3, 0x99, 0xAA]);
+
+    // Also verify dynamic `Func::call_concurrent` + `Val` under forced GC.
+    let process_dyn = instance.get_func(&mut store, "process").unwrap();
+    let val_in = Val::Record(vec![
+        ("id".to_string(), Val::U32(100)),
+        ("tag".to_string(), Val::String("dyn-fiber".to_string())),
+        ("payload".to_string(), Val::List(vec![Val::U8(7)])),
+    ]);
+    let mut val_out = [Val::Bool(false)];
+    store
+        .run_concurrent(async |accessor| {
+            process_dyn
+                .call_concurrent(accessor, std::slice::from_ref(&val_in), &mut val_out)
+                .await
+        })
+        .await??;
+    assert_eq!(
+        val_out[0],
+        Val::Record(vec![
+            ("id".to_string(), Val::U32(111)),
+            ("tag".to_string(), Val::String("dyn-fiber".to_string())),
+            (
+                "payload".to_string(),
+                Val::List(vec![Val::U8(7), Val::U8(0x99), Val::U8(0xAA)]),
+            ),
+        ])
+    );
 
     Ok(())
 }

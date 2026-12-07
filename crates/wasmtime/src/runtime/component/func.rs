@@ -656,7 +656,7 @@ impl Func {
         if cx.is_gc() {
             #[cfg(feature = "gc")]
             {
-                let core_results: Vec<_> = cx.core_func_type().results().to_vec();
+                let core_results: Vec<_> = cx.core_gc_result_types().to_vec();
                 let tys = results_ty.types.try_clone()?;
                 let vals = if gc_flat_count_list(cx.types, &tys, max_flat).is_some() {
                     Val::lift_gc_slice(cx, &tys, &core_results, &src[..core_results.len()])?

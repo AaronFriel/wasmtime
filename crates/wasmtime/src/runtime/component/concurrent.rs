@@ -2205,7 +2205,7 @@ impl StoreOpaque {
             state,
             Box::new(move |_, _| bail_bug!("cannot lower params in sync call")),
             LiftResult {
-                lift: Box::new(move |_, _| bail_bug!("cannot lift result in sync call")),
+                lift: Box::new(move |_, _, _| bail_bug!("cannot lift result in sync call")),
                 ty: TypeTupleIndex::reserved_value(),
                 memory: None,
                 string_encoding: StringEncoding::Utf8,
@@ -3438,7 +3438,7 @@ impl Instance {
 
                     // SAFETY: `result_count` represents the number of core Wasm
                     // results returned, per `wasmparser`.
-                    let result = (lift.lift)(store, unsafe {
+                    let result = (lift.lift)(store, None, unsafe {
                         mem::transmute::<&[MaybeUninit<ValRaw>], &[ValRaw]>(
                             &storage[..result_count],
                         )
@@ -3643,7 +3643,7 @@ impl Instance {
                 Ok(())
             }),
             LiftResult {
-                lift: Box::new(move |store, src| {
+                lift: Box::new(move |store, _task_return_options, src| {
                     // SAFETY: See comment in closure passed as `lower_params`
                     // parameter above.
                     let mut store = token.as_context_mut(store);
@@ -3672,13 +3672,10 @@ impl Instance {
                     if sync_caller {
                         state.get_mut(thread.task)?.sync_result = SyncResult::Produced(
                             if let ResultInfo::Stack { result_count } = &result_info {
-                                match result_count {
-                                    0 => None,
-                                    1 => Some(my_src[0]),
-                                    _ => unreachable!(),
-                                }
+                                let count = usize::try_from(*result_count)?;
+                                my_src[..count].into()
                             } else {
-                                None
+                                SmallVec::new()
                             },
                         );
                     }
@@ -3785,7 +3782,7 @@ impl Instance {
         let param_count = usize::try_from(param_count)?;
         assert!(param_count <= MAX_FLAT_PARAMS);
         let result_count = usize::try_from(result_count)?;
-        assert!(result_count <= MAX_FLAT_RESULTS);
+        assert!(result_count <= crate::component::func::MAX_FLAT_GC_RESULTS);
 
         let task = state.get_mut(guest_thread.task)?;
         let callee_async_typed = task.async_typed;
@@ -3946,8 +3943,10 @@ impl Instance {
             // if any, has been stashed in `GuestTask::sync_result`.
             let state = store.0.concurrent_state_mut()?;
             let task = state.get_mut(guest_thread.task)?;
-            if let Some(Some(result)) = task.sync_result.take()? {
-                storage[0] = MaybeUninit::new(result);
+            if let Some(results) = task.sync_result.take()? {
+                for (slot, val) in storage.iter_mut().zip(results) {
+                    *slot = MaybeUninit::new(val);
+                }
             }
         }
 
@@ -4158,8 +4157,9 @@ impl Instance {
                     // specified per validation, so not invalid.
                     None => false,
                 },
-                // Always invalid as this isn't supported.
-                CanonicalOptionsDataModel::Gc { .. } => true,
+                // GC components validate memory absence and flat/overflow result
+                // layout statically; lifting handles `0..=16` flat or boxed GC results.
+                CanonicalOptionsDataModel::Gc { .. } => false,
             };
 
         if invalid {
@@ -4168,7 +4168,7 @@ impl Instance {
 
         log::trace!("task.return for {guest_thread:?}");
 
-        let result = (lift.lift)(store, storage)?;
+        let result = (lift.lift)(store, Some(options), storage)?;
         self.task_complete(store, guest_thread.task, result, Status::Returned)
     }
 
@@ -5752,12 +5752,12 @@ impl TableDebug for GuestThread {
 
 enum SyncResult {
     NotProduced,
-    Produced(Option<ValRaw>),
+    Produced(SmallVec<[ValRaw; 2]>),
     Taken,
 }
 
 impl SyncResult {
-    fn take(&mut self) -> Result<Option<Option<ValRaw>>> {
+    fn take(&mut self) -> Result<Option<SmallVec<[ValRaw; 2]>>> {
         Ok(match mem::replace(self, SyncResult::Taken) {
             SyncResult::NotProduced => None,
             SyncResult::Produced(val) => Some(val),
@@ -6115,7 +6115,9 @@ type RawLower =
 
 /// Type-erased closure to lift the result for a guest task.
 type RawLift = Box<
-    dyn FnOnce(&mut dyn VMStore, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>> + Send + Sync,
+    dyn FnOnce(&mut dyn VMStore, Option<OptionsIndex>, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>>
+        + Send
+        + Sync,
 >;
 
 /// Type erased result of a guest task which may be downcast to the expected
@@ -6981,7 +6983,9 @@ fn for_any_lower<
 
 /// Provide a type hint to compiler about the shape of a result lift closure.
 fn for_any_lift<
-    F: FnOnce(&mut dyn VMStore, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>> + Send + Sync,
+    F: FnOnce(&mut dyn VMStore, Option<OptionsIndex>, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>>
+        + Send
+        + Sync,
 >(
     fun: F,
 ) -> F {
@@ -7114,7 +7118,11 @@ pub(crate) fn prepare_call<T, R>(
     + Send
     + Sync
     + 'static,
-    lift_result: impl FnOnce(&mut StoreOpaque, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>>
+    lift_result: impl FnOnce(
+        &mut StoreOpaque,
+        Option<OptionsIndex>,
+        &[ValRaw],
+    ) -> Result<Box<dyn Any + Send + Sync>>
     + Send
     + Sync
     + 'static,
@@ -7147,8 +7155,8 @@ pub(crate) fn prepare_call<T, R>(
             lower_params(token.as_context_mut(store), params)
         })),
         LiftResult {
-            lift: Box::new(for_any_lift(move |store, result| {
-                lift_result(store, result)
+            lift: Box::new(for_any_lift(move |store, task_return_options, result| {
+                lift_result(store, task_return_options, result)
             })),
             ty: task_return_type,
             memory,

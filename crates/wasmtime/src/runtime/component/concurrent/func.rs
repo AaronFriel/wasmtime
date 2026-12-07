@@ -216,7 +216,7 @@ impl Func {
                     Self::lower_args(cx, &params, ty, params_out)
                 })
             },
-            move |store, results| {
+            move |store, task_return_options, results| {
                 let max_flat = if async_ {
                     MAX_FLAT_PARAMS
                 } else if is_gc {
@@ -224,7 +224,9 @@ impl Func {
                 } else {
                     MAX_FLAT_RESULTS
                 };
-                let results = Func::with_lift_context(instance, store, options, ty, |cx, ty| {
+                let lift_options = task_return_options.unwrap_or(options);
+                let results = Func::with_lift_context(instance, store, lift_options, ty, |cx, ty| {
+                    cx.set_use_params_as_gc_results(task_return_options.is_some());
                     Self::lift_results(cx, ty, results, max_flat)?.collect::<Result<Vec<_>>>()
                 })?;
                 Ok(Box::new(results))
@@ -492,9 +494,11 @@ where
                     lower(cx, ty, params_out)
                 })
             },
-            move |store, results| {
+            move |store, task_return_options, results| {
+                let lift_options = task_return_options.unwrap_or(options);
                 let result = if is_gc {
-                    Func::with_lift_context(instance, store, options, ty, |cx, ty| {
+                    Func::with_lift_context(instance, store, lift_options, ty, |cx, ty| {
+                        cx.set_use_params_as_gc_results(task_return_options.is_some());
                         Self::gc_lift_results(cx, ty, results)
                     })?
                 } else if Return::flatten_count() <= max_results {

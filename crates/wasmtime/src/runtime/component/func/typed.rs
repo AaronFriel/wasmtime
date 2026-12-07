@@ -451,7 +451,7 @@ where
     ) -> Result<Return> {
         #[cfg(feature = "gc")]
         {
-            let core_results: Vec<WasmValType> = cx.core_func_type().results().to_vec();
+            let core_results: Vec<WasmValType> = cx.core_gc_result_types().to_vec();
             let result_tys = match ty {
                 InterfaceType::Tuple(i) => cx.types[i].types.try_clone()?,
                 _ => bad_type_info(),

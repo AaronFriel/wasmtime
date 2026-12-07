@@ -428,6 +428,7 @@ pub struct LiftContext<'a> {
     gc_store: Option<&'a GcStore>,
     #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     engine: &'a Engine,
+    use_params_as_gc_results: bool,
 
     host_table: &'a mut HandleTable,
     handle_counter: &'a mut HandleCounter,
@@ -487,6 +488,7 @@ impl<'a> LiftContext<'a> {
             instance_handle,
             gc_store,
             engine,
+            use_params_as_gc_results: false,
             task_state,
             host_table,
             handle_counter,
@@ -534,6 +536,23 @@ impl<'a> LiftContext<'a> {
             .composite_type
             .inner
             .unwrap_func()
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn set_use_params_as_gc_results(&mut self, value: bool) {
+        self.use_params_as_gc_results = value;
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn core_gc_result_types(&self) -> &[wasmtime_environ::WasmValType] {
+        let ft = self.core_func_type();
+        if self.use_params_as_gc_results {
+            ft.params()
+        } else {
+            ft.results()
+        }
     }
 
     /// Returns the entire contents of linear memory for this set of lifting
