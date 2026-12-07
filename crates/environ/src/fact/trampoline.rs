@@ -3117,12 +3117,17 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // TODO: subtyping
         assert_eq!(src_ty.fields.len(), dst_ty.fields.len());
 
+        let (nested_src, src_local) = self.nested_gc_ref_src(src).unzip();
+        let src = nested_src.as_ref().unwrap_or(src);
+        let nested_dst = self.nested_gc_ref_dst(dst);
+        let dst = nested_dst.as_ref().unwrap_or(dst);
+
         // First a map is made of the source fields to where they're coming
         // from (e.g. which offset or which locals). This map is keyed by the
         // fields' names
         let mut src_fields = HashMap::new();
         for (i, src) in src
-            .record_field_srcs(self.types, src_ty.fields.iter().map(|f| f.ty))
+            .aggregate_field_srcs(self.types, src_ty.fields.iter().map(|f| f.ty))
             .enumerate()
         {
             let field = &src_ty.fields[i];
@@ -3137,13 +3142,20 @@ impl<'a, 'b> Compiler<'a, 'b> {
         // will panic if the field isn't found.
         //
         // TODO: should that lookup be fallible with subtyping?
-        for (i, dst) in dst
-            .record_field_dsts(self.types, dst_ty.fields.iter().map(|f| f.ty))
-            .enumerate()
-        {
+        let (dsts, dst_struct) =
+            dst.aggregate_field_dsts(self.types, dst_ty.fields.iter().map(|f| f.ty));
+        for (i, dst) in dsts.enumerate() {
             let field = &dst_ty.fields[i];
             let (src, src_ty) = &src_fields[&field.name];
             self.translate(src_ty, src, &field.ty, &dst);
+        }
+
+        if let Some(ty) = dst_struct {
+            self.instruction(StructNew(ty));
+        }
+
+        if let Some(local) = src_local {
+            self.free_temp_local(local);
         }
     }
 
@@ -3447,7 +3459,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 DiscriminantSize::Size2 => self.i32_load16u(mem),
                 DiscriminantSize::Size4 => self.i32_load(mem),
             },
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+            Source::Struct(s) => self.struct_get_u(s),
+            Source::GcRef(_) | Source::Array(_) => todo!("CM+GC"),
         }
         let tmp = self.local_tee_new_tmp(ValType::I32);
 
@@ -3473,7 +3486,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     DiscriminantSize::Size4 => self.i32_store(mem),
                 }
             }
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
+            Destination::Struct(_) => {
+                self.local_get_tmp(&tmp);
+            }
+            Destination::GcRef(_) | Destination::Array(_) => {
                 todo!("CM+GC")
             }
         }

@@ -1055,12 +1055,11 @@ impl Options {
                 | InterfaceType::Enum(_)
                 | InterfaceType::Flags(_) => Lowering::Scalars(flat.memory32),
 
-                InterfaceType::Tuple(_) => Lowering::GcRef,
+                InterfaceType::Tuple(_) | InterfaceType::Record(_) => Lowering::GcRef,
 
                 // These also lower to a reference, but FACT cannot translate
                 // them yet.
                 InterfaceType::String
-                | InterfaceType::Record(_)
                 | InterfaceType::Variant(_)
                 | InterfaceType::List(_)
                 | InterfaceType::Map(_)
