@@ -239,8 +239,167 @@ fn get_mut_by_index_from(
     }
 }
 
+#[cfg(feature = "gc")]
+#[derive(Clone)]
+enum GcFutureWriteVal {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    Any(Option<crate::OwnedRooted<crate::AnyRef>>),
+    Extern(Option<crate::OwnedRooted<crate::ExternRef>>),
+}
+
+#[cfg(feature = "gc")]
+impl GcFutureWriteVal {
+    fn from_raw(
+        store: &mut StoreOpaque,
+        ty: wasmtime_environ::WasmValType,
+        raw: ValRaw,
+    ) -> Result<Self> {
+        use wasmtime_environ::{WasmHeapTopType, WasmValType};
+        Ok(match ty {
+            WasmValType::I32 => Self::I32(raw.get_i32()),
+            WasmValType::I64 => Self::I64(raw.get_i64()),
+            WasmValType::F32 => Self::F32(raw.get_f32()),
+            WasmValType::F64 => Self::F64(raw.get_f64()),
+            WasmValType::Ref(r) => match r.heap_type.top() {
+                WasmHeapTopType::Extern => {
+                    let raw_u32 = raw.get_externref();
+                    if !r.nullable && raw_u32 == 0 {
+                        bail!(Trap::NullReference);
+                    }
+                    Self::Extern(func::gc_root_extern_ref(store, raw_u32)?)
+                }
+                _ => {
+                    let raw_u32 = raw.get_anyref();
+                    if !r.nullable && raw_u32 == 0 {
+                        bail!(Trap::NullReference);
+                    }
+                    Self::Any(func::gc_root_any_ref(store, raw_u32)?)
+                }
+            },
+            WasmValType::V128 => bail!("unexpected v128 in GC future payload"),
+        })
+    }
+
+    fn to_gc_storage_read(&self, store: &StoreOpaque) -> Result<func::GcStorageRead> {
+        Ok(match self {
+            Self::I32(v) => func::GcStorageRead::I32(*v),
+            Self::I64(v) => func::GcStorageRead::I64(*v),
+            Self::F32(v) => func::GcStorageRead::F32(*v),
+            Self::F64(v) => func::GcStorageRead::F64(*v),
+            Self::Any(opt) => func::GcStorageRead::Ref(
+                opt.as_ref()
+                    .map(|r| Ok::<_, Error>(r.vm_gc_ref(store)?.unchecked_copy()))
+                    .transpose()?,
+            ),
+            Self::Extern(opt) => func::GcStorageRead::Ref(
+                opt.as_ref()
+                    .map(|r| Ok::<_, Error>(r.vm_gc_ref(store)?.unchecked_copy()))
+                    .transpose()?,
+            ),
+        })
+    }
+}
+
+#[derive(Clone)]
+enum GuestTransmitBuffer {
+    Linear {
+        address: usize,
+    },
+    #[cfg(feature = "gc")]
+    GcStream {
+        array: Option<crate::OwnedRooted<crate::ArrayRef>>,
+        offset: usize,
+    },
+    #[cfg(feature = "gc")]
+    GcFutureRead {
+        out_struct: Option<crate::OwnedRooted<crate::StructRef>>,
+    },
+    #[cfg(feature = "gc")]
+    GcFutureWrite {
+        value: Option<GcFutureWriteVal>,
+    },
+}
+
+impl GuestTransmitBuffer {
+    fn advance(&self, count: usize, item_size: usize) -> Result<Self> {
+        Ok(match self {
+            Self::Linear { address } => Self::Linear {
+                address: address
+                    .checked_add(
+                        count
+                            .checked_mul(item_size)
+                            .ok_or_else(|| format_err!("transmit buffer address overflow"))?,
+                    )
+                    .ok_or_else(|| format_err!("transmit buffer address overflow"))?,
+            },
+            #[cfg(feature = "gc")]
+            Self::GcStream { array, offset } => Self::GcStream {
+                array: array.clone(),
+                offset: offset
+                    .checked_add(count)
+                    .ok_or_else(|| format_err!("stream array offset overflow"))?,
+            },
+            #[cfg(feature = "gc")]
+            Self::GcFutureRead { out_struct } => Self::GcFutureRead {
+                out_struct: if count == 0 { out_struct.clone() } else { None },
+            },
+            #[cfg(feature = "gc")]
+            Self::GcFutureWrite { value } => Self::GcFutureWrite {
+                value: if count == 0 { value.clone() } else { None },
+            },
+        })
+    }
+}
+
+#[cfg(feature = "gc")]
+fn extract_gc_storage_reads(
+    store: &StoreOpaque,
+    buf: &GuestTransmitBuffer,
+    guest_offset: usize,
+    count: usize,
+) -> Result<Vec<func::GcStorageRead>> {
+    match buf {
+        GuestTransmitBuffer::Linear { .. } => Ok(Vec::new()),
+        GuestTransmitBuffer::GcStream { array, offset } => {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let array = array
+                .as_ref()
+                .ok_or_else(|| format_err!("expected non-null stream array"))?;
+            let start = offset
+                .checked_add(guest_offset)
+                .ok_or_else(|| format_err!("stream array offset overflow"))?;
+            if let Ok(bytes) = array.i8_slice(store, start, count) {
+                return Ok(bytes.iter().copied().map(func::GcStorageRead::I8).collect());
+            }
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let idx = u32::try_from(start + i)?;
+                out.push(func::gc_read_array_elem(store, array, idx)?);
+            }
+            Ok(out)
+        }
+        GuestTransmitBuffer::GcFutureWrite { value } => {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let Some(val) = value else {
+                bail!("missing value for GC future read");
+            };
+            Ok(vec![val.to_gc_storage_read(store)?])
+        }
+        GuestTransmitBuffer::GcFutureRead { .. } => {
+            bail_bug!("unexpected GcFutureRead in WriteState")
+        }
+    }
+}
+
 /// Lowers items from the `buffer` of a host `{Stream,Future}Producer` `P` into
-/// a guest's linear memory, where `T` is `P::Item`.
+/// a guest's linear memory or GC heap buffer, where `T` is `P::Item`.
 ///
 /// `Lower` requires `T::typecheck` to pass for `ty`'s payload, but no check is
 /// done here. `ty` is the type of the read end's entry in the guest's handle
@@ -251,30 +410,108 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
     instance: Instance,
     options: OptionsIndex,
     ty: TransmitIndex,
-    address: usize,
+    guest_buf: &GuestTransmitBuffer,
+    guest_offset: usize,
     count: usize,
     buffer: &mut B,
 ) -> Result<()> {
     let count = buffer.remaining().len().min(count);
 
-    let lower = &mut if T::MAY_REQUIRE_REALLOC {
-        LowerContext::new(store.as_context_mut(), options, instance)
-    } else {
-        LowerContext::new_without_realloc(store.as_context_mut(), options, instance)
-    };
+    match guest_buf {
+        GuestTransmitBuffer::Linear { address } => {
+            let address = address + (T::SIZE32 * guest_offset);
+            let lower = &mut if T::MAY_REQUIRE_REALLOC {
+                LowerContext::new(store.as_context_mut(), options, instance)
+            } else {
+                LowerContext::new_without_realloc(store.as_context_mut(), options, instance)
+            };
 
-    // Note that validation only happens with operations that have a payload.
-    if let Some(ty) = ty.payload(lower.types).copied() {
-        if address % usize::try_from(T::ALIGN32)? != 0 {
-            bail!("read pointer not aligned");
+            // Note that validation only happens with operations that have a payload.
+            if let Some(ty) = ty.payload(lower.types).copied() {
+                if address % usize::try_from(T::ALIGN32)? != 0 {
+                    bail!("read pointer not aligned");
+                }
+                lower
+                    .as_slice()
+                    .get(address..)
+                    .and_then(|b| b.get(..T::SIZE32 * count))
+                    .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
+
+                T::linear_store_list_to_memory(lower, ty, address, &buffer.remaining()[..count])?;
+            }
         }
-        lower
-            .as_slice()
-            .get(address..)
-            .and_then(|b| b.get(..T::SIZE32 * count))
-            .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
-
-        T::linear_store_list_to_memory(lower, ty, address, &buffer.remaining()[..count])?;
+        #[cfg(feature = "gc")]
+        GuestTransmitBuffer::GcStream { array, offset } => {
+            let payload_ty = ty
+                .payload(instance.id().get(store.0).component().types())
+                .copied();
+            if count > 0 {
+                if let Some(elem_ty) = payload_ty {
+                    let array = array
+                        .as_ref()
+                        .ok_or_else(|| format_err!("expected non-null stream array"))?;
+                    let start = offset
+                        .checked_add(guest_offset)
+                        .ok_or_else(|| format_err!("stream array offset overflow"))?;
+                    if TypeId::of::<T>() == TypeId::of::<u8>()
+                        && matches!(elem_ty, InterfaceType::U8 | InterfaceType::S8)
+                    {
+                        let dst = array.i8_slice_mut(store.0, start, count)?;
+                        // SAFETY: guarded by `TypeId::of::<T>() == TypeId::of::<u8>()` above.
+                        let src = unsafe {
+                            core::slice::from_raw_parts(
+                                buffer.remaining().as_ptr().cast::<u8>(),
+                                count,
+                            )
+                        };
+                        dst.copy_from_slice(src);
+                    } else {
+                        let lower = &mut LowerContext::new_without_realloc(
+                            store.as_context_mut(),
+                            options,
+                            instance,
+                        );
+                        for i in 0..count {
+                            let idx = u32::try_from(start + i)?;
+                            let item = &buffer.remaining()[i];
+                            func::gc_write_array_elem_with(lower, array, idx, |gcx, target| {
+                                Ok(func::GcLowered::from_inner(
+                                    item.gc_lower_storage(gcx, elem_ty, target)?.inner,
+                                ))
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "gc")]
+        GuestTransmitBuffer::GcFutureRead { out_struct } => {
+            let payload_ty = ty
+                .payload(instance.id().get(store.0).component().types())
+                .copied();
+            if count > 0 {
+                if let Some(payload_ty) = payload_ty {
+                    let out_struct = out_struct
+                        .as_ref()
+                        .ok_or_else(|| format_err!("expected non-null future out struct"))?;
+                    let lower = &mut LowerContext::new_without_realloc(
+                        store.as_context_mut(),
+                        options,
+                        instance,
+                    );
+                    let item = &buffer.remaining()[0];
+                    func::GcLowerContext::write_struct_field0(lower, out_struct, |gcx, field0_ty| {
+                        Ok(func::GcLowered::from_inner(
+                            item.gc_lower_storage(gcx, payload_ty, field0_ty)?.inner,
+                        ))
+                    })?;
+                }
+            }
+        }
+        #[cfg(feature = "gc")]
+        GuestTransmitBuffer::GcFutureWrite { .. } => {
+            bail_bug!("unexpected GcFutureWrite in ReadState");
+        }
     }
 
     buffer.skip(count);
@@ -286,8 +523,10 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
     lift: &mut LiftContext<'_>,
     ty: Option<InterfaceType>,
     buffer: &mut B,
-    address: usize,
+    guest_buf: &GuestTransmitBuffer,
+    guest_offset: usize,
     count: usize,
+    #[cfg(feature = "gc")] gc_reads: Vec<func::GcStorageRead>,
 ) -> Result<()> {
     let count = count.min(buffer.remaining_capacity());
     if T::IS_RUST_UNIT_TYPE {
@@ -302,16 +541,32 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
             Some(ty) => ty,
             None => bail_bug!("type required for non-unit lift"),
         };
-        if address % usize::try_from(T::ALIGN32)? != 0 {
-            bail!("write pointer not aligned");
-        }
-        lift.memory()
-            .get(address..)
-            .and_then(|b| b.get(..T::SIZE32 * count))
-            .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
+        match guest_buf {
+            GuestTransmitBuffer::Linear { address } => {
+                let address = address + (T::SIZE32 * guest_offset);
+                if address % usize::try_from(T::ALIGN32)? != 0 {
+                    bail!("write pointer not aligned");
+                }
+                lift.memory()
+                    .get(address..)
+                    .and_then(|b| b.get(..T::SIZE32 * count))
+                    .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
 
-        let list = &WasmList::new(address, count, lift, ty)?;
-        T::linear_lift_into_from_memory(lift, list, &mut Extender(buffer))?
+                let list = &WasmList::new(address, count, lift, ty)?;
+                T::linear_lift_into_from_memory(lift, list, &mut Extender(buffer))?
+            }
+            #[cfg(feature = "gc")]
+            GuestTransmitBuffer::GcStream { .. } | GuestTransmitBuffer::GcFutureWrite { .. } => {
+                for read in gc_reads.into_iter().take(count) {
+                    let val = T::gc_lift_storage(lift, ty, func::GcLiftStorage::from_read(read))?;
+                    Extender(buffer).extend(iter::once(val));
+                }
+            }
+            #[cfg(feature = "gc")]
+            GuestTransmitBuffer::GcFutureRead { .. } => {
+                bail_bug!("unexpected GcFutureRead in WriteState");
+            }
+        }
     }
     Ok(())
 }
@@ -488,30 +743,46 @@ impl<D: 'static> DirectDestination<'_, D> {
             .concurrent_state_mut()?
             .get_mut(self.id)?;
 
-        let &ReadState::GuestReady {
-            address,
-            count,
-            options,
-            instance,
-            ..
-        } = &transmit.read
-        else {
-            bail_bug!("expected ReadState::GuestReady")
+        let (buffer, count, options, instance) = match &transmit.read {
+            ReadState::GuestReady {
+                buffer,
+                count,
+                options,
+                instance,
+                ..
+            } => (buffer.clone(), *count, *options, *instance),
+            _ => bail_bug!("expected ReadState::GuestReady"),
         };
 
         let &WriteState::HostReady { guest_offset, .. } = &transmit.write else {
             bail_bug!("expected WriteState::HostReady")
         };
 
-        let memory = instance.options_memory_range_mut(
-            self.store.0,
-            options,
-            address + guest_offset.as_usize(),
-            count.as_usize() - guest_offset.as_usize(),
-        );
-        match memory {
-            Some(memory) => Ok(memory),
-            None => bail_bug!("guest buffer unexpectedly out of bounds"),
+        let rem = count.as_usize() - guest_offset.as_usize();
+        match buffer {
+            GuestTransmitBuffer::Linear { address } => {
+                let memory = instance.options_memory_range_mut(
+                    self.store.0,
+                    options,
+                    address + guest_offset.as_usize(),
+                    rem,
+                );
+                match memory {
+                    Some(memory) => Ok(memory),
+                    None => bail_bug!("guest buffer unexpectedly out of bounds"),
+                }
+            }
+            #[cfg(feature = "gc")]
+            GuestTransmitBuffer::GcStream {
+                array: Some(array),
+                offset,
+            } => array.i8_slice_mut(self.store.0, offset + guest_offset.as_usize(), rem),
+            #[cfg(feature = "gc")]
+            GuestTransmitBuffer::GcStream { array: None, .. }
+            | GuestTransmitBuffer::GcFutureRead { .. }
+            | GuestTransmitBuffer::GcFutureWrite { .. } => {
+                bail_bug!("expected non-null GC byte array for DirectDestination")
+            }
         }
     }
 
@@ -896,16 +1167,24 @@ impl<'a, T> Source<'a, T> {
                 bail_bug!("expected ReadState::HostReady");
             };
 
-            let &WriteState::GuestReady {
-                ty,
-                address,
-                count,
-                options,
-                instance,
-                ..
-            } = &transmit.write
-            else {
-                bail_bug!("expected WriteState::GuestReady");
+            let (ty, guest_buf, count, options, instance) = match &transmit.write {
+                WriteState::GuestReady {
+                    ty,
+                    buffer,
+                    count,
+                    options,
+                    instance,
+                    ..
+                } => (*ty, buffer.clone(), *count, *options, *instance),
+                _ => bail_bug!("expected WriteState::GuestReady"),
+            };
+
+            let count_to_lift = (count.as_usize() - guest_offset.as_usize()).min(buffer.remaining_capacity());
+            #[cfg(feature = "gc")]
+            let gc_reads = if !T::IS_RUST_UNIT_TYPE {
+                extract_gc_storage_reads(store.0, &guest_buf, guest_offset.as_usize(), count_to_lift)?
+            } else {
+                Vec::new()
             };
 
             let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
@@ -915,8 +1194,11 @@ impl<'a, T> Source<'a, T> {
                 cx,
                 ty.copied(),
                 buffer,
-                address + (T::SIZE32 * guest_offset.as_usize()),
-                count.as_usize() - guest_offset.as_usize(),
+                &guest_buf,
+                guest_offset.as_usize(),
+                count_to_lift,
+                #[cfg(feature = "gc")]
+                gc_reads,
             )?;
 
             let transmit = store.0.concurrent_state_mut()?.get_mut(self.id)?;
@@ -1003,28 +1285,44 @@ impl<D: 'static> DirectSource<'_, D> {
             .concurrent_state_mut()?
             .get_mut(self.id)?;
 
-        let &WriteState::GuestReady {
-            address,
-            count,
-            options,
-            instance,
-            ..
-        } = &transmit.write
-        else {
-            bail_bug!("expected WriteState::GuestReady")
+        let (buffer, count, options, instance) = match &transmit.write {
+            WriteState::GuestReady {
+                buffer,
+                count,
+                options,
+                instance,
+                ..
+            } => (buffer.clone(), *count, *options, *instance),
+            _ => bail_bug!("expected WriteState::GuestReady"),
         };
 
         let &ReadState::HostReady { guest_offset, .. } = &transmit.read else {
             bail_bug!("expected ReadState::HostReady")
         };
 
-        let memory = instance
-            .options_memory(self.store.0, options)
-            .get(address + guest_offset.as_usize()..)
-            .and_then(|b| b.get(..(count.as_usize() - guest_offset.as_usize())));
-        match memory {
-            Some(memory) => Ok(memory),
-            None => bail_bug!("guest buffer unexpectedly out of bounds"),
+        let rem = count.as_usize() - guest_offset.as_usize();
+        match buffer {
+            GuestTransmitBuffer::Linear { address } => {
+                let memory = instance
+                    .options_memory(self.store.0, options)
+                    .get(address + guest_offset.as_usize()..)
+                    .and_then(|b| b.get(..rem));
+                match memory {
+                    Some(memory) => Ok(memory),
+                    None => bail_bug!("guest buffer unexpectedly out of bounds"),
+                }
+            }
+            #[cfg(feature = "gc")]
+            GuestTransmitBuffer::GcStream {
+                array: Some(array),
+                offset,
+            } => array.i8_slice(self.store.0, offset + guest_offset.as_usize(), rem),
+            #[cfg(feature = "gc")]
+            GuestTransmitBuffer::GcStream { array: None, .. }
+            | GuestTransmitBuffer::GcFutureRead { .. }
+            | GuestTransmitBuffer::GcFutureWrite { .. } => {
+                bail_bug!("expected non-null GC byte array for DirectSource")
+            }
         }
     }
 
@@ -1592,6 +1890,18 @@ unsafe impl<T: ComponentType> func::Lower for FutureReader<T> {
         lower_future_to_index(self.idx, cx, ty, self.producer_type_match_checked)?
             .linear_lower_to_memory(cx, InterfaceType::U32, offset)
     }
+
+    #[cfg(feature = "gc")]
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut func::GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<func::GcLowered> {
+        func::gc_lower_async_handle_storage(cx, ty, target, |lower| {
+            lower_future_to_index(self.idx, lower, ty, self.producer_type_match_checked)
+        })
+    }
 }
 
 // SAFETY: See the comment on the `ComponentType` `impl` for this type.
@@ -1612,6 +1922,17 @@ unsafe impl<T: ComponentType> func::Lift for FutureReader<T> {
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         Self::lift_from_index(cx, ty, index)
+    }
+
+    #[cfg(feature = "gc")]
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: func::GcLiftStorage,
+    ) -> Result<Self> {
+        func::gc_lift_async_handle_storage(cx, ty, storage, |lift, index| {
+            Self::lift_from_index(lift, ty, index)
+        })
     }
 }
 
@@ -1970,6 +2291,18 @@ unsafe impl<T: ComponentType> func::Lower for StreamReader<T> {
         lower_stream_to_index(self.idx, cx, ty, self.producer_type_match_checked)?
             .linear_lower_to_memory(cx, InterfaceType::U32, offset)
     }
+
+    #[cfg(feature = "gc")]
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut func::GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<func::GcLowered> {
+        func::gc_lower_async_handle_storage(cx, ty, target, |lower| {
+            lower_stream_to_index(self.idx, lower, ty, self.producer_type_match_checked)
+        })
+    }
 }
 
 // SAFETY: See the comment on the `ComponentType` `impl` for this type.
@@ -1990,6 +2323,17 @@ unsafe impl<T: ComponentType> func::Lift for StreamReader<T> {
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         Self::lift_from_index(cx, ty, index)
+    }
+
+    #[cfg(feature = "gc")]
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: func::GcLiftStorage,
+    ) -> Result<Self> {
+        func::gc_lift_async_handle_storage(cx, ty, storage, |lift, index| {
+            Self::lift_from_index(lift, ty, index)
+        })
     }
 }
 
@@ -2162,6 +2506,18 @@ unsafe impl func::Lower for ErrorContext {
             offset,
         )
     }
+
+    #[cfg(feature = "gc")]
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut func::GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<func::GcLowered> {
+        func::gc_lower_async_handle_storage(cx, ty, target, |lower| {
+            lower_error_context_to_index(self.rep, lower, ty)
+        })
+    }
 }
 
 // SAFETY: See the comment on the `ComponentType` `impl` for this type.
@@ -2182,6 +2538,17 @@ unsafe impl func::Lift for ErrorContext {
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         Self::lift_from_index(cx, ty, index)
+    }
+
+    #[cfg(feature = "gc")]
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: func::GcLiftStorage,
+    ) -> Result<Self> {
+        func::gc_lift_async_handle_storage(cx, ty, storage, |lift, index| {
+            Self::lift_from_index(lift, ty, index)
+        })
     }
 }
 
@@ -2280,7 +2647,7 @@ enum WriteState {
         ty: TransmitIndex,
         flat_abi: Option<FlatAbi>,
         options: OptionsIndex,
-        address: usize,
+        buffer: GuestTransmitBuffer,
         count: ItemCount,
         handle: u32,
     },
@@ -2318,7 +2685,7 @@ enum ReadState {
         flat_abi: Option<FlatAbi>,
         instance: Instance,
         options: OptionsIndex,
-        address: usize,
+        buffer: GuestTransmitBuffer,
         count: ItemCount,
         handle: u32,
     },
@@ -3154,7 +3521,7 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
             ty,
             flat_abi,
             options,
-            address,
+            buffer,
             count,
             handle,
             instance,
@@ -3175,6 +3542,7 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
             let old_remaining = producer.with(|p| p.buffer.remaining().len())?;
             let accept = {
                 let producer = producer.clone();
+                let buffer_for_accept = buffer.clone();
                 move |mut store: StoreContextMut<D>| {
                     let mut state = producer.take()?;
                     lower::<T, B, D>(
@@ -3182,7 +3550,8 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                         instance,
                         options,
                         ty,
-                        address + (T::SIZE32 * guest_offset.as_usize()),
+                        &buffer_for_accept,
+                        guest_offset.as_usize(),
                         count.as_usize() - guest_offset.as_usize(),
                         &mut state.buffer,
                     )?;
@@ -3245,7 +3614,7 @@ async fn write<D: 'static, P: Send + 'static, T: func::Lower + 'static, B: Write
                     ty,
                     flat_abi,
                     options,
-                    address,
+                    buffer,
                     count: ItemCount::new_usize(count)?,
                     handle,
                     instance,
@@ -3423,7 +3792,7 @@ impl Instance {
         }
     }
 
-    /// Copy `count` items from `read_address` to `write_address` for the
+    /// Copy `count` items from `write_buffer` to `read_buffer` for the
     /// specified stream or future.
     fn copy<T: 'static>(
         store: StoreContextMut<T>,
@@ -3431,11 +3800,11 @@ impl Instance {
         write_runtime_instance: RuntimeInstance,
         write_ty: TransmitIndex,
         write_options: OptionsIndex,
-        write_address: usize,
+        write_buffer: &GuestTransmitBuffer,
         read_runtime_instance: RuntimeInstance,
         read_ty: TransmitIndex,
         read_options: OptionsIndex,
-        read_address: usize,
+        read_buffer: &GuestTransmitBuffer,
         count: ItemCount,
         rep: u32,
     ) -> Result<()> {
@@ -3447,57 +3816,16 @@ impl Instance {
         let read_types = read_component.types();
         let count = count.as_usize();
 
-        // Double-check that both buffers are properly aligned and in-bounds.
-        // This was already validated in `check_bounds` when the read/write was
-        // issued, so failure here is a bug.
-        //
-        // FIXME(#4311): this and the rest of this function use the 32-bit
-        // layout of payloads, which needs memory64 handling.
         let write_payload_ty = write_ty.payload(write_types);
         let write_abi = match write_payload_ty {
             Some(ty) => write_types.canonical_abi(ty),
             None => &CanonicalAbiInfo::ZERO,
         };
-        let write_length_in_bytes = match flat_abi {
-            Some(abi) => usize::try_from(abi.size)? * count,
-            None => usize::try_from(write_abi.size32)? * count,
-        };
-        if write_payload_ty.is_some() {
-            if write_address % usize::try_from(write_abi.align32)? != 0 {
-                bail_bug!("write pointer not aligned");
-            }
-            if write_instance
-                .options_memory(store, write_options)
-                .get(write_address..)
-                .and_then(|b| b.get(..write_length_in_bytes))
-                .is_none()
-            {
-                bail_bug!("write pointer out of bounds");
-            }
-        }
-
         let read_payload_ty = read_ty.payload(read_types);
         let read_abi = match read_payload_ty {
             Some(ty) => read_types.canonical_abi(ty),
             None => &CanonicalAbiInfo::ZERO,
         };
-        let read_length_in_bytes = match flat_abi {
-            Some(abi) => usize::try_from(abi.size)? * count,
-            None => usize::try_from(read_abi.size32)? * count,
-        };
-        if read_payload_ty.is_some() {
-            if read_address % usize::try_from(read_abi.align32)? != 0 {
-                bail_bug!("read pointer not aligned");
-            }
-            if read_instance
-                .options_memory(store, read_options)
-                .get(read_address..)
-                .and_then(|b| b.get(..read_length_in_bytes))
-                .is_none()
-            {
-                bail_bug!("read pointer out of bounds");
-            }
-        }
 
         if write_runtime_instance == read_runtime_instance
             && !allow_intra_component_read_write(write_payload_ty)
@@ -3507,120 +3835,341 @@ impl Instance {
             )
         }
 
-        match (write_ty, read_ty) {
-            (TransmitIndex::Future(_), TransmitIndex::Future(_)) => {
-                if count != 1 {
-                    bail_bug!("futures can only send 1 item");
-                }
-
-                let val = write_payload_ty
-                    .map(|ty| {
-                        let lift = &mut LiftContext::new(store, write_options, write_instance)?;
-                        let bytes = &lift.memory()[write_address..][..write_length_in_bytes];
-                        Val::load(lift, *ty, bytes)
-                    })
-                    .transpose()?;
-
-                if let Some(val) = val {
-                    let lower =
-                        &mut LowerContext::new(store.as_context_mut(), read_options, read_instance);
-                    let ptr = func::validate_inbounds_dynamic(
-                        read_abi,
-                        lower.as_slice(),
-                        &ValRaw::u32(read_address.try_into()?),
-                    )?;
-                    let ty = match read_payload_ty {
-                        Some(ty) => ty,
-                        None => bail_bug!("expected read payload type to be present"),
-                    };
-                    val.store(lower, *ty, ptr)?;
-                }
-            }
-            (TransmitIndex::Stream(_), TransmitIndex::Stream(_)) => {
-                if write_length_in_bytes == 0 {
-                    return Ok(());
-                }
-                let write_payload_ty = match write_payload_ty {
-                    Some(ty) => ty,
-                    None => bail_bug!("expected write payload type to be present"),
+        match (write_buffer, read_buffer) {
+            (
+                &GuestTransmitBuffer::Linear {
+                    address: write_address,
+                },
+                &GuestTransmitBuffer::Linear {
+                    address: read_address,
+                },
+            ) => {
+                // Double-check that both buffers are properly aligned and in-bounds.
+                // This was already validated in `check_bounds` when the read/write was
+                // issued, so failure here is a bug.
+                //
+                // FIXME(#4311): this and the rest of this function use the 32-bit
+                // layout of payloads, which needs memory64 handling.
+                let write_length_in_bytes = match flat_abi {
+                    Some(abi) => usize::try_from(abi.size)? * count,
+                    None => usize::try_from(write_abi.size32)? * count,
                 };
-                let read_payload_ty = match read_payload_ty {
-                    Some(ty) => ty,
-                    None => bail_bug!("expected read payload type to be present"),
-                };
-                let lift = &mut LiftContext::new(&mut **store, write_options, write_instance)?;
-                if let Some(abi) = flat_abi {
-                    // The host copies these bytes itself rather than wasm, so
-                    // charge them against hostcall fuel.
-                    lift.consume_fuel_array(count, usize::try_from(abi.size)?)?;
-
-                    // Fast path memcpy for "flat" (i.e. no pointers or handles) payloads:
-                    let store_opaque = &mut **store;
-
-                    assert_eq!(read_length_in_bytes, write_length_in_bytes);
-
-                    if read_instance
-                        .options_memory(store_opaque, read_options)
-                        .as_ptr()
-                        == write_instance
-                            .options_memory(store_opaque, write_options)
-                            .as_ptr()
+                if write_payload_ty.is_some() {
+                    if write_address % usize::try_from(write_abi.align32)? != 0 {
+                        bail_bug!("write pointer not aligned");
+                    }
+                    if write_instance
+                        .options_memory(store, write_options)
+                        .get(write_address..)
+                        .and_then(|b| b.get(..write_length_in_bytes))
+                        .is_none()
                     {
-                        let memory = read_instance.options_memory_mut(store_opaque, read_options);
-                        memory.copy_within(
-                            write_address..write_address + write_length_in_bytes,
-                            read_address,
-                        );
-                    } else {
-                        let src = write_instance.options_memory(store_opaque, write_options)
-                            [write_address..][..write_length_in_bytes]
-                            .as_ptr();
-                        let dst = read_instance
-                            .options_memory_range_mut(
-                                store_opaque,
-                                read_options,
-                                read_address,
-                                read_length_in_bytes,
-                            )
-                            .unwrap()
-                            .as_mut_ptr();
+                        bail_bug!("write pointer out of bounds");
+                    }
+                }
 
-                        // SAFETY: Both `src` and `dst` have been validated
-                        // above to be valid pointers as they're derived from
-                        // slices that have the desired length with the desired
-                        // read/write permission. The `unsafe` bit here is that
-                        // the memories are disjoint (different base pointers)
-                        // and there's no easy way to borrow both
-                        // simultaneously from the store. Different memories
-                        // are guaranteed to be disjoint, however, so the
-                        // `unsafe` here should be ok.
-                        unsafe {
-                            src.copy_to_nonoverlapping(dst, write_length_in_bytes);
+                let read_length_in_bytes = match flat_abi {
+                    Some(abi) => usize::try_from(abi.size)? * count,
+                    None => usize::try_from(read_abi.size32)? * count,
+                };
+                if read_payload_ty.is_some() {
+                    if read_address % usize::try_from(read_abi.align32)? != 0 {
+                        bail_bug!("read pointer not aligned");
+                    }
+                    if read_instance
+                        .options_memory(store, read_options)
+                        .get(read_address..)
+                        .and_then(|b| b.get(..read_length_in_bytes))
+                        .is_none()
+                    {
+                        bail_bug!("read pointer out of bounds");
+                    }
+                }
+
+                match (write_ty, read_ty) {
+                    (TransmitIndex::Future(_), TransmitIndex::Future(_)) => {
+                        if count != 1 {
+                            bail_bug!("futures can only send 1 item");
+                        }
+
+                        let val = write_payload_ty
+                            .map(|ty| {
+                                let lift =
+                                    &mut LiftContext::new(store, write_options, write_instance)?;
+                                let bytes = &lift.memory()[write_address..][..write_length_in_bytes];
+                                Val::load(lift, *ty, bytes)
+                            })
+                            .transpose()?;
+
+                        if let Some(val) = val {
+                            let lower = &mut LowerContext::new(
+                                store.as_context_mut(),
+                                read_options,
+                                read_instance,
+                            );
+                            let ptr = func::validate_inbounds_dynamic(
+                                read_abi,
+                                lower.as_slice(),
+                                &ValRaw::u32(read_address.try_into()?),
+                            )?;
+                            let ty = match read_payload_ty {
+                                Some(ty) => ty,
+                                None => bail_bug!("expected read payload type to be present"),
+                            };
+                            val.store(lower, *ty, ptr)?;
                         }
                     }
-                } else {
-                    let bytes = &lift.memory()[write_address..][..write_length_in_bytes];
-                    lift.consume_fuel_array(count, size_of::<Val>())?;
+                    (TransmitIndex::Stream(_), TransmitIndex::Stream(_)) => {
+                        if write_length_in_bytes == 0 {
+                            return Ok(());
+                        }
+                        let write_payload_ty = match write_payload_ty {
+                            Some(ty) => ty,
+                            None => bail_bug!("expected write payload type to be present"),
+                        };
+                        let read_payload_ty = match read_payload_ty {
+                            Some(ty) => ty,
+                            None => bail_bug!("expected read payload type to be present"),
+                        };
+                        let lift =
+                            &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                        if let Some(abi) = flat_abi {
+                            // The host copies these bytes itself rather than wasm, so
+                            // charge them against hostcall fuel.
+                            lift.consume_fuel_array(count, usize::try_from(abi.size)?)?;
 
-                    let values = (0..count).map(|index| {
+                            // Fast path memcpy for "flat" (i.e. no pointers or handles) payloads:
+                            let store_opaque = &mut **store;
+
+                            assert_eq!(read_length_in_bytes, write_length_in_bytes);
+
+                            if read_instance
+                                .options_memory(store_opaque, read_options)
+                                .as_ptr()
+                                == write_instance
+                                    .options_memory(store_opaque, write_options)
+                                    .as_ptr()
+                            {
+                                let memory =
+                                    read_instance.options_memory_mut(store_opaque, read_options);
+                                memory.copy_within(
+                                    write_address..write_address + write_length_in_bytes,
+                                    read_address,
+                                );
+                            } else {
+                                let src = write_instance.options_memory(store_opaque, write_options)
+                                    [write_address..][..write_length_in_bytes]
+                                    .as_ptr();
+                                let dst = read_instance
+                                    .options_memory_range_mut(
+                                        store_opaque,
+                                        read_options,
+                                        read_address,
+                                        read_length_in_bytes,
+                                    )
+                                    .unwrap()
+                                    .as_mut_ptr();
+
+                                // SAFETY: Both `src` and `dst` have been validated
+                                // above to be valid pointers as they're derived from
+                                // slices that have the desired length with the desired
+                                // read/write permission. The `unsafe` bit here is that
+                                // the memories are disjoint (different base pointers)
+                                // and there's no easy way to borrow both
+                                // simultaneously from the store. Different memories
+                                // are guaranteed to be disjoint, however, so the
+                                // `unsafe` here should be ok.
+                                unsafe {
+                                    src.copy_to_nonoverlapping(dst, write_length_in_bytes);
+                                }
+                            }
+                        } else {
+                            let bytes = &lift.memory()[write_address..][..write_length_in_bytes];
+                            lift.consume_fuel_array(count, size_of::<Val>())?;
+
+                            let values = (0..count).map(|index| {
+                                let size = usize::try_from(write_abi.size32)?;
+                                Val::load(
+                                    lift,
+                                    *write_payload_ty,
+                                    &bytes[(index * size)..][..size],
+                                )
+                            });
+                            let values: Vec<_> = values.try_collect::<TryVec<_>, Error>()?.into();
+
+                            let id = TableId::<TransmitHandle>::new(rep);
+                            log::trace!("copy values {values:?} for {id:?}");
+
+                            let lower = &mut LowerContext::new(
+                                store.as_context_mut(),
+                                read_options,
+                                read_instance,
+                            );
+                            let mut ptr = read_address;
+                            for value in values {
+                                value.store(lower, *read_payload_ty, ptr)?;
+                                ptr += usize::try_from(read_abi.size32)?;
+                            }
+                        }
+                    }
+                    _ => bail_bug!("mismatched transmit types in copy"),
+                }
+            }
+            #[cfg(feature = "gc")]
+            _ => {
+                match (write_ty, read_ty) {
+                    (TransmitIndex::Future(_), TransmitIndex::Future(_)) => {
+                        if count != 1 {
+                            bail_bug!("futures can only send 1 item");
+                        }
+                    }
+                    (TransmitIndex::Stream(_), TransmitIndex::Stream(_)) => {
+                        if count == 0 {
+                            return Ok(());
+                        }
+                    }
+                    _ => bail_bug!("mismatched transmit types in copy"),
+                }
+                let Some(write_payload_ty) = write_payload_ty.copied() else {
+                    return Ok(());
+                };
+                let Some(read_payload_ty) = read_payload_ty.copied() else {
+                    bail_bug!("expected read payload type to be present");
+                };
+
+                if let (
+                    GuestTransmitBuffer::GcStream {
+                        array: Some(w_arr),
+                        offset: w_off,
+                    },
+                    GuestTransmitBuffer::GcStream {
+                        array: Some(r_arr),
+                        offset: r_off,
+                    },
+                ) = (write_buffer, read_buffer)
+                {
+                    if matches!(write_payload_ty, InterfaceType::U8 | InterfaceType::S8)
+                        && matches!(read_payload_ty, InterfaceType::U8 | InterfaceType::S8)
+                    {
+                        let bytes = w_arr.i8_slice(&**store, *w_off, count)?.to_vec();
+                        r_arr
+                            .i8_slice_mut(&mut **store, *r_off, count)?
+                            .copy_from_slice(&bytes);
+                        return Ok(());
+                    }
+                }
+
+                let values: Vec<Val> = match write_buffer {
+                    &GuestTransmitBuffer::Linear {
+                        address: write_address,
+                    } => {
                         let size = usize::try_from(write_abi.size32)?;
-                        Val::load(lift, *write_payload_ty, &bytes[(index * size)..][..size])
-                    });
-                    let values: Vec<_> = values.try_collect::<TryVec<_>, Error>()?.into();
+                        let align = usize::try_from(write_abi.align32)?;
+                        if write_address % align != 0 {
+                            bail_bug!("write pointer not aligned");
+                        }
+                        let len_bytes = size * count;
+                        if write_instance
+                            .options_memory(&**store, write_options)
+                            .get(write_address..)
+                            .and_then(|b| b.get(..len_bytes))
+                            .is_none()
+                        {
+                            bail_bug!("write pointer out of bounds");
+                        }
+                        let lift =
+                            &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                        let bytes = &lift.memory()[write_address..][..len_bytes];
+                        (0..count)
+                            .map(|index| {
+                                Val::load(
+                                    lift,
+                                    write_payload_ty,
+                                    &bytes[(index * size)..][..size],
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    }
+                    _ => {
+                        let gc_reads =
+                            extract_gc_storage_reads(&**store, write_buffer, 0, count)?;
+                        let lift =
+                            &mut LiftContext::new(&mut **store, write_options, write_instance)?;
+                        gc_reads
+                            .into_iter()
+                            .map(|read| Val::lift_gc_storage(lift, write_payload_ty, read))
+                            .collect::<Result<Vec<_>>>()?
+                    }
+                };
 
-                    let id = TableId::<TransmitHandle>::new(rep);
-                    log::trace!("copy values {values:?} for {id:?}");
-
-                    let lower =
-                        &mut LowerContext::new(store.as_context_mut(), read_options, read_instance);
-                    let mut ptr = read_address;
-                    for value in values {
-                        value.store(lower, *read_payload_ty, ptr)?;
-                        ptr += usize::try_from(read_abi.size32)?;
+                match read_buffer {
+                    &GuestTransmitBuffer::Linear {
+                        address: read_address,
+                    } => {
+                        let size = usize::try_from(read_abi.size32)?;
+                        let align = usize::try_from(read_abi.align32)?;
+                        if read_address % align != 0 {
+                            bail_bug!("read pointer not aligned");
+                        }
+                        if read_instance
+                            .options_memory(&**store, read_options)
+                            .get(read_address..)
+                            .and_then(|b| b.get(..size * count))
+                            .is_none()
+                        {
+                            bail_bug!("read pointer out of bounds");
+                        }
+                        let lower = &mut LowerContext::new(
+                            store.as_context_mut(),
+                            read_options,
+                            read_instance,
+                        );
+                        let mut ptr = read_address;
+                        for value in values {
+                            value.store(lower, read_payload_ty, ptr)?;
+                            ptr += size;
+                        }
+                    }
+                    GuestTransmitBuffer::GcStream { array, offset } => {
+                        let array = array
+                            .as_ref()
+                            .ok_or_else(|| format_err!("expected non-null stream array"))?;
+                        let lower = &mut LowerContext::new_without_realloc(
+                            store.as_context_mut(),
+                            read_options,
+                            read_instance,
+                        );
+                        for (i, value) in values.iter().enumerate() {
+                            let idx = u32::try_from(*offset + i)?;
+                            func::gc_write_array_elem_with(lower, array, idx, |gcx, target| {
+                                gcx.lower_val(value, read_payload_ty, target)
+                            })?;
+                        }
+                    }
+                    GuestTransmitBuffer::GcFutureRead { out_struct } => {
+                        if let Some(value) = values.first() {
+                            let out_struct = out_struct.as_ref().ok_or_else(|| {
+                                format_err!("expected non-null future out struct")
+                            })?;
+                            let lower = &mut LowerContext::new_without_realloc(
+                                store.as_context_mut(),
+                                read_options,
+                                read_instance,
+                            );
+                            func::GcLowerContext::write_struct_field0(
+                                lower,
+                                out_struct,
+                                |gcx, field0_ty| gcx.lower_val(value, read_payload_ty, field0_ty),
+                            )?;
+                        }
+                    }
+                    GuestTransmitBuffer::GcFutureWrite { .. } => {
+                        bail_bug!("unexpected GcFutureWrite in ReadState");
                     }
                 }
             }
-            _ => bail_bug!("mismatched transmit types in copy"),
+            #[cfg(not(feature = "gc"))]
+            _ => unreachable!(),
         }
 
         Ok(())
@@ -3661,7 +4210,7 @@ impl Instance {
     /// Write to the specified stream or future from the guest.
     pub(super) fn guest_write<T: 'static>(
         self,
-        mut store: StoreContextMut<T>,
+        store: StoreContextMut<T>,
         caller: RuntimeComponentInstanceIndex,
         ty: TransmitIndex,
         options: OptionsIndex,
@@ -3671,9 +4220,127 @@ impl Instance {
         count: u32,
     ) -> Result<ReturnCode> {
         let count = ItemCount::new(count)?;
-
         let address = usize::try_from(address)?;
         self.check_bounds(store.0, options, ty, address, count.as_usize())?;
+        self.guest_write_impl(
+            store,
+            caller,
+            ty,
+            options,
+            flat_abi,
+            handle,
+            GuestTransmitBuffer::Linear { address },
+            count,
+        )
+    }
+
+    #[cfg(feature = "gc")]
+    pub(super) fn gc_guest_future_write<T: 'static>(
+        self,
+        store: StoreContextMut<T>,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeFutureTableIndex,
+        options: OptionsIndex,
+        handle: u32,
+        val: Option<ValRaw>,
+    ) -> Result<ReturnCode> {
+        let transmit_ty = TransmitIndex::Future(ty);
+        let types = self.id().get(store.0).component().types();
+        let has_payload = transmit_ty.payload(types).is_some();
+        let buffer = if has_payload {
+            let raw = val.ok_or_else(|| format_err!("missing value for gc.future.write"))?;
+            let val_core_ty = types.module_types()[self.options(store.0, options).core_type]
+                .composite_type
+                .inner
+                .unwrap_func()
+                .params()[1];
+            let rooted = GcFutureWriteVal::from_raw(store.0, val_core_ty, raw)?;
+            GuestTransmitBuffer::GcFutureWrite {
+                value: Some(rooted),
+            }
+        } else {
+            ensure!(
+                val.is_none(),
+                "unexpected value for payload-less gc.future.write"
+            );
+            GuestTransmitBuffer::GcFutureWrite { value: None }
+        };
+        self.guest_write_impl(
+            store,
+            caller,
+            transmit_ty,
+            options,
+            None,
+            handle,
+            buffer,
+            ItemCount::new(1)?,
+        )
+    }
+
+    #[cfg(feature = "gc")]
+    pub(super) fn gc_guest_stream_write<T: 'static>(
+        self,
+        store: StoreContextMut<T>,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeStreamTableIndex,
+        options: OptionsIndex,
+        handle: u32,
+        array_raw: Option<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Result<ReturnCode> {
+        let transmit_ty = TransmitIndex::Stream(ty);
+        let count = ItemCount::new(count)?;
+        let types = self.id().get(store.0).component().types();
+        let has_payload = transmit_ty.payload(types).is_some();
+        let buffer = if has_payload {
+            let raw = array_raw.ok_or_else(|| format_err!("missing array for gc.stream.write"))?;
+            let array = func::gc_root_array_ref(store.0, raw)?;
+            let arr_len = array._len(store.0)?;
+            let end = offset
+                .checked_add(count.as_u32())
+                .ok_or_else(|| format_err!("stream write offset overflow"))?;
+            ensure!(
+                end <= arr_len,
+                "stream write {offset}..{end} out of bounds for array length {arr_len}"
+            );
+            GuestTransmitBuffer::GcStream {
+                array: Some(array),
+                offset: usize::try_from(offset)?,
+            }
+        } else {
+            ensure!(
+                array_raw.is_none() && offset == 0,
+                "unexpected array for payload-less gc.stream.write"
+            );
+            GuestTransmitBuffer::GcStream {
+                array: None,
+                offset: 0,
+            }
+        };
+        self.guest_write_impl(
+            store,
+            caller,
+            transmit_ty,
+            options,
+            None,
+            handle,
+            buffer,
+            count,
+        )
+    }
+
+    fn guest_write_impl<T: 'static>(
+        self,
+        mut store: StoreContextMut<T>,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TransmitIndex,
+        options: OptionsIndex,
+        flat_abi: Option<FlatAbi>,
+        handle: u32,
+        buffer: GuestTransmitBuffer,
+        count: ItemCount,
+    ) -> Result<ReturnCode> {
         let async_ = self.options(store.0, options).async_;
         let (rep, state) = self.id().get_mut(store.0).get_mut_by_index(ty, handle)?;
         let TransmitLocalStateKind::Write { done } = state.kind() else {
@@ -3708,7 +4375,7 @@ impl Instance {
             ReadState::Open
         };
 
-        let set_guest_ready = |me: &mut ConcurrentState| {
+        let set_guest_ready = |me: &mut ConcurrentState, buffer: GuestTransmitBuffer| {
             let transmit = me.get_mut(transmit_id)?;
             if !matches!(&transmit.write, WriteState::Open) {
                 bail_bug!("expected `WriteState::Open`; got `{:?}`", transmit.write);
@@ -3719,7 +4386,7 @@ impl Instance {
                 ty,
                 flat_abi,
                 options,
-                address,
+                buffer,
                 count,
                 handle,
             };
@@ -3731,13 +4398,20 @@ impl Instance {
                 ty: read_ty,
                 flat_abi: read_flat_abi,
                 options: read_options,
-                address: read_address,
+                buffer: read_buffer,
                 count: read_count,
                 handle: read_handle,
                 instance: read_instance,
                 caller_instance: read_caller_instance,
             } => {
-                if flat_abi != read_flat_abi {
+                if matches!(
+                    (&buffer, &read_buffer),
+                    (
+                        GuestTransmitBuffer::Linear { .. },
+                        GuestTransmitBuffer::Linear { .. }
+                    )
+                ) && flat_abi != read_flat_abi
+                {
                     bail_bug!("expected flat ABI calculations to be the same");
                 }
 
@@ -3777,15 +4451,15 @@ impl Instance {
 
                 Instance::copy(
                     store.as_context_mut(),
-                    flat_abi,
+                    flat_abi.and(read_flat_abi),
                     self.runtime_instance(caller),
                     ty,
                     options,
-                    address,
+                    &buffer,
                     read_instance.runtime_instance(read_caller_instance),
                     read_ty,
                     read_options,
-                    read_address,
+                    &read_buffer,
                     count,
                     rep,
                 )?;
@@ -3826,7 +4500,7 @@ impl Instance {
                         ty: read_ty,
                         flat_abi: read_flat_abi,
                         options: read_options,
-                        address: read_address + (count.as_usize() * item_size),
+                        buffer: read_buffer.advance(count.as_usize(), item_size)?,
                         count: read_count.sub(count)?,
                         handle: read_handle,
                         instance: read_instance,
@@ -3837,7 +4511,7 @@ impl Instance {
                 if write_complete {
                     ReturnCode::completed(ty.kind(), count)
                 } else {
-                    set_guest_ready(concurrent_state)?;
+                    set_guest_ready(concurrent_state, buffer)?;
                     ReturnCode::Blocked
                 }
             }
@@ -3858,7 +4532,7 @@ impl Instance {
                     bail_bug!("expected guest_offset to be 0");
                 }
 
-                set_guest_ready(concurrent_state)?;
+                set_guest_ready(concurrent_state, buffer)?;
                 self.consume(
                     store.0,
                     ty.kind(),
@@ -3872,7 +4546,7 @@ impl Instance {
             ReadState::HostToHost { .. } => bail_bug!("unexpected HostToHost"),
 
             ReadState::Open => {
-                set_guest_ready(concurrent_state)?;
+                set_guest_ready(concurrent_state, buffer)?;
                 ReturnCode::Blocked
             }
 
@@ -3918,7 +4592,7 @@ impl Instance {
     /// Read from the specified stream or future from the guest.
     pub(super) fn guest_read<T: 'static>(
         self,
-        mut store: StoreContextMut<T>,
+        store: StoreContextMut<T>,
         caller_instance: RuntimeComponentInstanceIndex,
         ty: TransmitIndex,
         options: OptionsIndex,
@@ -3928,9 +4602,134 @@ impl Instance {
         count: u32,
     ) -> Result<ReturnCode> {
         let count = ItemCount::new(count)?;
-
         let address = usize::try_from(address)?;
         self.check_bounds(store.0, options, ty, address, count.as_usize())?;
+        self.guest_read_impl(
+            store,
+            caller_instance,
+            ty,
+            options,
+            flat_abi,
+            handle,
+            GuestTransmitBuffer::Linear { address },
+            count,
+        )
+    }
+
+    #[cfg(feature = "gc")]
+    pub(super) fn gc_guest_future_read<T: 'static>(
+        self,
+        store: StoreContextMut<T>,
+        caller_instance: RuntimeComponentInstanceIndex,
+        ty: TypeFutureTableIndex,
+        options: OptionsIndex,
+        handle: u32,
+        out_struct: Option<u32>,
+    ) -> Result<ReturnCode> {
+        let transmit_ty = TransmitIndex::Future(ty);
+        let types = self.id().get(store.0).component().types();
+        let has_payload = transmit_ty.payload(types).is_some();
+        let buffer = if has_payload {
+            let raw = out_struct.ok_or_else(|| format_err!("missing out-struct for gc.future.read"))?;
+            let rooted = func::gc_root_struct_ref(store.0, raw)?;
+            {
+                let st = rooted.ty(&store.0)?;
+                let fields = &st.registered_type().unwrap_struct().fields;
+                ensure!(
+                    fields.len() == 1 && fields[0].mutable,
+                    "gc.future.read out-struct must have 1 mutable field"
+                );
+            }
+            GuestTransmitBuffer::GcFutureRead {
+                out_struct: Some(rooted),
+            }
+        } else {
+            ensure!(
+                out_struct.is_none(),
+                "unexpected out-struct for payload-less gc.future.read"
+            );
+            GuestTransmitBuffer::GcFutureRead { out_struct: None }
+        };
+        self.guest_read_impl(
+            store,
+            caller_instance,
+            transmit_ty,
+            options,
+            None,
+            handle,
+            buffer,
+            ItemCount::new(1)?,
+        )
+    }
+
+    #[cfg(feature = "gc")]
+    pub(super) fn gc_guest_stream_read<T: 'static>(
+        self,
+        store: StoreContextMut<T>,
+        caller_instance: RuntimeComponentInstanceIndex,
+        ty: TypeStreamTableIndex,
+        options: OptionsIndex,
+        handle: u32,
+        array_raw: Option<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Result<ReturnCode> {
+        let transmit_ty = TransmitIndex::Stream(ty);
+        let count = ItemCount::new(count)?;
+        let types = self.id().get(store.0).component().types();
+        let has_payload = transmit_ty.payload(types).is_some();
+        let buffer = if has_payload {
+            let raw = array_raw.ok_or_else(|| format_err!("missing array for gc.stream.read"))?;
+            let array = func::gc_root_array_ref(store.0, raw)?;
+            ensure!(
+                array._ty(store.0)?.field_type().mutability().is_var(),
+                "gc.stream.read array elements must be mutable"
+            );
+            let arr_len = array._len(store.0)?;
+            let end = offset
+                .checked_add(count.as_u32())
+                .ok_or_else(|| format_err!("stream read offset overflow"))?;
+            ensure!(
+                end <= arr_len,
+                "stream read {offset}..{end} out of bounds for array length {arr_len}"
+            );
+            GuestTransmitBuffer::GcStream {
+                array: Some(array),
+                offset: usize::try_from(offset)?,
+            }
+        } else {
+            ensure!(
+                array_raw.is_none() && offset == 0,
+                "unexpected array for payload-less gc.stream.read"
+            );
+            GuestTransmitBuffer::GcStream {
+                array: None,
+                offset: 0,
+            }
+        };
+        self.guest_read_impl(
+            store,
+            caller_instance,
+            transmit_ty,
+            options,
+            None,
+            handle,
+            buffer,
+            count,
+        )
+    }
+
+    fn guest_read_impl<T: 'static>(
+        self,
+        mut store: StoreContextMut<T>,
+        caller_instance: RuntimeComponentInstanceIndex,
+        ty: TransmitIndex,
+        options: OptionsIndex,
+        flat_abi: Option<FlatAbi>,
+        handle: u32,
+        buffer: GuestTransmitBuffer,
+        count: ItemCount,
+    ) -> Result<ReturnCode> {
         let async_ = self.options(store.0, options).async_;
         let (rep, state) = self.id().get_mut(store.0).get_mut_by_index(ty, handle)?;
         let TransmitLocalStateKind::Read { done } = state.kind() else {
@@ -3967,7 +4766,7 @@ impl Instance {
             WriteState::Open
         };
 
-        let set_guest_ready = |me: &mut ConcurrentState| {
+        let set_guest_ready = |me: &mut ConcurrentState, buffer: GuestTransmitBuffer| {
             let transmit = me.get_mut(transmit_id)?;
             if !matches!(&transmit.read, ReadState::Open) {
                 bail_bug!("expected `ReadState::Open`; got `{:?}`", transmit.read);
@@ -3976,7 +4775,7 @@ impl Instance {
                 ty,
                 flat_abi,
                 options,
-                address,
+                buffer,
                 count,
                 handle,
                 instance: self,
@@ -3991,12 +4790,19 @@ impl Instance {
                 ty: write_ty,
                 flat_abi: write_flat_abi,
                 options: write_options,
-                address: write_address,
+                buffer: write_buffer,
                 count: write_count,
                 handle: write_handle,
                 caller: write_caller,
             } => {
-                if flat_abi != write_flat_abi {
+                if matches!(
+                    (&buffer, &write_buffer),
+                    (
+                        GuestTransmitBuffer::Linear { .. },
+                        GuestTransmitBuffer::Linear { .. }
+                    )
+                ) && flat_abi != write_flat_abi
+                {
                     bail_bug!("expected flat ABI calculations to be the same");
                 }
 
@@ -4018,15 +4824,15 @@ impl Instance {
 
                 Instance::copy(
                     store.as_context_mut(),
-                    flat_abi,
+                    flat_abi.and(write_flat_abi),
                     write_instance.runtime_instance(write_caller),
                     write_ty,
                     write_options,
-                    write_address,
+                    &write_buffer,
                     self.runtime_instance(caller_instance),
                     ty,
                     options,
-                    address,
+                    &buffer,
                     count,
                     rep,
                 )?;
@@ -4069,7 +4875,7 @@ impl Instance {
                         ty: write_ty,
                         flat_abi: write_flat_abi,
                         options: write_options,
-                        address: write_address + (count.as_usize() * item_size),
+                        buffer: write_buffer.advance(count.as_usize(), item_size)?,
                         count: write_count.sub(count)?,
                         handle: write_handle,
                     };
@@ -4078,7 +4884,7 @@ impl Instance {
                 if read_complete {
                     ReturnCode::completed(ty.kind(), count)
                 } else {
-                    set_guest_ready(concurrent_state)?;
+                    set_guest_ready(concurrent_state, buffer)?;
                     ReturnCode::Blocked
                 }
             }
@@ -4100,7 +4906,7 @@ impl Instance {
                     bail_bug!("expected guest_offset to be 0");
                 }
 
-                set_guest_ready(concurrent_state)?;
+                set_guest_ready(concurrent_state, buffer)?;
 
                 let code = self.produce(
                     store.0,
@@ -4120,7 +4926,7 @@ impl Instance {
             }
 
             WriteState::Open => {
-                set_guest_ready(concurrent_state)?;
+                set_guest_ready(concurrent_state, buffer)?;
                 ReturnCode::Blocked
             }
 
@@ -4472,6 +5278,46 @@ impl Instance {
         store.host_drop_reader(id, kind)
     }
 
+    fn insert_error_context(
+        self,
+        store: &mut StoreOpaque,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        debug_msg: String,
+    ) -> Result<u32> {
+        let err_ctx = ErrorContextState { debug_msg };
+        let state = store.concurrent_state_mut()?;
+        let table_id = state.push(err_ctx)?;
+        let global_ref_count_idx =
+            TypeComponentGlobalErrorContextTableIndex::from_u32(table_id.rep());
+
+        let _ = state
+            .global_error_context_ref_counts
+            .insert(global_ref_count_idx, GlobalErrorContextRefCount(1));
+
+        let (instance, counter) = self.id().get_mut_and_handle_counter(store);
+        instance
+            .error_context_table_insertion(ty, counter)
+            .error_context(table_id.rep())
+    }
+
+    fn lookup_error_context_debug_msg(
+        self,
+        store: &mut StoreOpaque,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        err_ctx_handle: u32,
+    ) -> Result<String> {
+        let handle_table_id_rep = self
+            .id()
+            .get_mut(store)
+            .table_for_error_context(ty)
+            .error_context_rep(err_ctx_handle)?;
+
+        let state = store.concurrent_state_mut()?;
+        let ErrorContextState { debug_msg } =
+            state.get_mut(TableId::<ErrorContextState>::new(handle_table_id_rep))?;
+        Ok(debug_msg.clone())
+    }
+
     /// Create a new error context for the given component.
     pub(crate) fn error_context_new(
         self,
@@ -4487,31 +5333,25 @@ impl Instance {
             InterfaceType::String,
             &[ValRaw::u32(debug_msg_address), ValRaw::u32(debug_msg_len)],
         )?;
+        self.insert_error_context(store, ty, debug_msg)
+    }
 
-        // Create a new ErrorContext that is tracked along with other concurrent state
-        let err_ctx = ErrorContextState { debug_msg };
-        let state = store.concurrent_state_mut()?;
-        let table_id = state.push(err_ctx)?;
-        let global_ref_count_idx =
-            TypeComponentGlobalErrorContextTableIndex::from_u32(table_id.rep());
-
-        // Add to the global error context ref counts
-        let _ = state
-            .global_error_context_ref_counts
-            .insert(global_ref_count_idx, GlobalErrorContextRefCount(1));
-
-        // Error context are tracked both locally (to a single component instance) and globally
-        // the counts for both must stay in sync.
-        //
-        // Here we reflect the newly created global concurrent error context state into the
-        // component instance's locally tracked count, along with the appropriate key into the global
-        // ref tracking data structures to enable later lookup
-        let (instance, counter) = self.id().get_mut_and_handle_counter(store);
-        let local_idx = instance
-            .error_context_table_insertion(ty, counter)
-            .error_context(table_id.rep())?;
-
-        Ok(local_idx)
+    /// Create a new error context for a GC-ABI component from a GC string ref.
+    #[cfg(feature = "gc")]
+    pub(crate) fn gc_error_context_new(
+        self,
+        store: &mut StoreOpaque,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        options: OptionsIndex,
+        debug_msg: u32,
+    ) -> Result<u32> {
+        let lift_ctx = &mut LiftContext::new(store, options, self)?;
+        let debug_msg = String::gc_lift_storage(
+            lift_ctx,
+            InterfaceType::String,
+            func::GcLiftStorage::from_raw_anyref(ValRaw::anyref(debug_msg))?,
+        )?;
+        self.insert_error_context(store, ty, debug_msg)
     }
 
     /// Retrieve the debug message from the specified error context.
@@ -4523,18 +5363,7 @@ impl Instance {
         err_ctx_handle: u32,
         debug_msg_address: u32,
     ) -> Result<()> {
-        // Retrieve the error context and internal debug message
-        let handle_table_id_rep = self
-            .id()
-            .get_mut(store.0)
-            .table_for_error_context(ty)
-            .error_context_rep(err_ctx_handle)?;
-
-        let state = store.0.concurrent_state_mut()?;
-        // Get the state associated with the error context
-        let ErrorContextState { debug_msg } =
-            state.get_mut(TableId::<ErrorContextState>::new(handle_table_id_rep))?;
-        let debug_msg = debug_msg.clone();
+        let debug_msg = self.lookup_error_context_debug_msg(store.0, ty, err_ctx_handle)?;
 
         let lower_cx = &mut LowerContext::new(store, options, self);
         let debug_msg_address = usize::try_from(debug_msg_address)?;
@@ -4557,6 +5386,29 @@ impl Instance {
             .linear_lower_to_memory(lower_cx, InterfaceType::String, offset)?;
 
         Ok(())
+    }
+
+    /// Retrieve the debug message from the specified error context into a GC string.
+    #[cfg(feature = "gc")]
+    pub(super) fn gc_error_context_debug_message<T: 'static>(
+        self,
+        store: StoreContextMut<T>,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        options: OptionsIndex,
+        err_ctx_handle: u32,
+    ) -> Result<u32> {
+        let debug_msg = self.lookup_error_context_debug_msg(store.0, ty, err_ctx_handle)?;
+        let target = {
+            let types = self.id().get(store.0).component().types();
+            let result_ty = types.module_types()[self.options(store.0, options).core_type]
+                .composite_type
+                .inner
+                .unwrap_func()
+                .results()[0];
+            wasmtime_environ::WasmStorageType::Val(result_ty)
+        };
+        let lower_cx = &mut LowerContext::new_without_realloc(store, options, self);
+        func::gc_lower_string_to_raw(lower_cx, &target, &debug_msg)
     }
 
     /// Implements the `future.cancel-read` intrinsic.

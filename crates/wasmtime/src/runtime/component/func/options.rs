@@ -591,6 +591,21 @@ impl<'a> LiftContext<'a> {
         self.resource_tables().component_handle_generation(ty, index)
     }
 
+    /// Returns the live generation for a component instance's handle table slot.
+    #[cfg(all(feature = "gc", feature = "component-model-async"))]
+    pub(crate) fn async_handle_generation(
+        &mut self,
+        runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
+        index: u32,
+    ) -> Result<u64> {
+        self.instance
+            .as_mut()
+            .instance_states()
+            .0[runtime_instance]
+            .handle_table()
+            .get_handle_ref(index)
+    }
+
     #[cfg(feature = "component-model-async")]
     pub(crate) fn concurrent_state_and_instance_mut(
         &mut self,

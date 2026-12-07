@@ -374,6 +374,7 @@ impl Instance {
     }
 
     /// Returns the live handle generation token for `(ty, index)`.
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub(crate) fn resource_handle_generation(
         self,
         store: &mut StoreOpaque,
@@ -383,6 +384,18 @@ impl Instance {
         store
             .component_resource_tables(Some(self))?
             .component_handle_generation(ty, index)
+    }
+
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn handle_table_generation(
+        self,
+        store: &mut StoreOpaque,
+        runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
+        index: u32,
+    ) -> Result<u64> {
+        self.id().get_mut(store).instance_states().0[runtime_instance]
+            .handle_table()
+            .get_handle_ref(index)
     }
 
     /// Implementation of the `resource.new` intrinsic for `i32`

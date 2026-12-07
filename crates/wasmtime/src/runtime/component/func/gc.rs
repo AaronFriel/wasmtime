@@ -719,6 +719,25 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
     }
 
     #[cfg(feature = "gc")]
+    pub(crate) fn lower_val(
+        &mut self,
+        val: &crate::component::Val,
+        ty: InterfaceType,
+        target: &WasmStorageType,
+    ) -> Result<GcLowered> {
+        let mut val_ctx = crate::component::values::GcValLowerCtx {
+            scope: &mut self.scope,
+            engine: &self.engine,
+            types: self.types,
+            encoding: self.encoding,
+            instance: self.instance,
+            options: self.options,
+        };
+        let lv = val.lower_gc_storage(&mut val_ctx, ty, target)?;
+        Ok(GcLowered::from_inner(lv))
+    }
+
+    #[cfg(feature = "gc")]
     pub(crate) fn write_struct_field0(
         cx: &mut LowerContext<'a, T>,
         out_struct: &crate::OwnedRooted<StructRef>,
@@ -794,6 +813,7 @@ pub(crate) fn gc_box_resource_handle<T: 'static>(
     let handle_ref = crate::runtime::vm::component::ComponentHandleRef {
         store_id,
         instance_id: Some(instance.id()),
+        runtime_instance: None,
         ty: Some(ty),
         index,
         generation,
@@ -854,6 +874,130 @@ pub(crate) fn gc_unbox_resource_handle(
         "stale or dropped resource handle"
     );
     Ok(handle_ref.index)
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_box_async_handle<T: 'static>(
+    scope: &mut RootScope<StoreContextMut<'_, T>>,
+    instance: Instance,
+    runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
+    index: u32,
+) -> Result<LoweredGcVal> {
+    let store_id = scope.as_context_mut().0.id();
+    let generation = {
+        let store_opaque = scope.as_context_mut().0;
+        instance.handle_table_generation(store_opaque, runtime_instance, index)?
+    };
+    let handle_ref = crate::runtime::vm::component::ComponentHandleRef {
+        store_id,
+        instance_id: Some(instance.id()),
+        runtime_instance: Some(runtime_instance),
+        ty: None,
+        index,
+        generation,
+    };
+    Ok(LoweredGcVal::Extern(ExternRef::new(&mut *scope, handle_ref)?))
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_unbox_async_handle(
+    cx: &mut LiftContext<'_>,
+    runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
+    gc_ref: &VMGcRef,
+) -> Result<u32> {
+    ensure!(!gc_ref.is_i31(), "expected externref handle");
+    let store_id = cx.store_id();
+    let instance = cx.instance_handle();
+    let handle_ref = {
+        let gc_store = cx.gc_store()?;
+        let Some(ext) = gc_ref.as_externref(&**gc_store.gc_heap.get()) else {
+            bail!("expected externref handle");
+        };
+        let host_data = gc_store.externref_host_data(ext)?;
+        *host_data
+            .downcast_ref::<crate::runtime::vm::component::ComponentHandleRef>()
+            .ok_or_else(|| format_err!("externref is not a component handle"))?
+    };
+    ensure!(
+        handle_ref.store_id == store_id,
+        "handle belongs to a different store"
+    );
+    ensure!(
+        handle_ref.instance_id == Some(instance.id()),
+        "handle belongs to a different component instance"
+    );
+    ensure!(
+        handle_ref.ty.is_none(),
+        "resource handle cannot be used as an async handle"
+    );
+    ensure!(
+        handle_ref.runtime_instance == Some(runtime_instance),
+        "handle belongs to a different component sub-instance"
+    );
+    let live_gen = cx.async_handle_generation(runtime_instance, handle_ref.index)?;
+    ensure!(
+        live_gen == handle_ref.generation,
+        "stale or dropped handle"
+    );
+    Ok(handle_ref.index)
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_async_table_instance(
+    types: &ComponentTypes,
+    ty: InterfaceType,
+) -> Result<wasmtime_environ::component::RuntimeComponentInstanceIndex> {
+    match ty {
+        InterfaceType::Stream(t) => Ok(types[t].instance),
+        InterfaceType::Future(t) => Ok(types[t].instance),
+        InterfaceType::ErrorContext(t) => Ok(types[t].instance),
+        _ => bail!("expected `stream`, `future`, or `error-context` type"),
+    }
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_lower_async_handle_storage<T: 'static>(
+    cx: &mut GcLowerContext<'_, '_, T>,
+    ty: InterfaceType,
+    target: &WasmStorageType,
+    to_index: impl FnOnce(&mut LowerContext<'_, T>) -> Result<u32>,
+) -> Result<GcLowered> {
+    match target {
+        WasmStorageType::Val(WasmValType::I32) => {
+            let idx = cx.lower_with_temp_context(to_index)?;
+            Ok(GcLowered::raw(ValRaw::u32(idx)))
+        }
+        WasmStorageType::Val(WasmValType::Ref(_)) => {
+            let runtime_instance = gc_async_table_instance(cx.types, ty)?;
+            let idx = cx.lower_with_temp_context(to_index)?;
+            Ok(GcLowered::from_inner(gc_box_async_handle(
+                &mut cx.scope,
+                cx.instance,
+                runtime_instance,
+                idx,
+            )?))
+        }
+        other => bail!("unexpected target `{other}` for async handle"),
+    }
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_lift_async_handle_storage<R>(
+    cx: &mut LiftContext<'_>,
+    ty: InterfaceType,
+    storage: GcLiftStorage,
+    from_index: impl FnOnce(&mut LiftContext<'_>, u32) -> Result<R>,
+) -> Result<R> {
+    let idx = if storage.is_ref() {
+        let runtime_instance = gc_async_table_instance(cx.types, ty)?;
+        let gc_ref = storage
+            .into_opt_gc_ref()?
+            .ok_or_else(|| crate::Error::from(crate::Trap::NullReference))?;
+        gc_unbox_async_handle(cx, runtime_instance, &gc_ref)?
+    } else {
+        storage.as_u32()?
+    };
+    from_index(cx, idx)
 }
 
 /// Converts every rooted `LoweredGcVal` into a raw `ValRaw` inside an
@@ -1131,14 +1275,175 @@ fn gc_alloc_utf16_array<T: 'static>(
 }
 
 #[cfg(feature = "gc")]
+pub(crate) fn gc_root_struct_ref(
+    store: &mut StoreOpaque,
+    raw: u32,
+) -> Result<crate::OwnedRooted<StructRef>> {
+    let gc_ref = VMGcRef::from_raw_u32(raw)
+        .ok_or_else(|| crate::Error::from(crate::Trap::NullReference))?;
+    let mut no_gc = AutoAssertNoGc::new(store);
+    let gc_ref = no_gc.clone_gc_ref(&gc_ref);
+    let is_struct = !gc_ref.is_i31()
+        && no_gc
+            .require_gc_store()?
+            .kind(&gc_ref)?
+            .matches(VMGcKind::StructRef);
+    ensure!(is_struct, "expected structref");
+    Ok(crate::OwnedRooted::new(&mut no_gc, gc_ref)?)
+}
+
+#[cfg(feature = "gc")]
 pub(crate) fn root_gc_async_result_struct<T: 'static>(
     mut store: StoreContextMut<'_, T>,
     raw: ValRaw,
 ) -> Result<crate::OwnedRooted<StructRef>> {
-    let any = AnyRef::from_raw(store.as_context_mut(), raw.get_anyref())
-        .ok_or_else(|| format_err!("null gc_async_results_type struct"))?;
-    let s = any.unwrap_struct(store.as_context_mut())?;
-    s.to_owned_rooted(store.as_context_mut())
+    gc_root_struct_ref(store.as_context_mut().0, raw.get_anyref())
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_root_array_ref(
+    store: &mut StoreOpaque,
+    raw: u32,
+) -> Result<crate::OwnedRooted<ArrayRef>> {
+    let gc_ref = VMGcRef::from_raw_u32(raw)
+        .ok_or_else(|| crate::Error::from(crate::Trap::NullReference))?;
+    let mut no_gc = AutoAssertNoGc::new(store);
+    let gc_ref = no_gc.clone_gc_ref(&gc_ref);
+    let is_array = !gc_ref.is_i31()
+        && no_gc
+            .require_gc_store()?
+            .kind(&gc_ref)?
+            .matches(VMGcKind::ArrayRef);
+    ensure!(is_array, "expected arrayref");
+    Ok(crate::OwnedRooted::new(&mut no_gc, gc_ref)?)
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_root_any_ref(
+    store: &mut StoreOpaque,
+    raw: u32,
+) -> Result<Option<crate::OwnedRooted<AnyRef>>> {
+    let Some(gc_ref) = VMGcRef::from_raw_u32(raw) else {
+        return Ok(None);
+    };
+    let mut no_gc = AutoAssertNoGc::new(store);
+    let gc_ref = no_gc.clone_gc_ref(&gc_ref);
+    let is_any = gc_ref.is_i31()
+        || no_gc
+            .require_gc_store()?
+            .kind(&gc_ref)?
+            .matches(VMGcKind::AnyRef);
+    ensure!(is_any, "expected anyref");
+    Ok(Some(crate::OwnedRooted::new(&mut no_gc, gc_ref)?))
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_root_extern_ref(
+    store: &mut StoreOpaque,
+    raw: u32,
+) -> Result<Option<crate::OwnedRooted<ExternRef>>> {
+    let Some(gc_ref) = VMGcRef::from_raw_u32(raw) else {
+        return Ok(None);
+    };
+    let mut no_gc = AutoAssertNoGc::new(store);
+    let gc_ref = no_gc.clone_gc_ref(&gc_ref);
+    let is_extern = !gc_ref.is_i31()
+        && no_gc
+            .require_gc_store()?
+            .kind(&gc_ref)?
+            .matches(VMGcKind::ExternRef);
+    ensure!(is_extern, "expected externref");
+    Ok(Some(crate::OwnedRooted::new(&mut no_gc, gc_ref)?))
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_read_array_elem(
+    store: &StoreOpaque,
+    array: &crate::OwnedRooted<ArrayRef>,
+    index: u32,
+) -> Result<GcStorageRead> {
+    let layout = array.layout(store)?;
+    let elem_ty = array._ty(store)?.registered_type().unwrap_array().0.element_type;
+    let gc_ref = array.vm_gc_ref(store)?.unchecked_copy();
+    let len = gc_ref.as_arrayref_unchecked().len(store)?;
+    ensure!(
+        index < len,
+        "array element index {index} out of bounds for length {len}"
+    );
+    let offset = layout
+        .base_size
+        .checked_add(
+            index
+                .checked_mul(layout.elem_size)
+                .ok_or_else(|| format_err!("array element offset overflow"))?,
+        )
+        .ok_or_else(|| format_err!("array byte offset overflow"))?;
+    let gc_store = store.require_gc_store()?;
+    gc_read_storage_val(gc_store, &gc_ref, &elem_ty, offset)
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_write_array_elem_with<T: 'static>(
+    cx: &mut LowerContext<'_, T>,
+    array: &crate::OwnedRooted<ArrayRef>,
+    index: u32,
+    build: impl FnOnce(&mut GcLowerContext<'_, '_, T>, &WasmStorageType) -> Result<GcLowered>,
+) -> Result<()> {
+    cx.ensure_gc_store()?;
+    let engine = cx.engine().clone();
+    let encoding = cx.options().string_encoding;
+    let types = cx.types;
+    let instance = cx.instance_handle();
+    let options = cx.options_index();
+    let elem_ty = {
+        let array_ty = array._ty(cx.store.0)?;
+        let wasm_field = array_ty.registered_type().unwrap_array().0;
+        ensure!(wasm_field.mutable, "stream array elements are not mutable");
+        wasm_field.element_type
+    };
+    let scope = RootScope::new(cx.store.as_context_mut());
+    let mut gcx = GcLowerContext {
+        scope,
+        engine,
+        types,
+        encoding,
+        instance,
+        options,
+    };
+    let lowered = build(&mut gcx, &elem_ty)?;
+    let core_val = lowered.inner.to_core_val(&elem_ty)?;
+    array.set(&mut gcx.scope, index, core_val)
+}
+
+#[cfg(all(feature = "gc", feature = "component-model-async"))]
+pub(crate) fn gc_lower_string_to_raw<T: 'static>(
+    cx: &mut LowerContext<'_, T>,
+    target: &WasmStorageType,
+    s: &str,
+) -> Result<u32> {
+    use crate::component::func::Lower;
+
+    cx.ensure_gc_store()?;
+    let engine = cx.engine().clone();
+    let encoding = cx.options().string_encoding;
+    let types = cx.types;
+    let instance = cx.instance_handle();
+    let options = cx.options_index();
+    let scope = RootScope::new(cx.store.as_context_mut());
+    let mut gcx = GcLowerContext {
+        scope,
+        engine,
+        types,
+        encoding,
+        instance,
+        options,
+    };
+    let lowered = s.gc_lower_storage(&mut gcx, InterfaceType::String, target)?;
+    let mut no_gc = AutoAssertNoGc::new(gcx.scope.as_context_mut().0);
+    match lowered.inner {
+        LoweredGcVal::Any(r) => r._to_raw(&mut no_gc),
+        _ => bail!("expected GC string anyref"),
+    }
 }
 
 /// Advances `iter` to the next expected core Wasm slot type during GC-ABI lifting or lowering.

@@ -263,16 +263,19 @@ fn trampoline_callable(
         | GcResourceNew { instance, .. }
         | GcResourceRep { instance, .. }
         | GcResourceDrop { instance, .. }
+        | GcHandleRefIndex { instance }
+        | GcHandleRefNew { instance }
+        | GcHandleRefGet { instance }
         | BackpressureInc { instance }
         | BackpressureDec { instance }
         | TaskReturn { instance, .. }
         | TaskCancel { instance }
-        | WaitableSetNew { instance }
+        | WaitableSetNew { instance, .. }
         | WaitableSetWait { instance, .. }
         | WaitableSetPoll { instance, .. }
-        | WaitableSetDrop { instance }
-        | WaitableJoin { instance }
-        | SubtaskDrop { instance }
+        | WaitableSetDrop { instance, .. }
+        | WaitableJoin { instance, .. }
+        | SubtaskDrop { instance, .. }
         | SubtaskCancel { instance, .. }
         | StreamNew { instance, .. }
         | StreamRead { instance, .. }

@@ -53,6 +53,14 @@ pub struct FutureAny {
 }
 
 impl FutureAny {
+    pub(crate) fn lower_to_index<T>(
+        &self,
+        cx: &mut LowerContext<'_, T>,
+        ty: InterfaceType,
+    ) -> Result<u32> {
+        futures_and_streams::lower_future_to_index(self.idx, cx, ty, false)
+    }
+
     /// Attempts to convert this [`FutureAny`] to a [`FutureReader<T>`]
     /// with a statically known type.
     ///
@@ -166,6 +174,18 @@ unsafe impl Lower for FutureAny {
             offset,
         )
     }
+
+    #[cfg(feature = "gc")]
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut crate::component::func::GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<crate::component::func::GcLowered> {
+        crate::component::func::gc_lower_async_handle_storage(cx, ty, target, |lower| {
+            self.lower_to_index(lower, ty)
+        })
+    }
 }
 
 unsafe impl Lift for FutureAny {
@@ -185,6 +205,17 @@ unsafe impl Lift for FutureAny {
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         Self::lift_from_index(cx, ty, index)
+    }
+
+    #[cfg(feature = "gc")]
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: crate::component::func::GcLiftStorage,
+    ) -> Result<Self> {
+        crate::component::func::gc_lift_async_handle_storage(cx, ty, storage, |lift, index| {
+            Self::lift_from_index(lift, ty, index)
+        })
     }
 }
 
@@ -225,6 +256,14 @@ pub struct StreamAny {
 }
 
 impl StreamAny {
+    pub(crate) fn lower_to_index<T>(
+        &self,
+        cx: &mut LowerContext<'_, T>,
+        ty: InterfaceType,
+    ) -> Result<u32> {
+        futures_and_streams::lower_stream_to_index(self.idx, cx, ty, false)
+    }
+
     /// Attempts to convert this [`StreamAny`] to a [`StreamReader<T>`]
     /// with a statically known type.
     ///
@@ -336,6 +375,18 @@ unsafe impl Lower for StreamAny {
             offset,
         )
     }
+
+    #[cfg(feature = "gc")]
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut crate::component::func::GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<crate::component::func::GcLowered> {
+        crate::component::func::gc_lower_async_handle_storage(cx, ty, target, |lower| {
+            self.lower_to_index(lower, ty)
+        })
+    }
 }
 
 unsafe impl Lift for StreamAny {
@@ -355,6 +406,17 @@ unsafe impl Lift for StreamAny {
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
         Self::lift_from_index(cx, ty, index)
+    }
+
+    #[cfg(feature = "gc")]
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: crate::component::func::GcLiftStorage,
+    ) -> Result<Self> {
+        crate::component::func::gc_lift_async_handle_storage(cx, ty, storage, |lift, index| {
+            Self::lift_from_index(lift, ty, index)
+        })
     }
 }
 

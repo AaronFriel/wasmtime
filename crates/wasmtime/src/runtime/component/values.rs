@@ -4,11 +4,11 @@ use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
 #[cfg(feature = "gc")]
 use crate::component::func::{
-    GcLiftStorage, GcStorageRead, LoweredGcVal, array_type_from_heap, gc_box_resource_handle,
-    gc_flat_count_list, gc_lift_string, gc_lower_string, gc_lower_u8_slice,
-    gc_read_storage_val, gc_resource_table_index, gc_variant_case_struct_type,
-    is_gc_overflow_params, is_legacy_boxed_products, struct_type_from_heap,
-    write_gc_lowered_slots,
+    GcLiftStorage, GcStorageRead, LoweredGcVal, array_type_from_heap, gc_async_table_instance,
+    gc_box_async_handle, gc_box_resource_handle, gc_flat_count_list, gc_lift_string,
+    gc_lower_string, gc_lower_u8_slice, gc_read_storage_val, gc_resource_table_index,
+    gc_variant_case_struct_type, is_gc_overflow_params, is_legacy_boxed_products,
+    struct_type_from_heap, write_gc_lowered_slots,
 };
 use crate::prelude::*;
 #[cfg(feature = "gc")]
@@ -337,9 +337,11 @@ impl Val {
                     WasmValType::I32 => {
                         Val::Future(FutureAny::linear_lift_from_flat(cx, ty, raw)?)
                     }
-                    WasmValType::Ref(_) => {
-                        bail!("GC `(ref extern)` future HandleRef requires Phase 2")
-                    }
+                    WasmValType::Ref(_) => Val::Future(FutureAny::gc_lift_storage(
+                        cx,
+                        ty,
+                        GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
+                    )?),
                     other => bail!("unexpected core type `{other}` for future"),
                 }
             }
@@ -350,9 +352,11 @@ impl Val {
                     WasmValType::I32 => {
                         Val::Stream(StreamAny::linear_lift_from_flat(cx, ty, raw)?)
                     }
-                    WasmValType::Ref(_) => {
-                        bail!("GC `(ref extern)` stream HandleRef requires Phase 2")
-                    }
+                    WasmValType::Ref(_) => Val::Stream(StreamAny::gc_lift_storage(
+                        cx,
+                        ty,
+                        GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
+                    )?),
                     other => bail!("unexpected core type `{other}` for stream"),
                 }
             }
@@ -363,9 +367,12 @@ impl Val {
                     WasmValType::I32 => {
                         ErrorContext::linear_lift_from_flat(cx, ty, raw)?.into_val()
                     }
-                    WasmValType::Ref(_) => {
-                        bail!("GC `(ref extern)` error-context HandleRef requires Phase 2")
-                    }
+                    WasmValType::Ref(_) => ErrorContext::gc_lift_storage(
+                        cx,
+                        ty,
+                        GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
+                    )?
+                    .into_val(),
                     other => bail!("unexpected core type `{other}` for error-context"),
                 }
             }
@@ -503,10 +510,14 @@ impl Val {
                     GcLiftStorage::from_read(val),
                 )?)
             }
-            InterfaceType::Future(_)
-            | InterfaceType::Stream(_)
-            | InterfaceType::ErrorContext(_) => {
-                bail!("GC `(ref extern)` HandleRef requires Phase 2 async builtins")
+            InterfaceType::Future(_) => {
+                Val::Future(FutureAny::gc_lift_storage(cx, ty, GcLiftStorage::from_read(val))?)
+            }
+            InterfaceType::Stream(_) => {
+                Val::Stream(StreamAny::gc_lift_storage(cx, ty, GcLiftStorage::from_read(val))?)
+            }
+            InterfaceType::ErrorContext(_) => {
+                ErrorContext::gc_lift_storage(cx, ty, GcLiftStorage::from_read(val))?.into_val()
             }
             InterfaceType::Map(_) => {
                 bail!("GC lifting for component `map` type is not yet implemented")
@@ -1167,7 +1178,14 @@ impl Val {
                     LoweredGcVal::Raw(unsafe { slot.assume_init() })
                 }
                 WasmStorageType::Val(WasmValType::Ref(_)) => {
-                    bail!("GC `(ref extern)` future HandleRef requires Phase 2")
+                    let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
+                    let mut lower = LowerContext::new_without_realloc(
+                        gcx.scope.as_context_mut(),
+                        gcx.options,
+                        gcx.instance,
+                    );
+                    let idx = f.lower_to_index(&mut lower, ty)?;
+                    gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
                 }
                 other => bail!("unexpected target `{other}` for future"),
             },
@@ -1180,7 +1198,14 @@ impl Val {
                     LoweredGcVal::Raw(unsafe { slot.assume_init() })
                 }
                 WasmStorageType::Val(WasmValType::Ref(_)) => {
-                    bail!("GC `(ref extern)` stream HandleRef requires Phase 2")
+                    let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
+                    let mut lower = LowerContext::new_without_realloc(
+                        gcx.scope.as_context_mut(),
+                        gcx.options,
+                        gcx.instance,
+                    );
+                    let idx = s.lower_to_index(&mut lower, ty)?;
+                    gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
                 }
                 other => bail!("unexpected target `{other}` for stream"),
             },
@@ -1196,7 +1221,14 @@ impl Val {
                         LoweredGcVal::Raw(ValRaw::u32(idx))
                     }
                     WasmStorageType::Val(WasmValType::Ref(_)) => {
-                        bail!("GC `(ref extern)` error-context HandleRef requires Phase 2")
+                        let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
+                        let mut lower = LowerContext::new_without_realloc(
+                            gcx.scope.as_context_mut(),
+                            gcx.options,
+                            gcx.instance,
+                        );
+                        let idx = concurrent::lower_error_context_to_index(*rep, &mut lower, ty)?;
+                        gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
                     }
                     other => bail!("unexpected target `{other}` for error-context"),
                 }

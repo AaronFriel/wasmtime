@@ -271,6 +271,57 @@ macro_rules! foreach_builtin_component_function {
             gc_resource_rep(vmctx: vmctx, caller_instance: u32, resource: u32, handle: u32) -> u64;
             gc_resource_drop(vmctx: vmctx, caller_instance: u32, resource: u32, handle: u32) -> u64;
             gc_resource_transfer(vmctx: vmctx, flags: u32, src: u32, src_table: u32, dst_table: u32) -> u64;
+            gc_handle_ref_index(vmctx: vmctx, caller_instance: u32, handle: u32) -> u64;
+            gc_handle_ref_new(vmctx: vmctx, caller_instance: u32, index: u32) -> u64;
+            gc_handle_ref_get(vmctx: vmctx, caller_instance: u32, index: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_waitable_set_new(vmctx: vmctx, caller_instance: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_waitable_set_wait(vmctx: vmctx, caller_instance: u32, options: u32, storage: ptr_u8, storage_len: size) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_waitable_set_poll(vmctx: vmctx, caller_instance: u32, options: u32, storage: ptr_u8, storage_len: size) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_waitable_set_drop(vmctx: vmctx, caller_instance: u32, set: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_waitable_join(vmctx: vmctx, caller_instance: u32, waitable: u32, set: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_subtask_drop(vmctx: vmctx, caller_instance: u32, task_id: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_subtask_cancel(vmctx: vmctx, caller_instance: u32, async_: u8, task_id: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_new(vmctx: vmctx, caller_instance: u32, ty: u32, storage: ptr_u8, storage_len: size) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_read(vmctx: vmctx, caller_instance: u32, ty: u32, options: u32, storage: ptr_u8, storage_len: size) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_write(vmctx: vmctx, caller_instance: u32, ty: u32, options: u32, storage: ptr_u8, storage_len: size) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_cancel_read(vmctx: vmctx, caller_instance: u32, ty: u32, async_: u8, reader: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_cancel_write(vmctx: vmctx, caller_instance: u32, ty: u32, async_: u8, writer: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_drop_readable(vmctx: vmctx, caller_instance: u32, ty: u32, reader: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_stream_drop_writable(vmctx: vmctx, caller_instance: u32, ty: u32, writer: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_future_new(vmctx: vmctx, caller_instance: u32, ty: u32, storage: ptr_u8, storage_len: size) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_future_read(vmctx: vmctx, caller_instance: u32, ty: u32, options: u32, storage: ptr_u8, storage_len: size) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_future_write(vmctx: vmctx, caller_instance: u32, ty: u32, options: u32, storage: ptr_u8, storage_len: size) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_future_cancel_read(vmctx: vmctx, caller_instance: u32, ty: u32, async_: u8, reader: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_future_cancel_write(vmctx: vmctx, caller_instance: u32, ty: u32, async_: u8, writer: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_future_drop_readable(vmctx: vmctx, caller_instance: u32, ty: u32, reader: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_future_drop_writable(vmctx: vmctx, caller_instance: u32, ty: u32, writer: u32) -> bool;
+            #[cfg(feature = "component-model-async")]
+            gc_error_context_new(vmctx: vmctx, caller_instance: u32, ty: u32, options: u32, debug_msg: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_error_context_debug_message(vmctx: vmctx, caller_instance: u32, ty: u32, options: u32, err_ctx: u32) -> u64;
+            #[cfg(feature = "component-model-async")]
+            gc_error_context_drop(vmctx: vmctx, caller_instance: u32, ty: u32, err_ctx: u32) -> bool;
         }
     };
 }

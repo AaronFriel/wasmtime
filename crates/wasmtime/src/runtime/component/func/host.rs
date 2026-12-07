@@ -7,7 +7,7 @@ use crate::component::concurrent::{self, Accessor, HostTask, Status, table::Tabl
 use crate::component::func::root_gc_async_result_struct;
 #[cfg_attr(not(feature = "gc"), allow(unused_imports))]
 use crate::component::func::{
-    GcLiftStorage, GcLowerContext, GcLowered, LiftContext, LowerContext, MAX_FLAT_GC_RESULTS,
+    GcLiftStorage, GcLowerContext, LiftContext, LowerContext, MAX_FLAT_GC_RESULTS,
     gc_flat_count_list, is_gc_overflow_params, is_legacy_boxed_products,
 };
 use crate::component::matching::InstanceType;
@@ -596,8 +596,28 @@ where
         )?;
 
         storage[0].write(ValRaw::u32(rc));
+        #[cfg(feature = "gc")]
         if is_gc {
-            storage[1].write(ValRaw::externref(0));
+            let status = rc & 0xF;
+            let handle_ref = if status == (crate::component::concurrent::Status::Returned as u32) {
+                0
+            } else {
+                let caller_instance = instance
+                    .id()
+                    .get(store.0)
+                    .component()
+                    .env_component()
+                    .options[options]
+                    .instance;
+                crate::runtime::vm::component::gc_handles::box_async_handle_ref(
+                    store.0,
+                    instance,
+                    caller_instance,
+                    rc >> 4,
+                )?
+            };
+            storage[0].write(ValRaw::u32(status));
+            storage[1].write(ValRaw::externref(handle_ref));
         }
 
         Ok(())
@@ -1000,16 +1020,7 @@ where
                 let result_ty = result_tys[0];
                 let result_val = &result_vals[0];
                 GcLowerContext::write_struct_field0(cx, &out_struct, |gcx, field0_ty| {
-                    let mut val_ctx = crate::component::values::GcValLowerCtx {
-                        scope: &mut gcx.scope,
-                        engine: &gcx.engine,
-                        types: gcx.types,
-                        encoding: gcx.encoding,
-                        instance: gcx.instance,
-                        options: gcx.options,
-                    };
-                    let lv = result_val.lower_gc_storage(&mut val_ctx, result_ty, field0_ty)?;
-                    Ok(GcLowered::from_inner(lv))
+                    gcx.lower_val(result_val, result_ty, field0_ty)
                 })?;
             }
         }

@@ -956,6 +956,80 @@ impl ArrayRef {
         super::gc_array_layout(store.engine(), type_index)
     }
 
+    pub(crate) fn i8_slice<'a>(
+        &self,
+        store: &'a StoreOpaque,
+        start: usize,
+        len: usize,
+    ) -> Result<&'a [u8]> {
+        assert!(self.comes_from_same_store(store));
+        let field_ty = self.field_ty(store)?;
+        ensure!(
+            field_ty.element_type().is_i8(),
+            "element type mismatch: expected `i8` array, found `{}`",
+            field_ty.element_type()
+        );
+        let layout = self.layout(store)?;
+        let arrayref = self.arrayref(store)?.unchecked_copy();
+        let array_len = arrayref.len(store)?;
+        let start = u32::try_from(start)?;
+        let len = u32::try_from(len)?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| format_err!("array slice index overflow"))?;
+        ensure!(
+            end <= array_len,
+            "array slice {start}..{end} out of bounds for length {array_len}"
+        );
+        let byte_offset = layout
+            .base_size
+            .checked_add(start)
+            .ok_or_else(|| format_err!("array byte offset overflow"))?;
+        let data = store
+            .require_gc_store()?
+            .gc_object_data(arrayref.as_gc_ref())?;
+        data.slice(byte_offset, len)
+    }
+
+    pub(crate) fn i8_slice_mut<'a>(
+        &self,
+        store: &'a mut StoreOpaque,
+        start: usize,
+        len: usize,
+    ) -> Result<&'a mut [u8]> {
+        assert!(self.comes_from_same_store(store));
+        let field_ty = self.field_ty(store)?;
+        ensure!(
+            field_ty.element_type().is_i8(),
+            "element type mismatch: expected `i8` array, found `{}`",
+            field_ty.element_type()
+        );
+        ensure!(
+            field_ty.mutability().is_var(),
+            "array elements are not mutable"
+        );
+        let layout = self.layout(store)?;
+        let arrayref = self.arrayref(store)?.unchecked_copy();
+        let array_len = arrayref.len(store)?;
+        let start = u32::try_from(start)?;
+        let len = u32::try_from(len)?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| format_err!("array slice index overflow"))?;
+        ensure!(
+            end <= array_len,
+            "array slice {start}..{end} out of bounds for length {array_len}"
+        );
+        let byte_offset = layout
+            .base_size
+            .checked_add(start)
+            .ok_or_else(|| format_err!("array byte offset overflow"))?;
+        let data = store
+            .require_gc_store_mut()?
+            .gc_object_data_mut(arrayref.as_gc_ref())?;
+        data.slice_mut(byte_offset, len)
+    }
+
     fn field_ty(&self, store: &StoreOpaque) -> Result<FieldType> {
         let ty = self._ty(store)?;
         Ok(ty.field_type())

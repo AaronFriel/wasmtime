@@ -7,7 +7,8 @@ use crate::{Result, bail};
 use core::mem;
 use core::ptr::NonNull;
 use wasmtime_environ::component::{
-    TypeFutureTableIndex, TypeResourceTableIndex, TypeStreamTableIndex,
+    RuntimeComponentInstanceIndex, TypeFutureTableIndex, TypeResourceTableIndex,
+    TypeStreamTableIndex,
 };
 
 // SAFETY: `VMHandleTableSlot` is generated with `#[repr(C, u32)]` and every
@@ -110,10 +111,12 @@ pub enum Waitable {
 
 /// Host payload stored inside a `VMExternRef` backing a `(ref extern)`
 /// component resource/waitable handle.
+#[cfg_attr(not(feature = "gc"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentHandleRef {
     pub store_id: crate::store::StoreId,
     pub instance_id: Option<crate::component::store::StoreComponentInstanceId>,
+    pub runtime_instance: Option<RuntimeComponentInstanceIndex>,
     pub ty: Option<TypeResourceTableIndex>,
     pub index: u32,
     pub generation: u64,

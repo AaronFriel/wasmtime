@@ -45,9 +45,13 @@ mod handle_table;
 mod libcalls;
 mod resources;
 
+#[cfg(feature = "gc")]
+pub use self::handle_table::ComponentHandleRef;
 pub use self::handle_table::{
-    ComponentHandleRef, HandleCounter, HandleTable, HandleTableInsertion, RemovedResource,
+    HandleCounter, HandleTable, HandleTableInsertion, RemovedResource,
 };
+#[cfg(feature = "gc")]
+pub(crate) use self::libcalls::gc_handles;
 #[cfg(feature = "component-model-async")]
 pub use self::handle_table::{ThreadHandleTable, Waitable};
 pub(crate) use self::resources::ResourceTypeMismatch;

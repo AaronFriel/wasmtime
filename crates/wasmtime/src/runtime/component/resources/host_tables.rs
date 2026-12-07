@@ -337,6 +337,7 @@ impl<'a> HostResourceTables<'a> {
     }
 
     /// Returns the live handle generation for a component resource handle slot.
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
     pub fn component_handle_generation(
         &mut self,
         ty: TypeResourceTableIndex,
