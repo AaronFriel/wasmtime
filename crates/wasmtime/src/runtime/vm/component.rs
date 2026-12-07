@@ -45,8 +45,13 @@ mod handle_table;
 mod libcalls;
 mod resources;
 
+#[cfg_attr(
+    not(feature = "gc"),
+    allow(unused_imports, reason = "used by the gc feature")
+)]
+pub use self::handle_table::ComponentHandleRef;
 pub use self::handle_table::{
-    ComponentHandleRef, HandleCounter, HandleTable, HandleTableInsertion, RemovedResource,
+    HandleCounter, HandleTable, HandleTableInsertion, RemovedResource,
 };
 #[cfg(feature = "component-model-async")]
 pub use self::handle_table::{ThreadHandleTable, Waitable};

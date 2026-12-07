@@ -33,8 +33,8 @@ use crate::fact::{
 };
 use crate::prelude::*;
 use crate::{
-    FuncIndex, GlobalIndex, IndexType, NUM_COMPONENT_CONTEXT_SLOTS, Trap, WasmFieldType,
-    WasmStorageType, WasmValType,
+    FuncIndex, GlobalIndex, IndexType, NUM_COMPONENT_CONTEXT_SLOTS, Trap, WasmCompositeInnerType,
+    WasmFieldType, WasmStorageType, WasmValType,
 };
 use std::collections::HashMap;
 use std::mem;
@@ -3547,6 +3547,24 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let nested_dst = self.nested_gc_ref_dst(dst);
         let dst = nested_dst.as_ref().unwrap_or(dst);
 
+        if self.module.tunables.cm_gc_zero_copy {
+            if let (Source::GcRef(src_r), Destination::GcRef(dst_r)) = (src, dst) {
+                let same_fields = src_ty.fields.iter().zip(dst_ty.fields.iter()).all(|(a, b)| {
+                    a.name == b.name && self.interface_types_zero_copy_match(&a.ty, &b.ty)
+                });
+                if same_fields && self.gc_struct_is_immutable_match(src_r.ty, dst_r.ty) {
+                    self.instruction(LocalGet(src_r.local));
+                    if src_r.ty.nullable {
+                        self.instruction(RefAsNonNull);
+                    }
+                    if let Some(local) = src_local {
+                        self.free_temp_local(local);
+                    }
+                    return;
+                }
+            }
+        }
+
         // First a map is made of the source fields to where they're coming
         // from (e.g. which offset or which locals). This map is keyed by the
         // fields' names
@@ -3662,6 +3680,26 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let src = nested_src.as_ref().unwrap_or(src);
         let nested_dst = self.nested_gc_ref_dst(dst);
         let dst = nested_dst.as_ref().unwrap_or(dst);
+
+        if self.module.tunables.cm_gc_zero_copy {
+            if let (Source::GcRef(src_r), Destination::GcRef(dst_r)) = (src, dst) {
+                let same_types = src_ty
+                    .types
+                    .iter()
+                    .zip(dst_ty.types.iter())
+                    .all(|(a, b)| self.interface_types_zero_copy_match(a, b));
+                if same_types && self.gc_struct_is_immutable_match(src_r.ty, dst_r.ty) {
+                    self.instruction(LocalGet(src_r.local));
+                    if src_r.ty.nullable {
+                        self.instruction(RefAsNonNull);
+                    }
+                    if let Some(local) = src_local {
+                        self.free_temp_local(local);
+                    }
+                    return;
+                }
+            }
+        }
 
         let srcs = src
             .aggregate_field_srcs(self.types, src_ty.types.iter().copied())
@@ -5467,6 +5505,22 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
+    fn extract_gc_array_src_ref_ty(&self, src: &Source<'_>) -> RefType {
+        match src {
+            Source::Struct(s) => self.gc_field_ref_type(s),
+            Source::Array(a) => self.gc_array_elem_ref_type(a),
+            Source::GcRef(r) => r.ty,
+            Source::Stack(s) => {
+                assert_eq!(s.locals.len(), 1);
+                match s.locals[0].1 {
+                    ValType::Ref(r) => r,
+                    other => panic!("expected GC array ref on stack, found {other:?}"),
+                }
+            }
+            _ => panic!("expected GC array source"),
+        }
+    }
+
     fn extract_gc_array_dst_ref_ty(&self, dst: &Destination<'_>) -> RefType {
         match self.nested_gc_ref_dst(dst) {
             Some(Destination::GcRef(r)) => r.ty,
@@ -5518,6 +5572,67 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
+    fn interface_types_zero_copy_match(&self, src: &InterfaceType, dst: &InterfaceType) -> bool {
+        match (src, dst) {
+            (InterfaceType::U8, InterfaceType::U8)
+            | (InterfaceType::S8, InterfaceType::S8)
+            | (InterfaceType::U16, InterfaceType::U16)
+            | (InterfaceType::S16, InterfaceType::S16)
+            | (InterfaceType::U32, InterfaceType::U32)
+            | (InterfaceType::S32, InterfaceType::S32)
+            | (InterfaceType::U64, InterfaceType::U64)
+            | (InterfaceType::S64, InterfaceType::S64)
+            | (InterfaceType::Float32, InterfaceType::Float32)
+            | (InterfaceType::Float64, InterfaceType::Float64) => true,
+            (InterfaceType::Tuple(a), InterfaceType::Tuple(b)) => {
+                let a = &self.types[*a].types;
+                let b = &self.types[*b].types;
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| self.interface_types_zero_copy_match(x, y))
+            }
+            (InterfaceType::Record(a), InterfaceType::Record(b)) => {
+                let a = &self.types[*a].fields;
+                let b = &self.types[*b].fields;
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| {
+                        x.name == y.name && self.interface_types_zero_copy_match(&x.ty, &y.ty)
+                    })
+            }
+            (InterfaceType::List(a), InterfaceType::List(b)) => self
+                .interface_types_zero_copy_match(
+                    &self.types[*a].element,
+                    &self.types[*b].element,
+                ),
+            _ => false,
+        }
+    }
+
+    fn gc_struct_is_immutable_match(&self, src_ref_ty: RefType, dst_ref_ty: RefType) -> bool {
+        let (HeapType::Concrete(src_ty), HeapType::Concrete(dst_ty)) =
+            (src_ref_ty.heap_type, dst_ref_ty.heap_type)
+        else {
+            return false;
+        };
+        let src_mod_ty = self.module.core_types.module_type_of(src_ty);
+        let dst_mod_ty = self.module.core_types.module_type_of(dst_ty);
+        if src_mod_ty != dst_mod_ty {
+            return false;
+        }
+        let types = self.types.module_types_builder().types();
+        match &types[dst_mod_ty].composite_type.inner {
+            WasmCompositeInnerType::Struct(st) => st.fields.iter().all(|f| !f.mutable),
+            _ => false,
+        }
+    }
+
+    fn gc_array_is_immutable_match(&self, src_ref_ty: RefType, dst_ref_ty: RefType) -> bool {
+        let (_, src_mod_ty, _, _, src_field) = self.gc_array_type_details(src_ref_ty);
+        let (_, dst_mod_ty, _, _, dst_field) = self.gc_array_type_details(dst_ref_ty);
+        src_mod_ty == dst_mod_ty && !src_field.mutable && !dst_field.mutable
+    }
+
     fn translate_gc_list(
         &mut self,
         src_element_ty: &InterfaceType,
@@ -5526,6 +5641,24 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst: &Destination,
         fixed_len: Option<u32>,
     ) {
+        if fixed_len.is_none()
+            && self.module.tunables.cm_gc_zero_copy
+            && matches!(src.opts().data_model, DataModel::Gc {})
+            && matches!(dst.opts().data_model, DataModel::Gc {})
+            && self.interface_types_zero_copy_match(src_element_ty, dst_element_ty)
+        {
+            let src_ref_ty = self.extract_gc_array_src_ref_ty(src);
+            let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+            if self.gc_array_is_immutable_match(src_ref_ty, dst_ref_ty) {
+                let (src_arr_local, _) = self.extract_gc_array_src(src);
+                self.instruction(LocalGet(src_arr_local.idx));
+                if src_ref_ty.nullable {
+                    self.instruction(RefAsNonNull);
+                }
+                self.free_temp_local(src_arr_local);
+                return;
+            }
+        }
         // Fast/special unrolled paths when the linear-memory side is flattened
         // on the stack for a small `fixed-length list<T, N>`.
         if let Some(n) = fixed_len {

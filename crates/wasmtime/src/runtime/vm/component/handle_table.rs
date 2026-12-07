@@ -111,6 +111,10 @@ pub enum Waitable {
 /// Host payload stored inside a `VMExternRef` backing a `(ref extern)`
 /// component resource/waitable handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "gc"),
+    allow(dead_code, reason = "used by the gc feature")
+)]
 pub struct ComponentHandleRef {
     pub store_id: crate::store::StoreId,
     pub instance_id: Option<crate::component::store::StoreComponentInstanceId>,

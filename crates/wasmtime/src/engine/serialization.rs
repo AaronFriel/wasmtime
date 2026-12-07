@@ -351,6 +351,8 @@ impl Metadata<'_> {
             // Only affects cold-block layout; a compiled artifact loads into an
             // engine configured either way.
             branch_hinting: _,
+
+            cm_gc_zero_copy,
         } = self.tunables;
 
         Self::check_collector(collector, other.collector)?;
@@ -391,6 +393,11 @@ impl Metadata<'_> {
             "guard before linear memory",
         )?;
         Self::check_bool(table_lazy_init, other.table_lazy_init, "table lazy init")?;
+        Self::check_bool(
+            cm_gc_zero_copy,
+            other.cm_gc_zero_copy,
+            "component model GC zero-copy",
+        )?;
         Self::check_bool(
             relaxed_simd_deterministic,
             other.relaxed_simd_deterministic,
