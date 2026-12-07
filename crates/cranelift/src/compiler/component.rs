@@ -196,7 +196,34 @@ impl<'a> TrampolineCompiler<'a> {
                 );
             }
             Trampoline::ResourceDrop { instance, ty } => {
-                self.translate_resource_drop(*instance, *ty);
+                self.translate_resource_drop(*instance, *ty, false);
+            }
+            Trampoline::GcResourceNew { instance, ty } => {
+                assert_eq!(self.signature.params()[0], WasmValType::I32);
+                self.translate_libcall(
+                    host::gc_resource_new,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, params| {
+                        params.push(me.index_value(*instance));
+                        params.push(me.index_value(*ty));
+                    },
+                );
+            }
+            Trampoline::GcResourceRep { instance, ty } => {
+                assert_eq!(self.signature.results()[0], WasmValType::I32);
+                self.translate_libcall(
+                    host::gc_resource_rep,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, params| {
+                        params.push(me.index_value(*instance));
+                        params.push(me.index_value(*ty));
+                    },
+                );
+            }
+            Trampoline::GcResourceDrop { instance, ty } => {
+                self.translate_resource_drop(*instance, *ty, true);
             }
             Trampoline::BackpressureInc { instance } => {
                 self.translate_libcall(
@@ -760,6 +787,14 @@ impl<'a> TrampolineCompiler<'a> {
                 self.raise_if_host_trapped(succeeded);
                 self.abi_store_results(&[]);
             }
+            Trampoline::GcResourceTransfer { .. } => {
+                self.translate_libcall(
+                    host::gc_resource_transfer,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |_, _| {},
+                );
+            }
             Trampoline::Trap(code) => {
                 let code = crate::env_trap_to_clif_trap(*code);
                 let (mut traps, builder) = self.traps();
@@ -1117,6 +1152,7 @@ impl<'a> TrampolineCompiler<'a> {
         &mut self,
         instance: RuntimeComponentInstanceIndex,
         resource: TypeResourceTableIndex,
+        is_gc: bool,
     ) {
         let args = self.abi_load_params();
         let vmctx = args[0];
@@ -1127,7 +1163,7 @@ impl<'a> TrampolineCompiler<'a> {
         //   * the vmctx
         //   * the calling component instance index
         //   * a constant value for this `ResourceDrop` intrinsic
-        //   * the wasm handle index to drop
+        //   * the wasm handle index (or GC externref) to drop
         let mut host_args = Vec::new();
         host_args.push(vmctx);
         host_args.push(
@@ -1142,7 +1178,12 @@ impl<'a> TrampolineCompiler<'a> {
         );
         host_args.push(args[2]);
 
-        let call = self.call_libcall(vmctx, host::resource_drop, &host_args);
+        let drop_fn = if is_gc {
+            host::gc_resource_drop
+        } else {
+            host::resource_drop
+        };
+        let call = self.call_libcall(vmctx, drop_fn, &host_args);
 
         // Immediately raise a trap if requested by the host
         let should_run_destructor =
@@ -1525,6 +1566,7 @@ impl<'a> TrampolineCompiler<'a> {
         let instance = match trampoline {
             // These intrinsics explicitly do not check the may-leave flag.
             Trampoline::ResourceRep { .. }
+            | Trampoline::GcResourceRep { .. }
             | Trampoline::BackpressureInc { .. }
             | Trampoline::BackpressureDec { .. } => return,
 
@@ -1543,6 +1585,7 @@ impl<'a> TrampolineCompiler<'a> {
             | Trampoline::GcStringFromLinear { .. }
             | Trampoline::GcStringPrepareToLinear
             | Trampoline::GcStringWriteToLinear { .. }
+            | Trampoline::GcResourceTransfer { .. }
             | Trampoline::Trap(_)
             | Trampoline::HostcallFuel
             | Trampoline::EnterSyncCall
@@ -1553,6 +1596,8 @@ impl<'a> TrampolineCompiler<'a> {
 
             Trampoline::ResourceNew { instance, .. }
             | Trampoline::ResourceDrop { instance, .. }
+            | Trampoline::GcResourceNew { instance, .. }
+            | Trampoline::GcResourceDrop { instance, .. }
             | Trampoline::TaskReturn { instance, .. }
             | Trampoline::TaskCancel { instance }
             | Trampoline::WaitableSetNew { instance }

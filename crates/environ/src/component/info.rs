@@ -808,6 +808,30 @@ pub enum Trampoline {
         ty: TypeResourceTableIndex,
     },
 
+    /// `canon gc.resource.new`
+    GcResourceNew {
+        /// The specific component instance which is calling the intrinsic.
+        instance: RuntimeComponentInstanceIndex,
+        /// The type of the resource.
+        ty: TypeResourceTableIndex,
+    },
+
+    /// `canon gc.resource.rep`
+    GcResourceRep {
+        /// The specific component instance which is calling the intrinsic.
+        instance: RuntimeComponentInstanceIndex,
+        /// The type of the resource.
+        ty: TypeResourceTableIndex,
+    },
+
+    /// `canon gc.resource.drop`
+    GcResourceDrop {
+        /// The specific component instance which is calling the intrinsic.
+        instance: RuntimeComponentInstanceIndex,
+        /// The type of the resource.
+        ty: TypeResourceTableIndex,
+    },
+
     /// A `backpressure.inc` intrinsic.
     BackpressureInc {
         /// The specific component instance which is calling the intrinsic.
@@ -1169,6 +1193,14 @@ pub enum Trampoline {
         memory64: bool,
     },
 
+    /// Transfers a resource handle between GC `(ref extern)` and/or linear tables.
+    GcResourceTransfer {
+        /// Whether the source value is a GC `(ref extern)`.
+        src_gc: bool,
+        /// Whether the destination value is a GC `(ref extern)`.
+        dst_gc: bool,
+    },
+
     /// An intrinsic used by FACT-generated modules to trap with the specified
     /// code.
     Trap(Trap),
@@ -1270,6 +1302,9 @@ impl Trampoline {
             ResourceNew { ty, .. } => format!("component-resource-new[{}]", ty.as_u32()),
             ResourceRep { ty, .. } => format!("component-resource-rep[{}]", ty.as_u32()),
             ResourceDrop { ty, .. } => format!("component-resource-drop[{}]", ty.as_u32()),
+            GcResourceNew { ty, .. } => format!("component-gc-resource-new[{}]", ty.as_u32()),
+            GcResourceRep { ty, .. } => format!("component-gc-resource-rep[{}]", ty.as_u32()),
+            GcResourceDrop { ty, .. } => format!("component-gc-resource-drop[{}]", ty.as_u32()),
             BackpressureInc { .. } => format!("backpressure-inc"),
             BackpressureDec { .. } => format!("backpressure-dec"),
             TaskReturn { .. } => format!("task-return"),
@@ -1316,6 +1351,7 @@ impl Trampoline {
             GcStringFromLinear { .. } => format!("gc-string-from-linear"),
             GcStringPrepareToLinear => format!("gc-string-prepare-to-linear"),
             GcStringWriteToLinear { .. } => format!("gc-string-write-to-linear"),
+            GcResourceTransfer { .. } => format!("gc-resource-transfer"),
             Trap(trap) => format!("trap-{}", *trap as u8),
             HostcallFuel => format!("hostcall-fuel"),
             EnterSyncCall => format!("enter-sync-call"),

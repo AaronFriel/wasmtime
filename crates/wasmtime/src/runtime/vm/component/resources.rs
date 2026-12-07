@@ -177,6 +177,16 @@ impl ResourceTables<'_> {
         (table, &mut *self.handle_counter)
     }
 
+    /// Returns the live handle generation for a component resource slot.
+    pub fn component_handle_generation(
+        &mut self,
+        ty: TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u64> {
+        let (table, _) = self.table_for_index(&TypedResourceIndex::Component { ty, index });
+        table.get_handle_ref(index)
+    }
+
     /// Implementation of the `resource.new` canonical intrinsic.
     ///
     /// Note that this is the same as `resource_lower_own`.

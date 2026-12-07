@@ -100,6 +100,7 @@ pub struct Module<'a> {
     imported_resource_transfer_own: Option<FuncIndex>,
     imported_resource_transfer_borrow: Option<FuncIndex>,
     imported_resource_transfer_borrow_to_owner: HashMap<TypeResourceTableIndex, FuncIndex>,
+    imported_gc_resource_transfers: HashMap<(bool, bool), FuncIndex>,
 
     // Cached versions of imported trampolines for working with the async ABI.
     imported_start_calls: HashMap<(Option<FuncIndex>, Option<FuncIndex>, Vec<ValType>), FuncIndex>,
@@ -312,6 +313,7 @@ impl<'a> Module<'a> {
             imported_gc_string_from_linear: Default::default(),
             imported_gc_string_prepare_to_linear: Default::default(),
             imported_gc_string_write_to_linear: Default::default(),
+            imported_gc_resource_transfers: Default::default(),
             imported_funcs: PrimaryMap::new(),
             imported_memories: PrimaryMap::new(),
             imported_globals: PrimaryMap::new(),
@@ -856,6 +858,33 @@ impl<'a> Module<'a> {
         )
     }
 
+    fn import_gc_resource_transfer(&mut self, src_gc: bool, dst_gc: bool) -> FuncIndex {
+        if let Some(&idx) = self.imported_gc_resource_transfers.get(&(src_gc, dst_gc)) {
+            return idx;
+        }
+        let extern_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Extern,
+            },
+        });
+        let src_ty = if src_gc { extern_ty } else { ValType::I32 };
+        let dst_ty = if dst_gc { extern_ty } else { ValType::I32 };
+        let func_ty = self
+            .core_types
+            .function(&[ValType::I32, src_ty, ValType::I32, ValType::I32], &[dst_ty]);
+        let name = format!("gc-transfer-{src_gc}-{dst_gc}");
+        self.core_imports
+            .import("resource", &name, EntityType::Function(func_ty));
+        self.imports
+            .push(Import::GcResourceTransfer { src_gc, dst_gc });
+        let idx = self.imported_funcs.push(None);
+        self.imported_gc_resource_transfers
+            .insert((src_gc, dst_gc), idx);
+        idx
+    }
+
     /// Returns whether a borrow lowered into the resource table `ty` has its
     /// resource owned by `ty`'s own instance.
     fn resource_owned_by_own_instance(&self, ty: TypeResourceTableIndex) -> bool {
@@ -1164,6 +1193,13 @@ pub enum Import {
         /// Whether the destination memory is 64-bit.
         memory64: bool,
     },
+    /// Transfers a resource handle between GC `(ref extern)` and/or linear tables.
+    GcResourceTransfer {
+        /// Whether the source handle is a GC `(ref extern)`.
+        src_gc: bool,
+        /// Whether the destination handle is a GC `(ref extern)`.
+        dst_gc: bool,
+    },
     /// An intrinsic for trapping the instance with a specific trap code.
     Trap(Trap),
     /// An intrinsic returning the store's hostcall fuel.
@@ -1236,7 +1272,9 @@ impl Options {
                 | InterfaceType::List(_)
                 | InterfaceType::FixedLengthList(_)
                 | InterfaceType::String
-                | InterfaceType::Option(_) => Lowering::GcRef,
+                | InterfaceType::Option(_)
+                | InterfaceType::Own(_)
+                | InterfaceType::Borrow(_) => Lowering::GcRef,
 
                 InterfaceType::Variant(v) => {
                     if types[*v].cases.iter().any(|(_, c)| c.is_some()) {
@@ -1257,8 +1295,6 @@ impl Options {
                 // These also lower to a reference, but FACT cannot translate
                 // them yet.
                 InterfaceType::Map(_)
-                | InterfaceType::Own(_)
-                | InterfaceType::Borrow(_)
                 | InterfaceType::Future(_)
                 | InterfaceType::Stream(_)
                 | InterfaceType::ErrorContext(_) => todo!("CM+GC"),

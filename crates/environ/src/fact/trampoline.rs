@@ -16,13 +16,14 @@
 //! can be somewhat arbitrary, an intentional decision.
 
 use crate::component::{
-    CanonicalAbiInfo, ComponentTypesBuilder, FixedEncoding as FE, FlatType, InterfaceType,
-    MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, PREPARE_ASYNC_NO_RESULT, PREPARE_ASYNC_WITH_RESULT,
-    START_FLAG_ASYNC_CALLEE, START_FLAG_ASYNC_CALLER, StringEncoding, Transcode,
-    TypeComponentLocalErrorContextTableIndex, TypeEnumIndex, TypeFixedLengthListIndex,
-    TypeFlagsIndex, TypeFutureTableIndex, TypeListIndex, TypeMapIndex, TypeOptionIndex,
-    TypeRecordIndex, TypeResourceTableIndex, TypeResultIndex, TypeStreamTableIndex, TypeTupleIndex,
-    TypeVariantIndex, VariantInfo,
+    CanonicalAbiInfo, ComponentTypesBuilder, FixedEncoding as FE, FlatType,
+    GC_RESOURCE_TRANSFER_BORROW, GC_RESOURCE_TRANSFER_BORROW_TO_OWNER, GC_RESOURCE_TRANSFER_DST_GC,
+    GC_RESOURCE_TRANSFER_OWN, GC_RESOURCE_TRANSFER_SRC_GC, InterfaceType, MAX_FLAT_ASYNC_PARAMS,
+    MAX_FLAT_PARAMS, PREPARE_ASYNC_NO_RESULT, PREPARE_ASYNC_WITH_RESULT, START_FLAG_ASYNC_CALLEE,
+    START_FLAG_ASYNC_CALLER, StringEncoding, Transcode, TypeComponentLocalErrorContextTableIndex,
+    TypeEnumIndex, TypeFixedLengthListIndex, TypeFlagsIndex, TypeFutureTableIndex, TypeListIndex,
+    TypeMapIndex, TypeOptionIndex, TypeRecordIndex, TypeResourceTableIndex, TypeResultIndex,
+    TypeStreamTableIndex, TypeTupleIndex, TypeVariantIndex, VariantInfo,
 };
 use crate::fact::signature::{Signature, SignaturePart};
 use crate::fact::transcode::Transcoder;
@@ -4279,8 +4280,22 @@ impl<'a, 'b> Compiler<'a, 'b> {
             InterfaceType::Own(t) => *t,
             _ => panic!("expected an `Own`"),
         };
-        let transfer = self.module.import_resource_transfer_own();
-        self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        let src_gc = src.opts().data_model.is_gc();
+        let dst_gc = dst.opts().data_model.is_gc();
+        if src_gc || dst_gc {
+            self.translate_gc_handle(
+                GC_RESOURCE_TRANSFER_OWN,
+                src_gc,
+                src_ty.as_u32(),
+                src,
+                dst_gc,
+                dst_ty.as_u32(),
+                dst,
+            );
+        } else {
+            let transfer = self.module.import_resource_transfer_own();
+            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+        }
     }
 
     fn translate_borrow(
@@ -4295,12 +4310,79 @@ impl<'a, 'b> Compiler<'a, 'b> {
             _ => panic!("expected an `Borrow`"),
         };
 
+        let src_gc = src.opts().data_model.is_gc();
         if self.module.resource_owned_by_own_instance(dst_ty) {
-            let transfer = self.module.import_resource_transfer_borrow_to_owner(src_ty);
-            self.translate_handle_types(src, &[], dst, transfer);
+            if src_gc {
+                self.translate_gc_handle(
+                    GC_RESOURCE_TRANSFER_BORROW_TO_OWNER,
+                    true,
+                    src_ty.as_u32(),
+                    src,
+                    false,
+                    0,
+                    dst,
+                );
+            } else {
+                let transfer = self.module.import_resource_transfer_borrow_to_owner(src_ty);
+                self.translate_handle_types(src, &[], dst, transfer);
+            }
         } else {
-            let transfer = self.module.import_resource_transfer_borrow();
-            self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+            let dst_gc = dst.opts().data_model.is_gc();
+            if src_gc || dst_gc {
+                self.translate_gc_handle(
+                    GC_RESOURCE_TRANSFER_BORROW,
+                    src_gc,
+                    src_ty.as_u32(),
+                    src,
+                    dst_gc,
+                    dst_ty.as_u32(),
+                    dst,
+                );
+            } else {
+                let transfer = self.module.import_resource_transfer_borrow();
+                self.translate_handle(src_ty.as_u32(), src, Some(dst_ty.as_u32()), dst, transfer);
+            }
+        }
+    }
+
+    fn translate_gc_handle(
+        &mut self,
+        op: u32,
+        src_gc: bool,
+        src_ty: u32,
+        src: &Source<'_>,
+        dst_gc: bool,
+        dst_ty: u32,
+        dst: &Destination,
+    ) {
+        let flags = op
+            | if src_gc {
+                GC_RESOURCE_TRANSFER_SRC_GC
+            } else {
+                0
+            }
+            | if dst_gc {
+                GC_RESOURCE_TRANSFER_DST_GC
+            } else {
+                0
+            };
+        let transfer = self.module.import_gc_resource_transfer(src_gc, dst_gc);
+        self.push_dst_addr(dst);
+        self.instruction(I32Const(flags as i32));
+        match src {
+            Source::Memory(mem) => self.i32_load(mem),
+            Source::Stack(stack) => self.stack_get(stack, ValType::I32),
+            Source::GcRef(r) => self.instruction(LocalGet(r.local)),
+            Source::Struct(s) => self.struct_get(s),
+            Source::Array(a) => self.array_get(a),
+        }
+        self.instruction(I32Const(src_ty as i32));
+        self.instruction(I32Const(dst_ty as i32));
+        self.instruction(Call(transfer.as_u32()));
+        match dst {
+            Destination::Memory(mem) => self.i32_store(mem),
+            Destination::Stack(stack, _) => self.stack_set(stack, ValType::I32),
+            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {}
         }
     }
 
@@ -6086,11 +6168,13 @@ impl<'a> Destination<'a> {
                     Destination::Stack(s, opts)
                 } else {
                     match opts.lowering(ty, types) {
-                        // As in `field_src`.
-                        Lowering::GcRef => Destination::GcRef(GcRefDst {
-                            opts,
-                            ty: gc_ref_type(s[0]),
-                        }),
+                        // As in `field_src`, except a `borrow<R>` lowered to its
+                        // owning GC instance expects its `i32` representation
+                        // rather than `(ref extern)`.
+                        Lowering::GcRef => match s[0] {
+                            ValType::Ref(ty) => Destination::GcRef(GcRefDst { opts, ty }),
+                            _ => Destination::Stack(s, opts),
+                        },
                         Lowering::Scalars(_) | Lowering::Memory => Destination::Stack(s, opts),
                     }
                 }

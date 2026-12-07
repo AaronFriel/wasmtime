@@ -37,6 +37,19 @@ pub const MAX_FLAT_RESULTS: usize = 1;
 /// under the GC data model before results are boxed into their storage type.
 pub const MAX_FLAT_GC_RESULTS: usize = 16;
 
+/// Operation code for transferring an owned resource handle in `gc_resource_transfer`.
+pub const GC_RESOURCE_TRANSFER_OWN: u32 = 0;
+/// Operation code for lending a borrowed resource handle in `gc_resource_transfer`.
+pub const GC_RESOURCE_TRANSFER_BORROW: u32 = 1;
+/// Operation code for lending a borrowed resource directly to its owning instance.
+pub const GC_RESOURCE_TRANSFER_BORROW_TO_OWNER: u32 = 2;
+/// Bitmask for the transfer operation code in `gc_resource_transfer` flags.
+pub const GC_RESOURCE_TRANSFER_OP_MASK: u32 = 0b11;
+/// Flag bit indicating the source handle is a GC `(ref extern)`.
+pub const GC_RESOURCE_TRANSFER_SRC_GC: u32 = 1 << 2;
+/// Flag bit indicating the destination handle is a GC `(ref extern)`.
+pub const GC_RESOURCE_TRANSFER_DST_GC: u32 = 1 << 3;
+
 /// Sentinel value in `result_count_or_max_if_async` as part of the
 /// `prepare_call` libcall which indicates that preparation is being done for an
 /// async function that produces no result, aka there is no return pointer.
@@ -254,6 +267,10 @@ macro_rules! foreach_builtin_component_function {
             gc_string_from_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: ptr_u8, src_len: size) -> u64;
             gc_string_prepare_to_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32) -> u64;
             gc_string_write_to_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32, dst: ptr_u8, dst_byte_len: size) -> bool;
+            gc_resource_new(vmctx: vmctx, caller_instance: u32, resource: u32, rep: u32) -> u64;
+            gc_resource_rep(vmctx: vmctx, caller_instance: u32, resource: u32, handle: u32) -> u64;
+            gc_resource_drop(vmctx: vmctx, caller_instance: u32, resource: u32, handle: u32) -> u64;
+            gc_resource_transfer(vmctx: vmctx, flags: u32, src: u32, src_table: u32, dst_table: u32) -> u64;
         }
     };
 }

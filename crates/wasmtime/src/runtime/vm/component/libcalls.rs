@@ -2030,3 +2030,212 @@ unsafe fn gc_string_write_to_linear(
         Ok(())
     }
 }
+
+#[cfg(feature = "gc")]
+mod gc_handles {
+    use super::*;
+    use crate::runtime::vm::VMGcRef;
+    use crate::runtime::vm::component::ComponentHandleRef;
+    use core::any::Any;
+
+    pub(super) fn box_handle_ref(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        ty: TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u32> {
+        let generation = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            instance.resource_handle_generation(store_opaque, ty, index)?
+        };
+        let handle_ref = ComponentHandleRef {
+            store_id: store.id(),
+            instance_id: Some(instance.id()),
+            ty: Some(ty),
+            index,
+            generation,
+        };
+        retry_gc_libcall(store, move |store| {
+            let value: Box<dyn Any + Send + Sync> = Box::new(handle_ref);
+            let gc_store = store.require_gc_store_mut()?;
+            let ext = match gc_store.alloc_externref(value)? {
+                Ok(ext) => ext,
+                Err((_value, bytes_needed)) => {
+                    return Err(crate::GcHeapOutOfMemory::new((), bytes_needed).into());
+                }
+            };
+            let exposed = gc_store.expose_gc_ref_to_wasm(ext.into())?;
+            Ok(exposed.get())
+        })
+    }
+
+    pub(super) fn unbox_handle_ref(
+        store: &mut dyn VMStore,
+        instance: Instance,
+        ty: TypeResourceTableIndex,
+        raw: u32,
+    ) -> Result<u32> {
+        let Some(gc_ref) = VMGcRef::from_raw_u32(raw) else {
+            return Err(crate::Trap::NullReference.into());
+        };
+        ensure!(!gc_ref.is_i31(), "expected externref resource handle");
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        let handle_ref = {
+            let gc_store = store_opaque.require_gc_store()?;
+            let Some(ext) = gc_ref.as_externref(&**gc_store.gc_heap.get()) else {
+                bail!("expected externref resource handle");
+            };
+            let host_data = gc_store.externref_host_data(ext)?;
+            *host_data
+                .downcast_ref::<ComponentHandleRef>()
+                .ok_or_else(|| format_err!("externref is not a component resource handle"))?
+        };
+        ensure!(
+            handle_ref.store_id == store_opaque.id(),
+            "resource handle belongs to a different store"
+        );
+        ensure!(
+            handle_ref.instance_id == Some(instance.id()),
+            "resource handle belongs to a different component instance"
+        );
+        ensure!(
+            handle_ref.ty == Some(ty),
+            "resource handle belongs to a different resource type"
+        );
+        let live_gen = instance.resource_handle_generation(store_opaque, ty, handle_ref.index)?;
+        ensure!(
+            live_gen == handle_ref.generation,
+            "stale or dropped resource handle"
+        );
+        Ok(handle_ref.index)
+    }
+}
+
+fn gc_resource_new(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    resource: u32,
+    rep: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, resource, rep);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let ty = TypeResourceTableIndex::from_u32(resource);
+        let idx = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            instance.resource_new32(store_opaque, ty, rep)?
+        };
+        match gc_handles::box_handle_ref(store, instance, ty, idx) {
+            Ok(raw) => Ok(raw),
+            Err(e) => {
+                let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+                let _ = instance.resource_drop(store_opaque, ty, idx);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn gc_resource_rep(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    resource: u32,
+    handle: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, resource, handle);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let ty = TypeResourceTableIndex::from_u32(resource);
+        let idx = gc_handles::unbox_handle_ref(store, instance, ty, handle)?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        instance.resource_rep32(store_opaque, ty, idx)
+    }
+}
+
+fn gc_resource_drop(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    resource: u32,
+    handle: u32,
+) -> Result<ResourceDropRet> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, resource, handle);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let ty = TypeResourceTableIndex::from_u32(resource);
+        let idx = gc_handles::unbox_handle_ref(store, instance, ty, handle)?;
+        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+        Ok(ResourceDropRet(
+            instance.resource_drop(store_opaque, ty, idx)?,
+        ))
+    }
+}
+
+fn gc_resource_transfer(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    flags: u32,
+    src: u32,
+    src_table: u32,
+    dst_table: u32,
+) -> Result<u32> {
+    #[cfg(not(feature = "gc"))]
+    {
+        let _ = (store, instance, flags, src, src_table, dst_table);
+        bail!("GC support is disabled");
+    }
+    #[cfg(feature = "gc")]
+    {
+        let op = flags & GC_RESOURCE_TRANSFER_OP_MASK;
+        let src_gc = (flags & GC_RESOURCE_TRANSFER_SRC_GC) != 0;
+        let dst_gc = (flags & GC_RESOURCE_TRANSFER_DST_GC) != 0;
+        let src_ty = TypeResourceTableIndex::from_u32(src_table);
+        let dst_ty = TypeResourceTableIndex::from_u32(dst_table);
+
+        let src_idx = if src_gc {
+            gc_handles::unbox_handle_ref(store, instance, src_ty, src)?
+        } else {
+            src
+        };
+
+        let dst_val = {
+            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
+            match op {
+                GC_RESOURCE_TRANSFER_OWN => {
+                    instance.resource_transfer_own(store_opaque, src_idx, src_ty, dst_ty)?
+                }
+                GC_RESOURCE_TRANSFER_BORROW => {
+                    instance.resource_transfer_borrow(store_opaque, src_idx, src_ty, dst_ty)?
+                }
+                GC_RESOURCE_TRANSFER_BORROW_TO_OWNER => {
+                    return instance.resource_transfer_borrow_to_owner(
+                        store_opaque,
+                        src_idx,
+                        src_ty,
+                    );
+                }
+                _ => bail!("invalid gc resource transfer op {op}"),
+            }
+        };
+
+        if dst_gc {
+            gc_handles::box_handle_ref(store, instance, dst_ty, dst_val)
+        } else {
+            Ok(dst_val)
+        }
+    }
+}

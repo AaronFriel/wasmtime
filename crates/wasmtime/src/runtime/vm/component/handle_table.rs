@@ -6,7 +6,9 @@ use crate::vm::{
 use crate::{Result, bail};
 use core::mem;
 use core::ptr::NonNull;
-use wasmtime_environ::component::{TypeFutureTableIndex, TypeStreamTableIndex};
+use wasmtime_environ::component::{
+    TypeFutureTableIndex, TypeResourceTableIndex, TypeStreamTableIndex,
+};
 
 // SAFETY: `VMHandleTableSlot` is generated with `#[repr(C, u32)]` and every
 // variant holds only `u32`s and `VmSafe` structs of them.
@@ -106,9 +108,22 @@ pub enum Waitable {
     Stream,
 }
 
+/// Host payload stored inside a `VMExternRef` backing a `(ref extern)`
+/// component resource/waitable handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComponentHandleRef {
+    pub store_id: crate::store::StoreId,
+    pub instance_id: Option<crate::component::store::StoreComponentInstanceId>,
+    pub ty: Option<TypeResourceTableIndex>,
+    pub index: u32,
+    pub generation: u64,
+}
+
 pub struct HandleTable {
     next: u32,
     slots: TryVec<VMHandleTableSlot>,
+    generations: TryVec<u64>,
+    next_generation: u64,
 }
 
 impl Default for HandleTable {
@@ -116,6 +131,8 @@ impl Default for HandleTable {
         Self {
             next: 0,
             slots: TryVec::new(),
+            generations: TryVec::new(),
+            next_generation: 1,
         }
     }
 }
@@ -180,8 +197,23 @@ impl HandleTable {
         let to_fill = VMHandleTableSlot::Free { next: self.next };
         let slot = self.get_mut(idx)?;
         *slot = to_fill;
+        let table_idx = self.handle_index_to_table_index(idx).unwrap();
+        self.generations[table_idx] = 0;
         self.next = idx - 1;
         Ok(())
+    }
+
+    /// Returns the live generation token for slot `idx`, or an error if `idx`
+    /// is out-of-bounds or free.
+    pub fn get_handle_ref(&self, idx: u32) -> Result<u64> {
+        let slot = self.handle_index_to_table_index(idx).and_then(|i| {
+            if matches!(self.slots.get(i), Some(VMHandleTableSlot::Free { .. }) | None) {
+                None
+            } else {
+                self.generations.get(i).copied().filter(|g| *g != 0)
+            }
+        });
+        slot.ok_or_else(|| crate::format_err!("unknown handle index {idx}"))
     }
 
     fn handle_index_to_table_index(&self, idx: u32) -> Option<usize> {
@@ -605,9 +637,13 @@ impl HandleTableInsertion<'_> {
             if self.counter.used >= self.counter.limit {
                 bail!("cannot allocate another handle: store handle limit exceeded");
             }
-            table.slots.push(VMHandleTableSlot::Free {
+            table.generations.push(0)?;
+            if let Err(e) = table.slots.push(VMHandleTableSlot::Free {
                 next: next.checked_add(1).unwrap(),
-            })?;
+            }) {
+                table.generations.pop();
+                return Err(e.into());
+            }
             self.counter.used += 1;
             if let Some(vm_table) = &mut self.vm_table {
                 **vm_table = table.vmhandletable();
@@ -617,6 +653,9 @@ impl HandleTableInsertion<'_> {
             VMHandleTableSlot::Free { next } => next,
             _ => unreachable!(),
         };
+        let generation = table.next_generation;
+        table.next_generation = table.next_generation.wrapping_add(1).max(1);
+        table.generations[next as usize] = generation;
 
         Ok(next + 1)
     }

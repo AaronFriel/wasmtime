@@ -376,6 +376,12 @@ fn fact_import_to_core_def(
                 memory64: *memory64,
             })
         }
+        fact::Import::GcResourceTransfer { src_gc, dst_gc } => {
+            simple_intrinsic(dfg::Trampoline::GcResourceTransfer {
+                src_gc: *src_gc,
+                dst_gc: *dst_gc,
+            })
+        }
         fact::Import::Trap(trap) => simple_intrinsic(dfg::Trampoline::Trap(*trap)),
         fact::Import::HostcallFuel => simple_intrinsic(dfg::Trampoline::HostcallFuel),
         fact::Import::EnterSyncCall => simple_intrinsic(dfg::Trampoline::EnterSyncCall),

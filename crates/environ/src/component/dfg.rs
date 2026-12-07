@@ -352,6 +352,18 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeResourceTableIndex,
     },
+    GcResourceNew {
+        instance: RuntimeComponentInstanceIndex,
+        ty: TypeResourceTableIndex,
+    },
+    GcResourceRep {
+        instance: RuntimeComponentInstanceIndex,
+        ty: TypeResourceTableIndex,
+    },
+    GcResourceDrop {
+        instance: RuntimeComponentInstanceIndex,
+        ty: TypeResourceTableIndex,
+    },
     BackpressureInc {
         instance: RuntimeComponentInstanceIndex,
     },
@@ -495,6 +507,10 @@ pub enum Trampoline {
     GcStringWriteToLinear {
         memory: MemoryId,
         memory64: bool,
+    },
+    GcResourceTransfer {
+        src_gc: bool,
+        dst_gc: bool,
     },
     Trap(Trap),
     HostcallFuel,
@@ -1029,6 +1045,18 @@ impl LinearizeDfg<'_> {
                 instance: *instance,
                 ty: *ty,
             },
+            Trampoline::GcResourceNew { instance, ty } => info::Trampoline::GcResourceNew {
+                instance: *instance,
+                ty: *ty,
+            },
+            Trampoline::GcResourceDrop { instance, ty } => info::Trampoline::GcResourceDrop {
+                instance: *instance,
+                ty: *ty,
+            },
+            Trampoline::GcResourceRep { instance, ty } => info::Trampoline::GcResourceRep {
+                instance: *instance,
+                ty: *ty,
+            },
             Trampoline::BackpressureInc { instance } => info::Trampoline::BackpressureInc {
                 instance: *instance,
             },
@@ -1230,6 +1258,12 @@ impl LinearizeDfg<'_> {
                 info::Trampoline::GcStringWriteToLinear {
                     memory: self.runtime_memory(*memory),
                     memory64: *memory64,
+                }
+            }
+            Trampoline::GcResourceTransfer { src_gc, dst_gc } => {
+                info::Trampoline::GcResourceTransfer {
+                    src_gc: *src_gc,
+                    dst_gc: *dst_gc,
                 }
             }
             Trampoline::Trap(trap) => info::Trampoline::Trap(*trap),

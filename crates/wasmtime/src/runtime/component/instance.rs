@@ -373,6 +373,18 @@ impl Instance {
         self.id
     }
 
+    /// Returns the live handle generation token for `(ty, index)`.
+    pub(crate) fn resource_handle_generation(
+        self,
+        store: &mut StoreOpaque,
+        ty: TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u64> {
+        store
+            .component_resource_tables(Some(self))?
+            .component_handle_generation(ty, index)
+    }
+
     /// Implementation of the `resource.new` intrinsic for `i32`
     /// representations.
     pub(crate) fn resource_new32(
