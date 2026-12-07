@@ -1146,6 +1146,29 @@ pub enum Trampoline {
         dst_ty: ModuleInternedTypeIndex,
     },
 
+    /// Transcodes a GC string array to a destination GC string array.
+    GcStringFromGc,
+
+    /// Lifts and validates a linear-memory string into a GC string array.
+    GcStringFromLinear {
+        /// The source linear memory.
+        memory: RuntimeMemoryIndex,
+        /// Whether the source memory is 64-bit.
+        memory64: bool,
+    },
+
+    /// Validates a GC string and computes its encoded linear-memory byte length
+    /// (plus bit 31 UTF-16 flag when targeting compact-utf16).
+    GcStringPrepareToLinear,
+
+    /// Writes a validated GC string into destination linear memory.
+    GcStringWriteToLinear {
+        /// The destination linear memory.
+        memory: RuntimeMemoryIndex,
+        /// Whether the destination memory is 64-bit.
+        memory64: bool,
+    },
+
     /// An intrinsic used by FACT-generated modules to trap with the specified
     /// code.
     Trap(Trap),
@@ -1289,6 +1312,10 @@ impl Trampoline {
             StreamTransfer => format!("stream-transfer"),
             ErrorContextTransfer => format!("error-context-transfer"),
             GcArrayCopy { dst_ty } => format!("gc-array-copy[{}]", dst_ty.as_u32()),
+            GcStringFromGc => format!("gc-string-from-gc"),
+            GcStringFromLinear { .. } => format!("gc-string-from-linear"),
+            GcStringPrepareToLinear => format!("gc-string-prepare-to-linear"),
+            GcStringWriteToLinear { .. } => format!("gc-string-write-to-linear"),
             Trap(trap) => format!("trap-{}", *trap as u8),
             HostcallFuel => format!("hostcall-fuel"),
             EnterSyncCall => format!("enter-sync-call"),

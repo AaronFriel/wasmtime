@@ -311,6 +311,10 @@ fn trampoline_callable(
         | StreamTransfer
         | ErrorContextTransfer
         | GcArrayCopy { .. }
+        | GcStringFromGc
+        | GcStringFromLinear { .. }
+        | GcStringPrepareToLinear
+        | GcStringWriteToLinear { .. }
         | Trap(_)
         | HostcallFuel
         | EnterSyncCall

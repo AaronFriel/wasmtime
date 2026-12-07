@@ -704,6 +704,62 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
+            Trampoline::GcStringFromGc => {
+                self.translate_libcall(
+                    host::gc_string_from_gc,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |_, _| {},
+                );
+            }
+            Trampoline::GcStringFromLinear { memory, memory64 } => {
+                let vmctx = self.builder.func.dfg.block_params(self.block0)[0];
+                let base = self.load_runtime_memory_base(vmctx, *memory);
+                let src_encoding = self.builder.func.dfg.block_params(self.block0)[2];
+                let dst_encoding = self.builder.func.dfg.block_params(self.block0)[3];
+                let ptr = self.ptr_param(2, *memory64, base);
+                let len = self.len_param(3, *memory64);
+                let call = self.call_libcall(
+                    vmctx,
+                    host::gc_string_from_linear,
+                    &[vmctx, src_encoding, dst_encoding, ptr, len],
+                );
+                let res = self.builder.func.dfg.inst_results(call)[0];
+                let val = self.raise_if_negative_one_and_truncate(res);
+                self.abi_store_results(&[val]);
+            }
+            Trampoline::GcStringPrepareToLinear => {
+                self.translate_libcall(
+                    host::gc_string_prepare_to_linear,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |_, _| {},
+                );
+            }
+            Trampoline::GcStringWriteToLinear { memory, memory64 } => {
+                let vmctx = self.builder.func.dfg.block_params(self.block0)[0];
+                let base = self.load_runtime_memory_base(vmctx, *memory);
+                let src_encoding = self.builder.func.dfg.block_params(self.block0)[2];
+                let dst_encoding = self.builder.func.dfg.block_params(self.block0)[3];
+                let src_ref = self.builder.func.dfg.block_params(self.block0)[4];
+                let dst_ptr = self.ptr_param(3, *memory64, base);
+                let dst_byte_len = self.len_param(4, *memory64);
+                let call = self.call_libcall(
+                    vmctx,
+                    host::gc_string_write_to_linear,
+                    &[
+                        vmctx,
+                        src_encoding,
+                        dst_encoding,
+                        src_ref,
+                        dst_ptr,
+                        dst_byte_len,
+                    ],
+                );
+                let succeeded = self.builder.func.dfg.inst_results(call)[0];
+                self.raise_if_host_trapped(succeeded);
+                self.abi_store_results(&[]);
+            }
             Trampoline::Trap(code) => {
                 let code = crate::env_trap_to_clif_trap(*code);
                 let (mut traps, builder) = self.traps();
@@ -1483,6 +1539,10 @@ impl<'a> TrampolineCompiler<'a> {
             | Trampoline::StreamTransfer
             | Trampoline::ErrorContextTransfer
             | Trampoline::GcArrayCopy { .. }
+            | Trampoline::GcStringFromGc
+            | Trampoline::GcStringFromLinear { .. }
+            | Trampoline::GcStringPrepareToLinear
+            | Trampoline::GcStringWriteToLinear { .. }
             | Trampoline::Trap(_)
             | Trampoline::HostcallFuel
             | Trampoline::EnterSyncCall

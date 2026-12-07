@@ -1872,38 +1872,15 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let src_opts = src.opts();
         let dst_opts = dst.opts();
 
-        let src_mem_opts = match &src_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
-            DataModel::LinearMemory(opts) => opts,
-        };
-        let dst_mem_opts = match &dst_opts.data_model {
-            DataModel::Gc {} => todo!("CM+GC"),
-            DataModel::LinearMemory(opts) => opts,
-        };
-
-        // Load the pointer/length of this string into temporary locals. These
-        // will be referenced a good deal so this just makes it easier to deal
-        // with them consistently below rather than trying to reload from memory
-        // for example.
-        match src {
-            Source::Stack(s) => {
-                assert_eq!(s.locals.len(), 2);
-                self.stack_get(&s.slice(0..1), src_mem_opts.ptr());
-                self.stack_get(&s.slice(1..2), src_mem_opts.ptr());
-            }
-            Source::Memory(mem) => {
-                self.ptr_load(mem);
-                self.ptr_load(&mem.bump(src_mem_opts.ptr_size().into()));
-            }
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => todo!("CM+GC"),
+        match (&src_opts.data_model, &dst_opts.data_model) {
+            (DataModel::LinearMemory(_), DataModel::LinearMemory(_)) => {}
+            _ => return self.translate_gc_string(src, dst),
         }
-        let src_len = self.local_set_new_tmp(src_mem_opts.ptr());
-        let src_ptr = self.local_set_new_tmp(src_mem_opts.ptr());
-        let src_str = WasmString {
-            ptr: src_ptr,
-            len: src_len,
-            opts: src_opts,
-        };
+
+        let src_mem_opts = src_opts.data_model.unwrap_memory();
+        let dst_mem_opts = dst_opts.data_model.unwrap_memory();
+
+        let src_str = self.load_linear_string_src(src, src_opts, src_mem_opts);
 
         let dst_str = match src_opts.string_encoding {
             StringEncoding::Utf8 => {
@@ -2024,31 +2001,294 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
         };
 
-        // Store the ptr/length in the desired destination
-        match dst {
-            Destination::Stack(s, _) => {
-                self.instruction(LocalGet(dst_str.ptr.idx));
-                self.stack_set(&s[..1], dst_mem_opts.ptr());
-                self.instruction(LocalGet(dst_str.len.idx));
-                self.stack_set(&s[1..], dst_mem_opts.ptr());
-            }
-            Destination::Memory(mem) => {
-                self.instruction(LocalGet(mem.addr.idx));
-                self.instruction(LocalGet(dst_str.ptr.idx));
-                self.ptr_store(mem);
-                self.instruction(LocalGet(mem.addr.idx));
-                self.instruction(LocalGet(dst_str.len.idx));
-                self.ptr_store(&mem.bump(dst_mem_opts.ptr_size().into()));
-            }
-            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
-                todo!("CM+GC")
-            }
-        }
+        self.store_linear_string(dst, dst_mem_opts, &dst_str.ptr, &dst_str.len);
 
         self.free_temp_local(src_str.ptr);
         self.free_temp_local(src_str.len);
         self.free_temp_local(dst_str.ptr);
         self.free_temp_local(dst_str.len);
+    }
+
+    fn load_linear_string_src<'c>(
+        &mut self,
+        src: &Source<'_>,
+        src_opts: &'c Options,
+        src_mem_opts: &LinearMemoryOptions,
+    ) -> WasmString<'c> {
+        match src {
+            Source::Stack(s) => {
+                assert_eq!(s.locals.len(), 2);
+                self.stack_get(&s.slice(0..1), src_mem_opts.ptr());
+                self.stack_get(&s.slice(1..2), src_mem_opts.ptr());
+            }
+            Source::Memory(mem) => {
+                self.ptr_load(mem);
+                self.ptr_load(&mem.bump(src_mem_opts.ptr_size().into()));
+            }
+            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => {
+                unreachable!("expected linear-memory string source")
+            }
+        }
+        let len = self.local_set_new_tmp(src_mem_opts.ptr());
+        let ptr = self.local_set_new_tmp(src_mem_opts.ptr());
+        WasmString {
+            ptr,
+            len,
+            opts: src_opts,
+        }
+    }
+
+    fn store_linear_string(
+        &mut self,
+        dst: &Destination,
+        dst_mem_opts: &LinearMemoryOptions,
+        ptr: &TempLocal,
+        len: &TempLocal,
+    ) {
+        match dst {
+            Destination::Stack(s, _) => {
+                self.instruction(LocalGet(ptr.idx));
+                self.stack_set(&s[..1], dst_mem_opts.ptr());
+                self.instruction(LocalGet(len.idx));
+                self.stack_set(&s[1..], dst_mem_opts.ptr());
+            }
+            Destination::Memory(mem) => {
+                self.instruction(LocalGet(mem.addr.idx));
+                self.instruction(LocalGet(ptr.idx));
+                self.ptr_store(mem);
+                self.instruction(LocalGet(mem.addr.idx));
+                self.instruction(LocalGet(len.idx));
+                self.ptr_store(&mem.bump(dst_mem_opts.ptr_size().into()));
+            }
+            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {
+                unreachable!("expected linear-memory string destination")
+            }
+        }
+    }
+
+    fn store_gc_string_result(&mut self, dst: &Destination, dst_ref_ty: RefType) {
+        match dst {
+            Destination::Stack(s, _) => self.stack_set(s, ValType::Ref(dst_ref_ty)),
+            Destination::GcRef(_) | Destination::Struct(_) | Destination::Array(_) => {}
+            Destination::Memory(_) => unreachable!("expected GC string destination"),
+        }
+    }
+
+    fn translate_gc_string(&mut self, src: &Source<'_>, dst: &Destination) {
+        let src_opts = src.opts();
+        let dst_opts = dst.opts();
+
+        match (&src_opts.data_model, &dst_opts.data_model) {
+            (DataModel::Gc {}, DataModel::Gc {}) => {
+                let (src_local, _) = self.extract_gc_array_src(src);
+                let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+                let func = self.module.import_gc_string_from_gc(dst_ref_ty);
+                self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
+                self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                self.instruction(LocalGet(src_local.idx));
+                self.instruction(Call(func.as_u32()));
+                self.store_gc_string_result(dst, dst_ref_ty);
+                self.free_temp_local(src_local);
+            }
+            (DataModel::LinearMemory(src_mem_opts), DataModel::Gc {}) => {
+                let (mem_idx, _) = src_mem_opts
+                    .memory
+                    .expect("linear-memory string requires a memory");
+                let src_str = self.load_linear_string_src(src, src_opts, src_mem_opts);
+                let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
+                let func = self.module.import_gc_string_from_linear(
+                    mem_idx,
+                    src_mem_opts.memory64(),
+                    dst_ref_ty,
+                );
+                let emit_from_linear = |me: &mut Self, enc: FE| {
+                    me.instruction(I32Const(i32::from(enc as u8)));
+                    me.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                    me.instruction(LocalGet(src_str.ptr.idx));
+                    me.instruction(LocalGet(src_str.len.idx));
+                    me.instruction(Call(func.as_u32()));
+                };
+                match src_opts.string_encoding {
+                    StringEncoding::Utf8 => {
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::Local(src_str.len.idx),
+                            1,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Utf8);
+                        emit_from_linear(self, FE::Utf8);
+                    }
+                    StringEncoding::Utf16 => {
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::DoubleLocal(src_str.len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Utf16);
+                        emit_from_linear(self, FE::Utf16);
+                    }
+                    StringEncoding::CompactUtf16 => {
+                        self.instruction(LocalGet(src_str.len.idx));
+                        self.ptr_utf16_tag(src_mem_opts);
+                        self.ptr_and(src_mem_opts);
+                        self.ptr_if(src_mem_opts, BlockType::Result(ValType::Ref(dst_ref_ty)));
+
+                        self.instruction(LocalGet(src_str.len.idx));
+                        self.ptr_utf16_tag(src_mem_opts);
+                        self.ptr_xor(src_mem_opts);
+                        self.instruction(LocalSet(src_str.len.idx));
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::DoubleLocal(src_str.len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Utf16);
+                        emit_from_linear(self, FE::Utf16);
+
+                        self.instruction(Else);
+                        self.validate_guest_pointer(
+                            src_opts,
+                            &src_str.ptr,
+                            &AllocSize::Local(src_str.len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.consume_hostcall_fuel(&src_str, FE::Latin1);
+                        emit_from_linear(self, FE::Latin1);
+                        self.instruction(End);
+                    }
+                }
+                self.store_gc_string_result(dst, dst_ref_ty);
+                self.free_temp_local(src_str.ptr);
+                self.free_temp_local(src_str.len);
+            }
+            (DataModel::Gc {}, DataModel::LinearMemory(dst_mem_opts)) => {
+                let (mem_idx, _) = dst_mem_opts
+                    .memory
+                    .expect("linear-memory string requires a memory");
+                let (src_local, _) = self.extract_gc_array_src(src);
+                let prepare_fn = self.module.import_gc_string_prepare_to_linear();
+                self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
+                self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                self.instruction(LocalGet(src_local.idx));
+                self.instruction(Call(prepare_fn.as_u32()));
+                let packed = self.local_set_new_tmp(ValType::I32);
+
+                self.instruction(LocalGet(packed.idx));
+                self.instruction(I32Const(0x7fff_ffff));
+                self.instruction(I32And);
+                if dst_mem_opts.memory64() {
+                    self.instruction(I64ExtendI32U);
+                }
+                let dst_byte_len = self.local_set_new_tmp(dst_mem_opts.ptr());
+
+                self.ptr_uconst(dst_mem_opts, 0);
+                let dst_ptr = self.local_set_new_tmp(dst_mem_opts.ptr());
+                self.ptr_uconst(dst_mem_opts, 0);
+                let dst_len = self.local_set_new_tmp(dst_mem_opts.ptr());
+
+                match dst_opts.string_encoding {
+                    StringEncoding::Utf8 => {
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            1,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        self.instruction(LocalSet(dst_len.idx));
+                    }
+                    StringEncoding::Utf16 => {
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        if dst_mem_opts.memory64() {
+                            self.instruction(I64Const(1));
+                            self.instruction(I64ShrU);
+                        } else {
+                            self.instruction(I32Const(1));
+                            self.instruction(I32ShrU);
+                        }
+                        self.instruction(LocalSet(dst_len.idx));
+                    }
+                    StringEncoding::CompactUtf16 => {
+                        self.instruction(LocalGet(packed.idx));
+                        self.instruction(I32Const(i32::MIN));
+                        self.instruction(I32And);
+                        self.instruction(If(BlockType::Empty));
+
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        if dst_mem_opts.memory64() {
+                            self.instruction(I64Const(1));
+                            self.instruction(I64ShrU);
+                        } else {
+                            self.instruction(I32Const(1));
+                            self.instruction(I32ShrU);
+                        }
+                        self.ptr_utf16_tag(dst_mem_opts);
+                        self.ptr_or(dst_mem_opts);
+                        self.instruction(LocalSet(dst_len.idx));
+
+                        self.instruction(Else);
+                        let dst_mem = self.malloc(
+                            dst_opts,
+                            AllocSize::Local(dst_byte_len.idx),
+                            2,
+                            Trap::StringOutOfBounds,
+                        );
+                        self.instruction(LocalGet(dst_mem.addr.idx));
+                        self.instruction(LocalSet(dst_ptr.idx));
+                        self.free_temp_local(dst_mem.addr);
+                        self.instruction(LocalGet(dst_byte_len.idx));
+                        self.instruction(LocalSet(dst_len.idx));
+                        self.instruction(End);
+                    }
+                }
+
+                let write_fn = self
+                    .module
+                    .import_gc_string_write_to_linear(mem_idx, dst_mem_opts.memory64());
+                self.instruction(I32Const(i32::from(src_opts.string_encoding as u8)));
+                self.instruction(I32Const(i32::from(dst_opts.string_encoding as u8)));
+                self.instruction(LocalGet(src_local.idx));
+                self.instruction(LocalGet(dst_ptr.idx));
+                self.instruction(LocalGet(dst_byte_len.idx));
+                self.instruction(Call(write_fn.as_u32()));
+
+                self.store_linear_string(dst, dst_mem_opts, &dst_ptr, &dst_len);
+                self.free_temp_local(src_local);
+                self.free_temp_local(packed);
+                self.free_temp_local(dst_byte_len);
+                self.free_temp_local(dst_ptr);
+                self.free_temp_local(dst_len);
+            }
+            (DataModel::LinearMemory(_), DataModel::LinearMemory(_)) => unreachable!(),
+        }
     }
 
     /// Resets the hostcall fuel remaining for the strings in `tys` to the

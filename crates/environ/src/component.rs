@@ -250,6 +250,10 @@ macro_rules! foreach_builtin_component_function {
             utf8_to_compact_utf16(vmctx: vmctx, src: ptr_u8, src_len: size, dst: ptr_u16, dst_len: size, bytes_so_far: size) -> size;
             utf16_to_compact_utf16(vmctx: vmctx, src: ptr_u16, src_len: size, dst: ptr_u16, dst_len: size, bytes_so_far: size) -> size;
             gc_array_copy(vmctx: vmctx, dst_ty: u32, src: u32) -> u64;
+            gc_string_from_gc(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32) -> u64;
+            gc_string_from_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: ptr_u8, src_len: size) -> u64;
+            gc_string_prepare_to_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32) -> u64;
+            gc_string_write_to_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32, dst: ptr_u8, dst_byte_len: size) -> bool;
         }
     };
 }

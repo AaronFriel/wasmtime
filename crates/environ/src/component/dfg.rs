@@ -486,6 +486,16 @@ pub enum Trampoline {
     GcArrayCopy {
         dst_ty: ModuleInternedTypeIndex,
     },
+    GcStringFromGc,
+    GcStringFromLinear {
+        memory: MemoryId,
+        memory64: bool,
+    },
+    GcStringPrepareToLinear,
+    GcStringWriteToLinear {
+        memory: MemoryId,
+        memory64: bool,
+    },
     Trap(Trap),
     HostcallFuel,
     EnterSyncCall,
@@ -1210,6 +1220,18 @@ impl LinearizeDfg<'_> {
             Trampoline::StreamTransfer => info::Trampoline::StreamTransfer,
             Trampoline::ErrorContextTransfer => info::Trampoline::ErrorContextTransfer,
             Trampoline::GcArrayCopy { dst_ty } => info::Trampoline::GcArrayCopy { dst_ty: *dst_ty },
+            Trampoline::GcStringFromGc => info::Trampoline::GcStringFromGc,
+            Trampoline::GcStringFromLinear { memory, memory64 } => info::Trampoline::GcStringFromLinear {
+                memory: self.runtime_memory(*memory),
+                memory64: *memory64,
+            },
+            Trampoline::GcStringPrepareToLinear => info::Trampoline::GcStringPrepareToLinear,
+            Trampoline::GcStringWriteToLinear { memory, memory64 } => {
+                info::Trampoline::GcStringWriteToLinear {
+                    memory: self.runtime_memory(*memory),
+                    memory64: *memory64,
+                }
+            }
             Trampoline::Trap(trap) => info::Trampoline::Trap(*trap),
             Trampoline::HostcallFuel => info::Trampoline::HostcallFuel,
             Trampoline::EnterSyncCall => info::Trampoline::EnterSyncCall,
