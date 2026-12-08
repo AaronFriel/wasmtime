@@ -468,8 +468,8 @@ struct GcArray<'a> {
     index: ArrayIndex,
     /// Whether the array element storage type is packed (`i8` or `i16`).
     packed: bool,
-    /// Adapter-local element reference type when the element is a GC ref.
-    elem_ref_ty: Option<RefType>,
+    /// Adapter-local element value type of the `(array ...)` element.
+    elem_val_ty: ValType,
 }
 
 impl<'a, 'b> Compiler<'a, 'b> {
@@ -1486,13 +1486,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             HelperLocation::Stack(vec![val_ty])
                         }
                     },
-                    Source::Array(a) => match a.elem_ref_ty {
-                        Some(ty) => {
+                    Source::Array(a) => match a.elem_val_ty {
+                        ValType::Ref(ty) => {
                             self.array_get(a);
                             HelperLocation::GcRef(ty)
                         }
-                        None => {
-                            let val_ty = self.gc_array_scalar_val_type(a);
+                        val_ty => {
                             if matches!(src_ty, InterfaceType::S8 | InterfaceType::S16) {
                                 self.array_get_s(a);
                             } else {
@@ -1522,9 +1521,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         }
                         storage => HelperLocation::Stack(vec![gc_storage_scalar_val_type(storage)]),
                     },
-                    Destination::Array(a) => match a.elem_ref_ty {
-                        Some(ty) => HelperLocation::GcRef(ty),
-                        None => HelperLocation::Stack(vec![self.gc_array_scalar_val_type(a)]),
+                    Destination::Array(a) => match a.elem_val_ty {
+                        ValType::Ref(ty) => HelperLocation::GcRef(ty),
+                        val_ty => HelperLocation::Stack(vec![val_ty]),
                     },
                 };
                 // Generate a `FunctionId` corresponding to the `Helper`
@@ -5607,15 +5606,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
     }
 
     fn gc_array_elem_ref_type(&self, a: &GcArray<'_>) -> RefType {
-        a.elem_ref_ty
-            .expect("GC-lowered aggregate must be in a reference array element")
-    }
-
-    fn gc_array_scalar_val_type(&self, a: &GcArray<'_>) -> ValType {
-        let mod_ty = self.module.core_types.module_type_of(a.ty);
-        let types = self.types.module_types_builder().types();
-        let field = &types[mod_ty].composite_type.inner.unwrap_array().0;
-        gc_storage_scalar_val_type(&field.element_type)
+        match a.elem_val_ty {
+            ValType::Ref(ty) => ty,
+            other => {
+                panic!("GC-lowered aggregate must be in a reference array element, found {other:?}")
+            }
+        }
     }
 
     fn check_gc_list_byte_len(&mut self, len_local: u32, storage: &WasmStorageType) {
@@ -5636,7 +5632,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         u32,
         crate::ModuleInternedTypeIndex,
         bool,
-        Option<RefType>,
+        ValType,
         &'a WasmFieldType,
     ) {
         let ty = match ref_ty.heap_type {
@@ -5647,13 +5643,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let types = self.types.module_types_builder().types();
         let field = &types[mod_ty].composite_type.inner.unwrap_array().0;
         let packed = matches!(field.element_type, WasmStorageType::I8 | WasmStorageType::I16);
-        let elem_ref_ty = match &field.element_type {
+        let elem_val_ty = match &field.element_type {
             WasmStorageType::Val(WasmValType::Ref(r)) => {
-                Some(self.module.core_types.ref_type(types, r, &None))
+                ValType::Ref(self.module.core_types.ref_type(types, r, &None))
             }
-            _ => None,
+            other => gc_storage_scalar_val_type(other),
         };
-        (ty, mod_ty, packed, elem_ref_ty, field)
+        (ty, mod_ty, packed, elem_val_ty, field)
     }
 
     fn extract_gc_array_src(&mut self, src: &Source<'_>) -> (TempLocal, RefType) {
@@ -5716,8 +5712,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
     fn prepare_gc_array_dst(
         &mut self,
         dst_ref_ty: RefType,
-    ) -> (u32, crate::ModuleInternedTypeIndex, u32, bool, bool, Option<RefType>) {
-        let (dst_arr_ty, dst_mod_ty, dst_packed, dst_elem_ref_ty, dst_field) =
+    ) -> (u32, crate::ModuleInternedTypeIndex, u32, bool, bool, ValType) {
+        let (dst_arr_ty, dst_mod_ty, dst_packed, dst_elem_val_ty, dst_field) =
             self.gc_array_type_details(dst_ref_ty);
         let defaultable = match &dst_field.element_type {
             WasmStorageType::Val(WasmValType::Ref(r)) => r.nullable,
@@ -5730,7 +5726,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 dst_arr_ty,
                 false,
                 dst_packed,
-                dst_elem_ref_ty,
+                dst_elem_val_ty,
             )
         } else {
             let types = self.types.module_types_builder().types();
@@ -5742,7 +5738,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 scratch_ty,
                 true,
                 dst_packed,
-                dst_elem_ref_ty,
+                dst_elem_val_ty,
             )
         }
     }
@@ -5913,7 +5909,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 && matches!(src, Source::Stack(_))
             {
                 let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
-                let (dst_arr_ty, dst_mod_ty, work_arr_ty, needs_copy, dst_packed, dst_elem_ref_ty) =
+                let (dst_arr_ty, dst_mod_ty, work_arr_ty, needs_copy, dst_packed, dst_elem_val_ty) =
                     self.prepare_gc_array_dst(dst_ref_ty);
                 if n == 0 {
                     self.instruction(ArrayNewFixed {
@@ -5937,7 +5933,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             local: work_arr_local.idx,
                             index: ArrayIndex::Const(i),
                             packed: dst_packed,
-                            elem_ref_ty: dst_elem_ref_ty,
+                            elem_val_ty: dst_elem_val_ty,
                         });
                         self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
                         self.instruction(ArraySet(work_arr_ty));
@@ -5958,7 +5954,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 && matches!(dst, Destination::Stack(..))
             {
                 let (src_arr_local, src_ref_ty) = self.extract_gc_array_src(src);
-                let (src_arr_ty, _, src_packed, src_elem_ref_ty, _) =
+                let (src_arr_ty, _, src_packed, src_elem_val_ty, _) =
                     self.gc_array_type_details(src_ref_ty);
                 self.instruction(LocalGet(src_arr_local.idx));
                 self.instruction(ArrayLen);
@@ -5976,7 +5972,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         local: src_arr_local.idx,
                         index: ArrayIndex::Const(i),
                         packed: src_packed,
-                        elem_ref_ty: src_elem_ref_ty,
+                        elem_val_ty: src_elem_val_ty,
                     });
                     self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
                 }
@@ -5990,7 +5986,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 arr: TempLocal,
                 ty: u32,
                 packed: bool,
-                elem_ref_ty: Option<RefType>,
+                elem_val_ty: ValType,
             },
             Memory {
                 opts: &'a LinearMemoryOptions,
@@ -6004,7 +6000,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let (src_state, len_i32) = match &src.opts().data_model {
             DataModel::Gc {} => {
                 let (src_arr_local, src_ref_ty) = self.extract_gc_array_src(src);
-                let (src_arr_ty, _, src_packed, src_elem_ref_ty, src_field) =
+                let (src_arr_ty, _, src_packed, src_elem_val_ty, src_field) =
                     self.gc_array_type_details(src_ref_ty);
                 self.instruction(LocalGet(src_arr_local.idx));
                 self.instruction(ArrayLen);
@@ -6024,7 +6020,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         arr: src_arr_local,
                         ty: src_arr_ty,
                         packed: src_packed,
-                        elem_ref_ty: src_elem_ref_ty,
+                        elem_val_ty: src_elem_val_ty,
                     },
                     len_local,
                 )
@@ -6122,7 +6118,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         match &dst.opts().data_model {
             DataModel::Gc {} => {
                 let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
-                let (dst_arr_ty, dst_mod_ty, work_arr_ty, needs_copy, dst_packed, dst_elem_ref_ty) =
+                let (dst_arr_ty, dst_mod_ty, work_arr_ty, needs_copy, dst_packed, dst_elem_val_ty) =
                     self.prepare_gc_array_dst(dst_ref_ty);
                 if fixed_len.is_none() {
                     let (_, _, _, _, dst_field) = self.gc_array_type_details(dst_ref_ty);
@@ -6160,14 +6156,14 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         arr,
                         ty,
                         packed,
-                        elem_ref_ty,
+                        elem_val_ty,
                     } => Source::Array(GcArray {
                         opts: src.opts(),
                         ty: *ty,
                         local: arr.idx,
                         index: ArrayIndex::Local(idx_local.idx),
                         packed: *packed,
-                        elem_ref_ty: *elem_ref_ty,
+                        elem_val_ty: *elem_val_ty,
                     }),
                     ListSrc::Memory { cur_ptr, .. } => Source::Memory(Memory {
                         opts: src.opts(),
@@ -6181,7 +6177,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     local: work_arr_local.idx,
                     index: ArrayIndex::Local(idx_local.idx),
                     packed: dst_packed,
-                    elem_ref_ty: dst_elem_ref_ty,
+                    elem_val_ty: dst_elem_val_ty,
                 });
                 self.translate(src_element_ty, &elem_src, dst_element_ty, &elem_dst)?;
                 self.instruction(ArraySet(work_arr_ty));
@@ -6226,7 +6222,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     arr: src_arr_local,
                     ty: src_arr_ty,
                     packed: src_packed,
-                    elem_ref_ty: src_elem_ref_ty,
+                    elem_val_ty: src_elem_val_ty,
                 } = &src_state
                 else {
                     unreachable!("linear->linear handled directly")
@@ -6296,7 +6292,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         local: src_arr_local.idx,
                         index: ArrayIndex::Local(idx_local.idx),
                         packed: *src_packed,
-                        elem_ref_ty: *src_elem_ref_ty,
+                        elem_val_ty: *src_elem_val_ty,
                     });
                     let elem_dst = Destination::Memory(Memory {
                         opts: dst.opts(),
