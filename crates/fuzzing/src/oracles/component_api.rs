@@ -16,7 +16,7 @@ use std::ops::ControlFlow;
 use wasmtime::component::{
     self, Accessor, Component, ComponentNamedList, Lift, Linker, Lower, Val,
 };
-use wasmtime::{AsContextMut, Enabled, Engine, Result, Store, StoreContextMut};
+use wasmtime::{AsContextMut, Collector, Enabled, Engine, Result, Store, StoreContextMut};
 use wasmtime_test_util::component_fuzz::{
     Declarations, EXPORT_FUNCTION, IMPORT_FUNCTION, LiftAbi, LowerAbi, MAX_TYPE_DEPTH,
     StringEncoding, TestCase, Type,
@@ -167,13 +167,14 @@ fn arbitrary_val(
 }
 
 fn store<T>(input: &mut Unstructured<'_>, val: T) -> arbitrary::Result<Store<T>> {
-    store_with_gc(input, val, None)
+    store_with_gc(input, val, None, None)
 }
 
 fn store_with_gc<T>(
     input: &mut Unstructured<'_>,
     val: T,
     gc_zero_copy: Option<bool>,
+    collector_override: Option<Collector>,
 ) -> arbitrary::Result<Store<T>> {
     crate::init_fuzzing();
 
@@ -242,6 +243,17 @@ fn store_with_gc<T>(
         &mut config.wasmtime.memory_config.memory_reservation,
         MEMORY_NEEDED as u64,
     );
+    if gc_zero_copy.is_some() {
+        set_opt_min(
+            &mut config.wasmtime.memory_config.gc_heap_reservation,
+            MEMORY_NEEDED as u64,
+        );
+        set_opt_min(
+            &mut config.wasmtime.memory_config.gc_heap_reservation_for_growth,
+            MEMORY_NEEDED as u64,
+        );
+        config.wasmtime.memory_config.gc_heap_may_move = None;
+    }
 
     // Re-enforce internal consistency after the adjustments above (e.g.
     // memory_reservation may have been bumped without a corresponding bump
@@ -252,6 +264,9 @@ fn store_with_gc<T>(
     wasm_config.debug_adapter_modules(input.arbitrary()?);
     if let Some(zero_copy) = gc_zero_copy {
         wasm_config.wasm_component_model_gc_zero_copy(zero_copy);
+    }
+    if let Some(collector) = collector_override {
+        wasm_config.collector(collector);
     }
     let engine = Engine::new(&wasm_config).unwrap();
     let mut store = Store::new(&engine, val);
@@ -844,6 +859,13 @@ fn build_gc_fuzz_component(
 /// Fuzz CM+GC component lifting/lowering (`Host <-> GC`, `GC <-> GC`, and mixed
 /// `Linear <-> GC`) with `cm_gc_zero_copy` toggled cleanly across arbitrary types.
 pub fn gc_component_api_target(input: &mut arbitrary::Unstructured) -> arbitrary::Result<()> {
+    gc_component_api_target_with(input, None).map(|_| ())
+}
+
+fn gc_component_api_target_with(
+    input: &mut arbitrary::Unstructured,
+    collector_override: Option<Collector>,
+) -> arbitrary::Result<(GcFuzzMode, bool, u64)> {
     crate::init_fuzzing();
 
     let mut types = Vec::new();
@@ -866,7 +888,7 @@ pub fn gc_component_api_target(input: &mut arbitrary::Unstructured) -> arbitrary
 
     let zero_copy = input.arbitrary()?;
     let mode: GcFuzzMode = input.arbitrary()?;
-    let mut store = store_with_gc(input, (Vec::new(), None), Some(zero_copy))?;
+    let mut store = store_with_gc(input, (Vec::new(), None), Some(zero_copy), collector_override)?;
     let engine = store.engine();
     let declarations = case.declarations();
     let wat = build_gc_fuzz_component(&declarations, &case, mode);
@@ -880,22 +902,26 @@ pub fn gc_component_api_target(input: &mut arbitrary::Unstructured) -> arbitrary
             |mut cx: StoreContextMut<'_, (Vec<Val>, Option<Vec<Val>>)>, _, params, results| {
                 log::trace!("gc received params {params:?}");
                 let (expected_args, expected_results) = cx.data_mut();
-            assert_eq!(params.len(), expected_args.len());
-            for (expected, actual) in expected_args.iter().zip(params) {
-                assert_eq!(expected, actual);
-            }
-            results.clone_from_slice(&expected_results.take().unwrap());
-            Ok(())
-        })
+                assert_eq!(params.len(), expected_args.len());
+                for (expected, actual) in expected_args.iter().zip(params) {
+                    assert_eq!(expected, actual);
+                }
+                results.clone_from_slice(&expected_results.take().unwrap());
+                Ok(())
+            },
+        )
         .unwrap();
 
-    block_on(async {
+    let calls = block_on(async {
         let instance = linker.instantiate_async(&mut store, &component).await.unwrap();
         let func = instance.get_func(&mut store, EXPORT_FUNCTION).unwrap();
         let ty = func.ty(&store);
 
-        let mut iters = 0..MAX_ITERS;
-        while iters.next().is_some() && input.arbitrary()? {
+        let mut calls = 0u64;
+        for iter in 0..MAX_ITERS {
+            if iter > 0 && !input.arbitrary()? {
+                break;
+            }
             let mut fuel = 10_000;
             let params = ty
                 .params()
@@ -912,9 +938,11 @@ pub fn gc_component_api_target(input: &mut arbitrary::Unstructured) -> arbitrary
                 .await
                 .unwrap();
             assert_eq!(actual, results);
+            calls += 1;
         }
-        Ok(())
-    })
+        Ok(calls)
+    })?;
+    Ok((mode, zero_copy, calls))
 }
 
 #[cfg(test)]
@@ -931,6 +959,47 @@ mod tests {
     #[test]
     fn gc_component_api_smoke_test() {
         test_n_times(50, |(), u| super::gc_component_api_target(u));
+    }
+
+    #[test]
+    #[ignore]
+    fn gc_component_api_soak_test() {
+        use rand::prelude::*;
+
+        let mut rng = SmallRng::seed_from_u64(0x1068_2026);
+        let mut buf = vec![0u8; 4096];
+        let mut cases = 0u32;
+        let mut total_calls = 0u64;
+        let mut mode_counts = [0u32; 3];
+        let mut zc_counts = [0u32; 2];
+        let mut collector_counts = [0u32; 3];
+
+        while cases < 3000 {
+            rng.fill_bytes(&mut buf);
+            let mut u = Unstructured::new(&buf);
+            let collector_slot = cases % 3;
+            let collector = match collector_slot {
+                0 => Collector::DeferredReferenceCounting,
+                1 => Collector::Copying,
+                _ => Collector::Null,
+            };
+            if let Ok((mode, zc, calls)) =
+                super::gc_component_api_target_with(&mut u, Some(collector))
+            {
+                cases += 1;
+                total_calls += calls;
+                match mode {
+                    GcFuzzMode::GcToGc => mode_counts[0] += 1,
+                    GcFuzzMode::GcToLinear => mode_counts[1] += 1,
+                    GcFuzzMode::LinearToGc => mode_counts[2] += 1,
+                }
+                zc_counts[usize::from(zc)] += 1;
+                collector_counts[collector_slot as usize] += 1;
+            }
+        }
+        eprintln!(
+            "gc_component_api_soak_test: cases={cases} calls={total_calls} modes(gc2gc/gc2lin/lin2gc)={mode_counts:?} zero_copy(false/true)={zc_counts:?} collectors(drc/copying/null)={collector_counts:?}"
+        );
     }
 
     #[test]

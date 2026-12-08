@@ -1463,14 +1463,14 @@ fn retry_gc_libcall<T: Send>(
 }
 
 #[cfg(feature = "gc")]
-mod gc_strings {
+pub(crate) mod gc_strings {
     use super::*;
     use crate::StorageType;
     use crate::runtime::vm::VMGcRef;
 
-    pub(super) const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
+    pub(crate) const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
 
-    pub(super) enum GcStringBytes<'a> {
+    pub(crate) enum GcStringBytes<'a> {
         Utf8(&'a str),
         Latin1(&'a [u8]),
         Utf16(&'a [u8]),
@@ -1492,7 +1492,7 @@ mod gc_strings {
         }
     }
 
-    pub(super) fn decode_and_validate_bytes(
+    pub(crate) fn decode_and_validate_bytes(
         encoding: FixedEncoding,
         bytes: &[u8],
     ) -> Result<GcStringBytes<'_>> {
@@ -1519,11 +1519,24 @@ mod gc_strings {
         }
     }
 
-    pub(super) fn read_gc_string_bytes<'a>(
-        store_opaque: &'a mut crate::store::StoreOpaque,
+    pub(crate) fn validate_gc_string_byte_len(len: u32, elem_size: u32) -> Result<u32> {
+        let total_bytes = len
+            .checked_mul(elem_size)
+            .ok_or_else(|| format_err!("GC string byte length overflow"))?;
+        let total_bytes_usize = usize::try_from(total_bytes)
+            .map_err(|_| format_err!("GC string byte length overflow"))?;
+        ensure!(
+            total_bytes_usize <= MAX_STRING_BYTE_LENGTH,
+            "string byte length {total_bytes} exceeds maximum"
+        );
+        Ok(total_bytes)
+    }
+
+    pub(crate) fn validate_gc_string_header(
+        store_opaque: &mut crate::store::StoreOpaque,
         gc_ref: &VMGcRef,
         encoding: StringEncoding,
-    ) -> Result<(FixedEncoding, &'a [u8])> {
+    ) -> Result<(FixedEncoding, u32, u32)> {
         ensure!(!gc_ref.is_i31(), "expected GC array string reference");
         let ty = {
             let gc_store = store_opaque.require_gc_store()?;
@@ -1580,12 +1593,21 @@ mod gc_strings {
             .ok_or_else(|| format_err!("expected GC array string reference"))?
             .unchecked_copy();
         let len = gc_store.array_len(&arr)?;
-        let total_bytes = len
-            .checked_mul(layout.elem_size)
-            .ok_or_else(|| format_err!("GC string byte length overflow"))?;
+        let total_bytes = validate_gc_string_byte_len(len, layout.elem_size)?;
+        Ok((fe, layout.base_size, total_bytes))
+    }
+
+    pub(crate) fn read_gc_string_bytes<'a>(
+        store_opaque: &'a mut crate::store::StoreOpaque,
+        gc_ref: &VMGcRef,
+        encoding: StringEncoding,
+    ) -> Result<(FixedEncoding, &'a [u8])> {
+        let (fe, base_size, total_bytes) =
+            validate_gc_string_header(store_opaque, gc_ref, encoding)?;
+        let gc_store = store_opaque.require_gc_store()?;
         let bytes = gc_store
             .gc_object_data(gc_ref)?
-            .slice(layout.base_size, total_bytes)?;
+            .slice(base_size, total_bytes)?;
         Ok((fe, bytes))
     }
 
@@ -1595,9 +1617,13 @@ mod gc_strings {
     ) -> Result<(FixedEncoding, usize)> {
         let (dst_fe, byte_len) = match (src, dst_encoding) {
             (GcStringBytes::Utf8(s), StringEncoding::Utf8) => (FixedEncoding::Utf8, s.len()),
-            (GcStringBytes::Utf8(s), StringEncoding::Utf16) => {
-                (FixedEncoding::Utf16, s.encode_utf16().count() * 2)
-            }
+            (GcStringBytes::Utf8(s), StringEncoding::Utf16) => (
+                FixedEncoding::Utf16,
+                s.encode_utf16()
+                    .count()
+                    .checked_mul(2)
+                    .ok_or_else(|| format_err!("GC string byte length overflow"))?,
+            ),
             (GcStringBytes::Utf8(s), StringEncoding::CompactUtf16) => {
                 let mut char_count = 0usize;
                 let mut utf16_units = 0usize;
@@ -1612,16 +1638,24 @@ mod gc_strings {
                 if all_latin1 {
                     (FixedEncoding::Latin1, char_count)
                 } else {
-                    (FixedEncoding::Utf16, utf16_units * 2)
+                    (
+                        FixedEncoding::Utf16,
+                        utf16_units
+                            .checked_mul(2)
+                            .ok_or_else(|| format_err!("GC string byte length overflow"))?,
+                    )
                 }
             }
             (GcStringBytes::Latin1(b), StringEncoding::Utf8) => {
                 let len = b.iter().map(|&byte| if byte < 0x80 { 1 } else { 2 }).sum();
                 (FixedEncoding::Utf8, len)
             }
-            (GcStringBytes::Latin1(b), StringEncoding::Utf16) => {
-                (FixedEncoding::Utf16, b.len() * 2)
-            }
+            (GcStringBytes::Latin1(b), StringEncoding::Utf16) => (
+                FixedEncoding::Utf16,
+                b.len()
+                    .checked_mul(2)
+                    .ok_or_else(|| format_err!("GC string byte length overflow"))?,
+            ),
             (GcStringBytes::Latin1(b), StringEncoding::CompactUtf16) => {
                 (FixedEncoding::Latin1, b.len())
             }
@@ -3246,5 +3280,53 @@ fn gc_error_context_drop(
         let table_instance = component_types(store, instance)[ec_ty].instance;
         let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, err_ctx)?;
         instance.error_context_drop(store, ec_ty, idx)
+    }
+}
+
+#[cfg(all(test, feature = "gc"))]
+mod gc_strings_tests {
+    use super::gc_strings::{
+        GcStringBytes, MAX_STRING_BYTE_LENGTH, decode_and_validate_bytes, plan_transcode,
+        validate_gc_string_byte_len,
+    };
+    use wasmtime_environ::component::{FixedEncoding, StringEncoding};
+
+    #[test]
+    fn codex_9_source_string_byte_len_limit() {
+        // UTF-8 max is 2^31 - 1 bytes.
+        assert_eq!(
+            validate_gc_string_byte_len(MAX_STRING_BYTE_LENGTH as u32, 1).unwrap(),
+            MAX_STRING_BYTE_LENGTH as u32
+        );
+        assert!(validate_gc_string_byte_len(1u32 << 31, 1).is_err());
+
+        // UTF-16: 2^30 code units = 2^31 bytes exceeds MAX_STRING_BYTE_LENGTH
+        // BEFORE shrinking transcode (Codex #9), even though UTF-8 output
+        // would be <= 2^31 - 1.
+        assert_eq!(
+            validate_gc_string_byte_len((1u32 << 30) - 1, 2).unwrap(),
+            (1u32 << 31) - 2
+        );
+        assert!(validate_gc_string_byte_len(1u32 << 30, 2).is_err());
+        assert!(validate_gc_string_byte_len(u32::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn utf16_and_latin1_validation_and_transcode_plan() {
+        let valid_utf16 = [0x41, 0x00, 0x3d, 0xd8, 0x00, 0xde]; // "A\u{10000}"
+        let decoded = decode_and_validate_bytes(FixedEncoding::Utf16, &valid_utf16).unwrap();
+        let (dst_fe, dst_len) = plan_transcode(&decoded, StringEncoding::Utf8).unwrap();
+        assert!(matches!(dst_fe, FixedEncoding::Utf8));
+        assert_eq!(dst_len, 5);
+
+        // Lone surrogate must fail UTF-16 validation.
+        let lone_surrogate = [0x00, 0xd8];
+        assert!(decode_and_validate_bytes(FixedEncoding::Utf16, &lone_surrogate).is_err());
+        // Odd byte count must fail UTF-16 validation.
+        assert!(decode_and_validate_bytes(FixedEncoding::Utf16, &[0x41]).is_err());
+        let (latin1_dst, latin1_len) =
+            plan_transcode(&GcStringBytes::Latin1(b"hi\xff"), StringEncoding::Utf16).unwrap();
+        assert!(matches!(latin1_dst, FixedEncoding::Utf16));
+        assert_eq!(latin1_len, 6);
     }
 }

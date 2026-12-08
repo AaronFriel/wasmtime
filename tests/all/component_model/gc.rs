@@ -1017,3 +1017,167 @@ fn r6_guest_async_gc_adapter_returns_clean_error_no_panic() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn outlined_scalar_list_in_variant_no_panic() -> Result<()> {
+    // Regression test for soak-discovered FACT outlining panic: when deep/wide
+    // variant dispatch exhausts `Compiler::fuel` inside `translate_gc_list`,
+    // `Source::Array` and `Destination::Array` outlining with an unregistered
+    // `scratch_array` (`work_arr_ty`) must resolve the scalar `ValType` directly
+    // instead of indexing `CoreTypes::module_types`.
+    let mut var_cases = String::new();
+    let mut var_subtypes = String::new();
+    let mut branches = String::new();
+    for i in 0..70 {
+        write!(var_cases, "(case \"c{i}\" (list u8)) ").unwrap();
+        write!(
+            var_subtypes,
+            "(type $vc{i} (sub final $v (struct (field i8) (field (ref $u8_arr))))) "
+        )
+        .unwrap();
+        write!(
+            branches,
+            "(if (i32.eq (struct.get_u $v 0 (local.get 0)) (i32.const {i}))\n          (then (return (struct.get $vc{i} 1 (ref.cast (ref $vc{i}) (local.get 0)))))) "
+        )
+        .unwrap();
+    }
+
+    let component = format!(
+        r#"
+(component
+  (component $Callee
+    (type $var' (variant {var_cases}))
+    (export $var "var" (type $var'))
+    (core module $m
+      (type $u8_arr (array i8))
+      (rec
+        (type $v (sub (struct (field i8))))
+        {var_subtypes}
+      )
+      (func (export "f") (param (ref $v)) (result (ref $u8_arr))
+        {branches}
+        (unreachable))
+    )
+    (core instance $i (instantiate $m))
+    (func (export "f") (param "v" $var) (result (list u8))
+      (canon lift (core func $i "f") gc))
+  )
+  (instance $cal (instantiate $Callee))
+  (alias export $cal "f" (func $cf))
+  (core func $lf (canon lower (func $cf) gc))
+  (core module $caller_m
+    (type $u8_arr (array i8))
+    (rec
+      (type $v (sub (struct (field i8))))
+      {var_subtypes}
+    )
+    (import "" "f" (func $f (param (ref $v)) (result (ref $u8_arr))))
+    (func (export "run") (param i32) (result i32)
+      (local $arr (ref $u8_arr))
+      (local.set $arr
+        (call $f
+          (struct.new $vc69
+            (i32.const 69)
+            (array.new_fixed $u8_arr 3 (i32.const 11) (i32.const 22) (local.get 0)))))
+      (i32.add
+        (i32.mul (array.len (local.get $arr)) (i32.const 100))
+        (array.get_u $u8_arr (local.get $arr) (i32.const 2))))
+  )
+  (core instance $ci (instantiate $caller_m (with "" (instance (export "f" (func $lf))))))
+  (func (export "run") (param "x" u8) (result u32)
+    (canon lift (core func $ci "run") gc))
+)
+"#
+    );
+
+    for collector in [
+        wasmtime::Collector::DeferredReferenceCounting,
+        wasmtime::Collector::Copying,
+    ] {
+        let mut cfg = config();
+        cfg.collector(collector);
+        cfg.wasm_gc(true);
+        cfg.wasm_function_references(true);
+        cfg.wasm_component_model_gc(true);
+        cfg.wasm_component_model_gc_zero_copy(false);
+        let engine = Engine::new(&cfg)?;
+        let parsed = Component::new(&engine, &component)?;
+        let linker = Linker::new(&engine);
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &parsed)?;
+        let run = instance.get_typed_func::<(u8,), (u32,)>(&mut store, "run")?;
+        assert_eq!(run.call(&mut store, (42,))?, (342,));
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_utf16_gc_string_transcode_and_non_canonical_trap() -> Result<()> {
+    let component = r#"
+(component
+  (component $Callee
+    (core module $m
+      (type $utf8 (array i8))
+      (func (export "echo-utf8") (param (ref $utf8)) (result (ref $utf8))
+        (local.get 0))
+    )
+    (core instance $i (instantiate $m))
+    (func (export "echo-utf8") (param "s" string) (result string)
+      (canon lift (core func $i "echo-utf8") string-encoding=utf8 gc))
+  )
+  (instance $cal (instantiate $Callee))
+  (alias export $cal "echo-utf8" (func $cf))
+  (core func $lf (canon lower (func $cf) string-encoding=latin1+utf16 gc))
+  (core module $caller_m
+    (type $i8_canon (array i8))
+    (type $i16_canon (array i16))
+    (type $bad_mut (array (mut i8)))
+    (import "" "echo" (func $echo (param (ref array)) (result (ref array))))
+    (func (export "test-surrogate") (result i32)
+      (local $in (ref $i16_canon))
+      (local $out (ref array))
+      ;; "A\u{10000}" -> U+0041, 0xD800, 0xDC00
+      (local.set $in
+        (array.new_fixed $i16_canon 3 (i32.const 0x41) (i32.const 0xd800) (i32.const 0xdc00)))
+      (local.set $out (call $echo (local.get $in)))
+      (if (i32.eqz (ref.test (ref $i16_canon) (local.get $out)))
+        (then (return (i32.const 1))))
+      (if (i32.ne (array.len (local.get $out)) (i32.const 3))
+        (then (return (i32.const 2))))
+      (array.get_u $i16_canon (ref.cast (ref $i16_canon) (local.get $out)) (i32.const 2)))
+    (func (export "test-bad-type") (result i32)
+      (drop (call $echo (array.new_fixed $bad_mut 1 (i32.const 65))))
+      (i32.const 0))
+  )
+  (core instance $ci (instantiate $caller_m (with "" (instance (export "echo" (func $lf))))))
+  (func (export "test-surrogate") (result u32)
+    (canon lift (core func $ci "test-surrogate") gc))
+  (func (export "test-bad-type") (result u32)
+    (canon lift (core func $ci "test-bad-type") gc))
+)
+"#;
+
+    let mut cfg = config();
+    cfg.wasm_gc(true);
+    cfg.wasm_function_references(true);
+    cfg.wasm_component_model_gc(true);
+    let engine = Engine::new(&cfg)?;
+    let parsed = Component::new(&engine, component)?;
+    let linker = Linker::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &parsed)?;
+
+    let ok = instance.get_typed_func::<(), (u32,)>(&mut store, "test-surrogate")?;
+    assert_eq!(ok.call(&mut store, ())?, (0xdc00,));
+
+    let bad = instance.get_typed_func::<(), (u32,)>(&mut store, "test-bad-type")?;
+    let err = bad
+        .call(&mut store, ())
+        .expect_err("non-canonical mutable array must trap for compact-utf16 string");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("string") || msg.contains("singleton-rec-group") || msg.contains("array"),
+        "unexpected error message: {msg}"
+    );
+    Ok(())
+}
