@@ -53,6 +53,7 @@ pub struct FutureAny {
 }
 
 impl FutureAny {
+    #[cfg(feature = "gc")]
     pub(crate) fn lower_to_index<T>(
         &self,
         cx: &mut LowerContext<'_, T>,
@@ -256,6 +257,7 @@ pub struct StreamAny {
 }
 
 impl StreamAny {
+    #[cfg(feature = "gc")]
     pub(crate) fn lower_to_index<T>(
         &self,
         cx: &mut LowerContext<'_, T>,

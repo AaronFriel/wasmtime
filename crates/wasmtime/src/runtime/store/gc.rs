@@ -31,9 +31,11 @@ pub(crate) struct StoreGcData {
     gc_host_alloc_types: StoreGcHostAllocTypes,
     /// Cached canonical `(array i8)` allocator pre-object for component-model
     /// GC string reads/allocations, avoiding per-call signature locks.
+    #[cfg(feature = "component-model")]
     gc_string_i8_pre: Option<crate::ArrayRefPre>,
     /// Cached canonical `(array i16)` allocator pre-object for component-model
     /// GC string reads/allocations.
+    #[cfg(feature = "component-model")]
     gc_string_i16_pre: Option<crate::ArrayRefPre>,
     /// Pending exception, if any. This is also a GC root, because it
     /// needs to be rooted somewhere between the time that a pending
@@ -960,6 +962,7 @@ impl StoreOpaque {
 
     /// Returns the cached canonical immutable singleton `(array i8)` or
     /// `(array i16)` shared type index and GC array layout for this store.
+    #[cfg(feature = "component-model")]
     pub(crate) fn gc_string_array_pre(
         &mut self,
         storage: crate::StorageType,

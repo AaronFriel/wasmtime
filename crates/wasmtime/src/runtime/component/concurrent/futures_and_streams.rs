@@ -4449,8 +4449,6 @@ impl Instance {
                     }
                 }
             }
-            #[cfg(not(feature = "gc"))]
-            _ => unreachable!(),
         }
 
         Ok(())

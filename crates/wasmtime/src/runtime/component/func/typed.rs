@@ -1838,7 +1838,7 @@ fn lower_pointer_pair_to_memory<T>(
 
 // FIXME(#4311): these probably need different constants for memory64
 const UTF16_TAG: usize = 1 << 31;
-const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
+pub(crate) const MAX_STRING_BYTE_LENGTH: usize = (1 << 31) - 1;
 
 // Note that this is similar to `ComponentType for WasmStr` except it can only
 // be used for lowering, not lifting.

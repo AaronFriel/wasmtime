@@ -4477,6 +4477,7 @@ impl Instance {
     }
 
     /// Implements the `gc.waitable-set.wait` intrinsic, returning `(ordinal, handle, result)`.
+    #[cfg(feature = "gc")]
     pub(crate) fn gc_waitable_set_wait(
         self,
         store: &mut StoreOpaque,
@@ -4536,6 +4537,7 @@ impl Instance {
     }
 
     /// Implements the `gc.waitable-set.poll` intrinsic, returning `(ordinal, handle, result)`.
+    #[cfg(feature = "gc")]
     pub(crate) fn gc_waitable_set_poll(
         self,
         store: &mut StoreOpaque,
@@ -5653,9 +5655,17 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         future: u32,
         val: Option<ValRaw>,
     ) -> Result<u32> {
-        instance
-            .gc_guest_future_write(StoreContextMut(self), caller, ty, options, future, val)
-            .map(|r| r.encode())
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_future_write(StoreContextMut(self), caller, ty, options, future, val)
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (instance, caller, ty, options, future, val);
+            bail!("GC canonical ABI future write requires the `gc` crate feature")
+        }
     }
 
     fn gc_future_read(
@@ -5667,16 +5677,24 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         future: u32,
         out_struct: Option<u32>,
     ) -> Result<u32> {
-        instance
-            .gc_guest_future_read(
-                StoreContextMut(self),
-                caller,
-                ty,
-                options,
-                future,
-                out_struct,
-            )
-            .map(|r| r.encode())
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_future_read(
+                    StoreContextMut(self),
+                    caller,
+                    ty,
+                    options,
+                    future,
+                    out_struct,
+                )
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (instance, caller, ty, options, future, out_struct);
+            bail!("GC canonical ABI future read requires the `gc` crate feature")
+        }
     }
 
     fn gc_stream_write(
@@ -5690,18 +5708,28 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         offset: u32,
         count: u32,
     ) -> Result<u32> {
-        instance
-            .gc_guest_stream_write(
-                StoreContextMut(self),
-                caller,
-                ty,
-                options,
-                stream,
-                array_raw,
-                offset,
-                count,
-            )
-            .map(|r| r.encode())
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_stream_write(
+                    StoreContextMut(self),
+                    caller,
+                    ty,
+                    options,
+                    stream,
+                    array_raw,
+                    offset,
+                    count,
+                )
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (
+                instance, caller, ty, options, stream, array_raw, offset, count,
+            );
+            bail!("GC canonical ABI stream write requires the `gc` crate feature")
+        }
     }
 
     fn gc_stream_read(
@@ -5715,18 +5743,28 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         offset: u32,
         count: u32,
     ) -> Result<u32> {
-        instance
-            .gc_guest_stream_read(
-                StoreContextMut(self),
-                caller,
-                ty,
-                options,
-                stream,
-                array_raw,
-                offset,
-                count,
-            )
-            .map(|r| r.encode())
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_stream_read(
+                    StoreContextMut(self),
+                    caller,
+                    ty,
+                    options,
+                    stream,
+                    array_raw,
+                    offset,
+                    count,
+                )
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (
+                instance, caller, ty, options, stream, array_raw, offset, count,
+            );
+            bail!("GC canonical ABI stream read requires the `gc` crate feature")
+        }
     }
 
     fn gc_error_context_debug_message(
@@ -5736,7 +5774,20 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         options: OptionsIndex,
         err_ctx_handle: u32,
     ) -> Result<u32> {
-        instance.gc_error_context_debug_message(StoreContextMut(self), ty, options, err_ctx_handle)
+        #[cfg(feature = "gc")]
+        {
+            instance.gc_error_context_debug_message(
+                StoreContextMut(self),
+                ty,
+                options,
+                err_ctx_handle,
+            )
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (instance, ty, options, err_ctx_handle);
+            bail!("GC canonical ABI error-context requires the `gc` crate feature")
+        }
     }
 
     fn thread_new_indirect(

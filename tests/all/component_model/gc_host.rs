@@ -2539,3 +2539,654 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn host_gc_string_rejects_non_canonical_arrays() -> Result<()> {
+    let engine = gc_engine()?;
+
+    // 1. Negative cases: mutable, non-final, subtype-with-supertype, and
+    //    multi-entry rec-group GC string arrays must all be rejected by
+    //    `gc_lift_string` (whether via TypedFunc<String> or dynamic Val::String).
+    //    Note: subtyping lets the core module satisfy `(array i8)` canonical types
+    //    or use `compact-utf16` `(array null)` while forging a non-canonical subtype!
+    let bad_components = [
+        (
+            "non-final array in latin1+utf16",
+            r#"
+(component
+  (core module $m
+    (type $s (sub (array i8)))
+    (func (export "bad") (result (ref $s))
+      (array.new_fixed $s 2 (i32.const 104) (i32.const 105)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "bad") (result string)
+    (canon lift (core func $i "bad") string-encoding=latin1+utf16 gc))
+)
+"#,
+        ),
+        (
+            "mutable array in latin1+utf16",
+            r#"
+(component
+  (core module $m
+    (type $s (array (mut i8)))
+    (func (export "bad") (result (ref $s))
+      (array.new_fixed $s 2 (i32.const 104) (i32.const 105)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "bad") (result string)
+    (canon lift (core func $i "bad") string-encoding=latin1+utf16 gc))
+)
+"#,
+        ),
+        (
+            "array with supertype in latin1+utf16",
+            r#"
+(component
+  (core module $m
+    (type $base (sub (array i8)))
+    (type $s (sub final $base (array i8)))
+    (func (export "bad") (result (ref $s))
+      (array.new_fixed $s 2 (i32.const 104) (i32.const 105)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "bad") (result string)
+    (canon lift (core func $i "bad") string-encoding=latin1+utf16 gc))
+)
+"#,
+        ),
+        (
+            "non-singleton rec group array in latin1+utf16",
+            r#"
+(component
+  (core module $m
+    (rec
+      (type $s (array i16))
+      (type $other (struct))
+    )
+    (func (export "bad") (result (ref $s))
+      (array.new_fixed $s 2 (i32.const 104) (i32.const 105)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "bad") (result string)
+    (canon lift (core func $i "bad") string-encoding=latin1+utf16 gc))
+)
+"#,
+        ),
+        (
+            "canonical (array i32) rejected under latin1+utf16",
+            r#"
+(component
+  (core module $m
+    (type $s32 (array i32))
+    (func (export "bad") (result (ref $s32))
+      (array.new_fixed $s32 2 (i32.const 104) (i32.const 105)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "bad") (result string)
+    (canon lift (core func $i "bad") string-encoding=latin1+utf16 gc))
+)
+"#,
+        ),
+    ];
+
+    for (label, wat) in bad_components {
+        let component = Component::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let typed = instance.get_typed_func::<(), (String,)>(&mut store, "bad")?;
+        let err = typed
+            .call(&mut store, ())
+            .expect_err(&format!("TypedFunc `{label}` must reject non-canonical GC string"));
+        assert!(
+            format!("{err:#}").contains("GC array")
+                || format!("{err:#}").contains("invalid GC string"),
+            "{label}: unexpected error: {err:#}"
+        );
+
+        let mut store2 = Store::new(&engine, ());
+        let instance2 = Linker::new(&engine).instantiate(&mut store2, &component)?;
+        let dyn_fn = instance2.get_func(&mut store2, "bad").unwrap();
+        let mut results = [Val::Bool(false)];
+        let err = dyn_fn
+            .call(&mut store2, &[], &mut results)
+            .expect_err(&format!("Val `{label}` must reject non-canonical GC string"));
+        assert!(
+            format!("{err:#}").contains("GC array")
+                || format!("{err:#}").contains("invalid GC string"),
+            "{label}: unexpected dynamic error: {err:#}"
+        );
+    }
+
+    // 2. Positive check: canonical final immutable singleton-rec-group `(array i8)` &
+    //    `(array i16)` under `latin1+utf16` succeed cleanly.
+    let good_wat = r#"
+(component
+  (core module $m
+    (type $s8 (array i8))
+    (type $s16 (array i16))
+    (func (export "compact-latin1") (result (ref $s8))
+      (array.new_fixed $s8 3 (i32.const 97) (i32.const 233) (i32.const 98)))
+    (func (export "compact-utf16") (result (ref $s16))
+      (array.new_fixed $s16 2 (i32.const 97) (i32.const 0x2603)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "compact-latin1") (result string)
+    (canon lift (core func $i "compact-latin1") string-encoding=latin1+utf16 gc))
+  (func (export "compact-utf16") (result string)
+    (canon lift (core func $i "compact-utf16") string-encoding=latin1+utf16 gc))
+)
+"#;
+    let good_comp = Component::new(&engine, good_wat)?;
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine).instantiate(&mut store, &good_comp)?;
+    let (s8,) = inst
+        .get_typed_func::<(), (String,)>(&mut store, "compact-latin1")?
+        .call(&mut store, ())?;
+    assert_eq!(s8, "a\u{e9}b");
+    let (s16,) = inst
+        .get_typed_func::<(), (String,)>(&mut store, "compact-utf16")?
+        .call(&mut store, ())?;
+    assert_eq!(s16, "a\u{2603}");
+
+    Ok(())
+}
+
+fn gc_engine_for_collector(collector: wasmtime::Collector) -> Result<Engine> {
+    let mut cfg = config();
+    cfg.collector(collector);
+    #[cfg(gc_zeal)]
+    cfg.gc_zeal_alloc_counter(Some(std::num::NonZeroU32::new(1).unwrap()))?;
+    cfg.wasm_gc(true);
+    cfg.wasm_function_references(true);
+    cfg.wasm_component_model_gc(true);
+    cfg.wasm_component_model_async(true);
+    cfg.wasm_component_model_more_async_builtins(true);
+    cfg.wasm_component_model_async_stackful(true);
+    cfg.wasm_component_model_error_context(true);
+    Engine::new(&cfg)
+}
+
+#[tokio::test]
+async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
+    for collector in [
+        wasmtime::Collector::Copying,
+        wasmtime::Collector::DeferredReferenceCounting,
+    ] {
+        let engine = gc_engine_for_collector(collector)?;
+
+        // 1. Sync + TypedFunc Vec<u8> + Val + Resource<T>/ResourceAny + HandleRef relocation
+        let sync_wat = r#"
+(component
+  (type $packet_def (record (field "id" u32) (field "tag" string) (field "payload" (list u8))))
+  (import "packet" (type $packet (eq $packet_def)))
+  (import "host-res" (type $host_res (sub resource)))
+  (import "roundtrip-packet" (func $host_pkt (param "p" $packet) (result $packet)))
+
+  (type $guest_res (resource (rep i32)))
+  (core func $host_res_drop (canon gc.resource.drop $host_res))
+  (core func $res_new (canon gc.resource.new $guest_res))
+  (core func $res_rep (canon gc.resource.rep $guest_res))
+  (core func $res_drop (canon gc.resource.drop $guest_res))
+  (core func $lower_pkt (canon lower (func $host_pkt) gc))
+
+  (core module $m
+    (type $bytes (array i8))
+    (import "" "roundtrip-packet" (func $hp (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))))
+    (import "" "host-res-drop" (func $dhr (param (ref extern))))
+    (import "" "res-new" (func $rnew (param i32) (result (ref extern))))
+    (import "" "res-rep" (func $rrep (param (ref extern)) (result i32)))
+    (import "" "res-drop" (func $rdrop (param (ref extern))))
+
+    (func (export "echo-pkt") (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))
+      local.get 0
+      local.get 1
+      local.get 2
+      call $hp)
+
+    (func (export "echo-bytes") (param (ref $bytes)) (result (ref $bytes))
+      local.get 0)
+
+    (func (export "make-guest") (param i32) (result (ref extern))
+      local.get 0
+      call $rnew)
+
+    (func (export "read-guest") (param $rep i32) (result i32)
+      local.get $rep)
+
+    (func (export "consume-guest") (param (ref extern)) (result i32)
+      (local $r i32)
+      local.get 0
+      call $rrep
+      local.set $r
+      local.get 0
+      call $rdrop
+      local.get $r)
+
+    (func (export "bounce-host-own") (param (ref extern))
+      local.get 0
+      call $dhr)
+  )
+  (core instance $i
+    (instantiate $m
+      (with "" (instance
+        (export "roundtrip-packet" (func $lower_pkt))
+        (export "host-res-drop" (func $host_res_drop))
+        (export "res-new" (func $res_new))
+        (export "res-rep" (func $res_rep))
+        (export "res-drop" (func $res_drop))))))
+
+  (export $guest_res_exp "guest-res" (type $guest_res))
+  (func (export "echo-pkt") (param "p" $packet) (result $packet)
+    (canon lift (core func $i "echo-pkt") gc))
+  (func (export "echo-bytes") (param "b" (list u8)) (result (list u8))
+    (canon lift (core func $i "echo-bytes") gc))
+  (func (export "make-guest") (param "x" u32) (result (own $guest_res_exp))
+    (canon lift (core func $i "make-guest") gc))
+  (func (export "read-guest") (param "r" (borrow $guest_res_exp)) (result u32)
+    (canon lift (core func $i "read-guest") gc))
+  (func (export "consume-guest") (param "r" (own $guest_res_exp)) (result u32)
+    (canon lift (core func $i "consume-guest") gc))
+  (func (export "bounce-host-own") (param "r" (own $host_res))
+    (canon lift (core func $i "bounce-host-own") gc))
+)
+"#;
+        struct CopyHostRes;
+        let sync_comp = Component::new(&engine, sync_wat)?;
+        let mut sync_linker = Linker::<Vec<u32>>::new(&engine);
+        sync_linker
+            .root()
+            .resource("host-res", ResourceType::host::<CopyHostRes>(), |mut store, rep| {
+                store.data_mut().push(rep);
+                Ok(())
+            })?;
+        sync_linker.root().func_wrap(
+            "roundtrip-packet",
+            |mut caller, (mut pkt,): (Packet,)| -> Result<(Packet,)> {
+                caller.as_context_mut().gc(None)?;
+                caller.as_context_mut().gc(None)?;
+                pkt.id = pkt.id.wrapping_add(1);
+                pkt.tag.push_str("+copy");
+                pkt.payload.push(0xFE);
+                Ok((pkt,))
+            },
+        )?;
+
+        let mut store = Store::new(&engine, Vec::new());
+        let inst = sync_linker.instantiate_async(&mut store, &sync_comp).await?;
+        let echo_pkt = inst.get_typed_func::<(Packet,), (Packet,)>(&mut store, "echo-pkt")?;
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i & 0xff) as u8).collect();
+        let (out_pkt,) = echo_pkt
+            .call_async(
+                &mut store,
+                (Packet {
+                    id: 7,
+                    tag: "stress".to_string(),
+                    payload: payload.clone(),
+                },),
+            )
+            .await?;
+        assert_eq!(out_pkt.id, 8);
+        assert_eq!(out_pkt.tag, "stress+copy");
+        assert_eq!(&out_pkt.payload[..4096], &payload[..]);
+        assert_eq!(out_pkt.payload[4096], 0xFE);
+
+        // Dynamic Val call + TypedFunc Vec<u8> with forced GC between calls
+        let echo_dyn = inst.get_func(&mut store, "echo-bytes").unwrap();
+        let mut dyn_out = [Val::Bool(false)];
+        echo_dyn
+            .call_async(
+                &mut store,
+                &[Val::List(vec![Val::U8(1), Val::U8(2), Val::U8(3)])],
+                &mut dyn_out,
+            )
+            .await?;
+        store.gc(None)?;
+        assert_eq!(
+            dyn_out[0],
+            Val::List(vec![Val::U8(1), Val::U8(2), Val::U8(3)])
+        );
+
+        let echo_bytes = inst.get_typed_func::<(&[u8],), (Vec<u8>,)>(&mut store, "echo-bytes")?;
+        let (b_out,) = echo_bytes.call_async(&mut store, (&payload[..],)).await?;
+        assert_eq!(b_out, payload);
+
+        // ResourceAny + HandleRef surviving multiple Copying GC relocations
+        let make_guest = inst.get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "make-guest")?;
+        let read_guest = inst.get_typed_func::<(ResourceAny,), (u32,)>(&mut store, "read-guest")?;
+        let consume_guest =
+            inst.get_typed_func::<(ResourceAny,), (u32,)>(&mut store, "consume-guest")?;
+        let (g,) = make_guest.call_async(&mut store, (999,)).await?;
+        store.gc(None)?;
+        store.gc(None)?;
+        assert_eq!(read_guest.call_async(&mut store, (g,)).await?, (999,));
+        store.gc(None)?;
+        assert_eq!(consume_guest.call_async(&mut store, (g,)).await?, (999,));
+
+        let bounce_host = inst
+            .get_typed_func::<(Resource<CopyHostRes>,), ()>(&mut store, "bounce-host-own")?;
+        bounce_host
+            .call_async(&mut store, (Resource::<CopyHostRes>::new_own(321),))
+            .await?;
+        store.gc(None)?;
+        assert_eq!(*store.data(), vec![321]);
+
+        // 2. Async + Stream + Future + fiber stack roots under Copying GC + forced GC mid-await
+        struct CopyStreamConsumer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl wasmtime::component::StreamConsumer<()> for CopyStreamConsumer {
+            type Item = u8;
+            fn poll_consume(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, ()>,
+                mut source: wasmtime::component::Source<'_, Self::Item>,
+                _finish: bool,
+            ) -> std::task::Poll<Result<wasmtime::component::StreamResult>> {
+                store.as_context_mut().gc(None)?;
+                let mut buf = Vec::with_capacity(source.remaining(store.as_context_mut())?);
+                source.read(store.as_context_mut(), &mut buf)?;
+                store.as_context_mut().gc(None)?;
+                self.0.lock().unwrap().extend(buf);
+                std::task::Poll::Ready(Ok(wasmtime::component::StreamResult::Completed))
+            }
+        }
+
+        struct CopyFutureConsumer(std::sync::Arc<std::sync::Mutex<Option<Packet>>>);
+        impl wasmtime::component::FutureConsumer<()> for CopyFutureConsumer {
+            type Item = Packet;
+            fn poll_consume(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, ()>,
+                mut source: wasmtime::component::Source<'_, Self::Item>,
+                _finish: bool,
+            ) -> std::task::Poll<Result<()>> {
+                store.as_context_mut().gc(None)?;
+                let mut item = None;
+                source.read(store.as_context_mut(), &mut item)?;
+                store.as_context_mut().gc(None)?;
+                *self.0.lock().unwrap() = item;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let async_wat = r#"
+(component
+  (type $packet_def (record (field "id" u32) (field "tag" string) (field "payload" (list u8))))
+  (import "packet" (type $packet (eq $packet_def)))
+  (import "async-step" (func $step async (param "p" $packet) (result $packet)))
+
+  (type $s_u8 (stream u8))
+  (type $f_pkt (future $packet))
+  (import "consume-stream" (func $cstream async (param "s" $s_u8)))
+  (import "consume-future" (func $cfuture async (param "f" $f_pkt)))
+
+  (core func $s_new (canon gc.stream.new $s_u8))
+  (core func $s_write (canon stream.write $s_u8 async gc))
+  (core func $s_drop_w (canon gc.stream.drop-writable $s_u8))
+  (core func $f_new (canon gc.future.new $f_pkt))
+  (core func $f_write (canon future.write $f_pkt async gc))
+  (core func $f_drop_w (canon gc.future.drop-writable $f_pkt))
+  (core func $ws_new (canon gc.waitable-set.new))
+  (core func $ws_wait (canon gc.waitable-set.wait))
+  (core func $ws_drop (canon gc.waitable-set.drop))
+  (core func $w_join (canon gc.waitable.join))
+  (core func $subtask_drop (canon gc.subtask.drop))
+  (core func $lower_step (canon lower (func $step) gc))
+  (core func $lower_cstream (canon lower (func $cstream) async gc))
+  (core func $lower_cfuture (canon lower (func $cfuture) async gc))
+
+  (core module $m
+    (type $bytes (array i8))
+    (type $pkt_box (struct (field i32) (field (ref $bytes)) (field (ref $bytes))))
+    (import "" "async-step" (func $astep (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))))
+    (import "" "consume-stream" (func $lcstream (param (ref extern)) (result i32 (ref null extern))))
+    (import "" "consume-future" (func $lcfuture (param (ref extern)) (result i32 (ref null extern))))
+    (import "" "task-return" (func $tret (param i32 (ref $bytes) (ref $bytes))))
+    (import "" "task-return-empty" (func $tret_empty))
+    (import "" "s-new" (func $snew (result (ref extern) (ref extern))))
+    (import "" "s-write" (func $swrite (param (ref extern) (ref $bytes) i32 i32) (result i32)))
+    (import "" "s-drop-w" (func $sdropw (param (ref extern))))
+    (import "" "f-new" (func $fnew (result (ref extern) (ref extern))))
+    (import "" "f-write" (func $fwrite (param (ref extern) (ref $pkt_box)) (result i32)))
+    (import "" "f-drop-w" (func $fdropw (param (ref extern))))
+    (import "" "ws-new" (func $ws_new (result (ref extern))))
+    (import "" "ws-wait" (func $ws_wait (param (ref extern)) (result i32 i32 (ref null extern))))
+    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
+    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
+    (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
+
+    (func (export "run-async") (param i32 (ref $bytes) (ref $bytes))
+      (local $live_payload (ref $bytes))
+      local.get 2
+      local.set $live_payload
+      local.get 0
+      local.get 1
+      local.get 2
+      call $astep
+      drop
+      drop
+      drop
+      local.get 0
+      local.get 1
+      local.get $live_payload
+      call $tret)
+
+    (func (export "send-stream") (param $data (ref $bytes))
+      (local $sr (ref extern))
+      (local $sw (ref extern))
+      (local $ws (ref extern))
+      (local $sub (ref extern))
+      (local $status i32)
+      (local $sub_opt (ref null extern))
+      (local $rc i32)
+      (local $ev_code i32)
+      (local $ev_p1 i32)
+      (local $ev_w (ref null extern))
+      (local $done i32)
+      (call $snew)
+      (local.set $sw)
+      (local.set $sr)
+      (local.set $ws (call $ws_new))
+      (local.get $sr)
+      (call $lcstream)
+      (local.set $sub_opt)
+      (local.set $status)
+      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $rc (call $swrite (local.get $sw) (local.get $data) (i32.const 0) (array.len (local.get $data))))
+      (if (i32.eq (local.get $rc) (i32.const -1))
+        (then
+          (call $w_join (local.get $sw) (local.get $ws))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (loop $lp
+            (call $ws_wait (local.get $ws))
+            (local.set $ev_w)
+            (local.set $ev_p1)
+            (local.set $ev_code)
+            (if (i32.eq (local.get $ev_code) (i32.const 3))
+              (then
+                (call $w_join (local.get $sw) (ref.null extern))
+                (call $sdropw (local.get $sw))
+                (local.set $done (i32.or (local.get $done) (i32.const 1)))))
+            (if (i32.eq (local.get $ev_code) (i32.const 1))
+              (then
+                (call $w_join (local.get $sub) (ref.null extern))
+                (call $subtask_drop (local.get $sub))
+                (local.set $done (i32.or (local.get $done) (i32.const 2)))))
+            (if (i32.ne (local.get $done) (i32.const 3))
+              (then (br $lp)))))
+        (else
+          (call $sdropw (local.get $sw))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (drop (call $ws_wait (local.get $ws)))
+          (drop)
+          (drop)
+          (call $w_join (local.get $sub) (ref.null extern))
+          (call $subtask_drop (local.get $sub))))
+      (call $ws_drop (local.get $ws))
+      (call $tret_empty))
+
+    (func (export "send-future") (param i32 (ref $bytes) (ref $bytes))
+      (local $fr (ref extern))
+      (local $fw (ref extern))
+      (local $ws (ref extern))
+      (local $sub (ref extern))
+      (local $status i32)
+      (local $sub_opt (ref null extern))
+      (local $rc i32)
+      (local $ev_code i32)
+      (local $ev_p1 i32)
+      (local $ev_w (ref null extern))
+      (local $done i32)
+      (call $fnew)
+      (local.set $fw)
+      (local.set $fr)
+      (local.set $ws (call $ws_new))
+      (local.get $fr)
+      (call $lcfuture)
+      (local.set $sub_opt)
+      (local.set $status)
+      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $rc (call $fwrite (local.get $fw) (struct.new $pkt_box (local.get 0) (local.get 1) (local.get 2))))
+      (if (i32.eq (local.get $rc) (i32.const -1))
+        (then
+          (call $w_join (local.get $fw) (local.get $ws))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (loop $lp
+            (call $ws_wait (local.get $ws))
+            (local.set $ev_w)
+            (local.set $ev_p1)
+            (local.set $ev_code)
+            (if (i32.eq (local.get $ev_code) (i32.const 5))
+              (then
+                (call $w_join (local.get $fw) (ref.null extern))
+                (call $fdropw (local.get $fw))
+                (local.set $done (i32.or (local.get $done) (i32.const 1)))))
+            (if (i32.eq (local.get $ev_code) (i32.const 1))
+              (then
+                (call $w_join (local.get $sub) (ref.null extern))
+                (call $subtask_drop (local.get $sub))
+                (local.set $done (i32.or (local.get $done) (i32.const 2)))))
+            (if (i32.ne (local.get $done) (i32.const 3))
+              (then (br $lp)))))
+        (else
+          (call $fdropw (local.get $fw))
+          (call $w_join (local.get $sub) (local.get $ws))
+          (drop (call $ws_wait (local.get $ws)))
+          (drop)
+          (drop)
+          (call $w_join (local.get $sub) (ref.null extern))
+          (call $subtask_drop (local.get $sub))))
+      (call $ws_drop (local.get $ws))
+      (call $tret_empty))
+  )
+  (core func $task_return (canon task.return (result $packet) gc))
+  (core func $task_return_empty (canon task.return gc))
+  (core instance $i
+    (instantiate $m
+      (with "" (instance
+        (export "async-step" (func $lower_step))
+        (export "consume-stream" (func $lower_cstream))
+        (export "consume-future" (func $lower_cfuture))
+        (export "task-return" (func $task_return))
+        (export "task-return-empty" (func $task_return_empty))
+        (export "s-new" (func $s_new))
+        (export "s-write" (func $s_write))
+        (export "s-drop-w" (func $s_drop_w))
+        (export "f-new" (func $f_new))
+        (export "f-write" (func $f_write))
+        (export "f-drop-w" (func $f_drop_w))
+        (export "ws-new" (func $ws_new))
+        (export "ws-wait" (func $ws_wait))
+        (export "ws-drop" (func $ws_drop))
+        (export "w-join" (func $w_join))
+        (export "subtask-drop" (func $subtask_drop))))))
+
+  (func (export "run-async") async (param "p" $packet) (result $packet)
+    (canon lift (core func $i "run-async") async gc))
+  (func (export "send-stream") async (param "b" (list u8))
+    (canon lift (core func $i "send-stream") async gc))
+  (func (export "send-future") async (param "p" $packet)
+    (canon lift (core func $i "send-future") async gc))
+)
+"#;
+        let async_comp = Component::new(&engine, async_wat)?;
+        let mut alinker = Linker::new(&engine);
+        let got_stream = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got_future = std::sync::Arc::new(std::sync::Mutex::new(None));
+        alinker.root().func_wrap_concurrent(
+            "async-step",
+            |accessor, (mut pkt,): (Packet,)| {
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    accessor.with(|mut s| s.as_context_mut().gc(None))?;
+                    tokio::task::yield_now().await;
+                    accessor.with(|mut s| s.as_context_mut().gc(None))?;
+                    pkt.id += 1;
+                    Ok((pkt,))
+                })
+            },
+        )?;
+        let got_stream_c = got_stream.clone();
+        alinker.root().func_wrap_concurrent(
+            "consume-stream",
+            move |accessor, (sr,): (wasmtime::component::StreamReader<u8>,)| {
+                let got_stream_c = got_stream_c.clone();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    accessor.with(|mut s| s.as_context_mut().gc(None))?;
+                    accessor.with(|mut s| sr.pipe(&mut s, CopyStreamConsumer(got_stream_c)))?;
+                    tokio::task::yield_now().await;
+                    Ok(())
+                })
+            },
+        )?;
+        let got_future_c = got_future.clone();
+        alinker.root().func_wrap_concurrent(
+            "consume-future",
+            move |accessor, (fr,): (wasmtime::component::FutureReader<Packet>,)| {
+                let got_future_c = got_future_c.clone();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    accessor.with(|mut s| s.as_context_mut().gc(None))?;
+                    accessor.with(|mut s| fr.pipe(&mut s, CopyFutureConsumer(got_future_c)))?;
+                    tokio::task::yield_now().await;
+                    Ok(())
+                })
+            },
+        )?;
+
+        let mut astore = Store::new(&engine, ());
+        let ainst = alinker.instantiate_async(&mut astore, &async_comp).await?;
+        let run_async = ainst.get_typed_func::<(Packet,), (Packet,)>(&mut astore, "run-async")?;
+        let send_stream = ainst.get_typed_func::<(Vec<u8>,), ()>(&mut astore, "send-stream")?;
+        let send_future = ainst.get_typed_func::<(Packet,), ()>(&mut astore, "send-future")?;
+
+        let stream_bytes: Vec<u8> = (0..5000u32).map(|i| (i & 0xff) as u8).collect();
+        let fut_in = Packet {
+            id: 77,
+            tag: "fut".to_string(),
+            payload: vec![5, 6, 7],
+        };
+        let (pkt_out,) = run_async
+            .call_async(
+                &mut astore,
+                (Packet {
+                    id: 10,
+                    tag: "fiber".to_string(),
+                    payload: vec![11, 22, 33, 44],
+                },),
+            )
+            .await?;
+        send_stream
+            .call_async(&mut astore, (stream_bytes.clone(),))
+            .await?;
+        send_future.call_async(&mut astore, (fut_in.clone(),)).await?;
+
+        assert_eq!(pkt_out.payload, vec![11, 22, 33, 44]);
+        assert_eq!(*got_stream.lock().unwrap(), stream_bytes);
+        assert_eq!(*got_future.lock().unwrap(), Some(fut_in));
+    }
+    Ok(())
+}

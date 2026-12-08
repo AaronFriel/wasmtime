@@ -970,7 +970,9 @@ pub(crate) fn gc_lift_i8_array_bytes<'a>(
 }
 
 /// Lifts a `String` from a GC `(array i8)` or `(array i16)` according to
-/// `cx.options().string_encoding`.
+/// `cx.options().string_encoding`, enforcing `#773` canonical string array
+/// rules (`final`, no supertype, unshared, immutable, singleton rec group) and
+/// `MAX_STRING_BYTE_LENGTH` on both source bytes and transcoded UTF-8 output.
 #[cfg(feature = "gc")]
 pub(crate) fn gc_lift_string(cx: &mut LiftContext<'_>, gc_ref: &VMGcRef) -> Result<String> {
     let gc_store = cx.gc_store()?;
@@ -987,38 +989,74 @@ pub(crate) fn gc_lift_string(cx: &mut LiftContext<'_>, gc_ref: &VMGcRef) -> Resu
         .ok_or_else(|| format_err!("missing concrete array type"))?;
     let array_ty = ArrayType::from_shared_type_index(cx.engine(), ty_idx)
         .ok_or_else(|| format_err!("invalid array type index"))?;
-    let elem_ty = array_ty.registered_type().unwrap_array().0.element_type;
-    let layout = array_ty
-        .registered_type()
+    let reg_ty = array_ty.registered_type();
+    let arr = reg_ty.unwrap_array();
+    if !reg_ty.is_final
+        || reg_ty.supertype.is_some()
+        || reg_ty.composite_type.shared
+        || arr.0.mutable
+        || reg_ty.rec_group_shared_indices().len() != 1
+    {
+        bail!("expected final immutable singleton-rec-group GC array for string");
+    }
+    let elem_ty = arr.0.element_type;
+    let layout = reg_ty
         .layout()
         .ok_or_else(|| format_err!("missing array layout"))?
         .unwrap_array();
+    let max_len = super::typed::MAX_STRING_BYTE_LENGTH;
     match (cx.options().string_encoding, elem_ty) {
         (StringEncoding::Utf8, WasmStorageType::I8) => {
-            cx.consume_fuel(usize::try_from(len)?)?;
+            let len_usize = usize::try_from(len)?;
+            ensure!(
+                len_usize <= max_len,
+                "string byte length exceeds maximum ({len_usize} > {max_len})"
+            );
+            cx.consume_fuel(len_usize)?;
             let bytes = gc_store
                 .gc_object_data(gc_ref)?
                 .slice(layout.base_size, len)?;
             Ok(core::str::from_utf8(bytes)?.to_owned())
         }
         (StringEncoding::CompactUtf16, WasmStorageType::I8) => {
-            cx.consume_fuel(usize::try_from(len)?)?;
+            let len_usize = usize::try_from(len)?;
+            ensure!(
+                len_usize <= max_len,
+                "string byte length exceeds maximum ({len_usize} > {max_len})"
+            );
+            cx.consume_fuel(len_usize)?;
             let bytes = gc_store
                 .gc_object_data(gc_ref)?
                 .slice(layout.base_size, len)?;
-            Ok(encoding_rs::mem::decode_latin1(bytes).into_owned())
+            let decoded = encoding_rs::mem::decode_latin1(bytes).into_owned();
+            ensure!(
+                decoded.len() <= max_len,
+                "string byte length exceeds maximum ({} > {max_len})",
+                decoded.len()
+            );
+            Ok(decoded)
         }
         (StringEncoding::Utf16 | StringEncoding::CompactUtf16, WasmStorageType::I16) => {
             let byte_len = len.checked_mul(2).context("UTF-16 string length overflow")?;
-            cx.consume_fuel(usize::try_from(byte_len)?)?;
+            let byte_len_usize = usize::try_from(byte_len)?;
+            ensure!(
+                byte_len_usize <= max_len,
+                "string byte length exceeds maximum ({byte_len_usize} > {max_len})"
+            );
+            cx.consume_fuel(byte_len_usize)?;
             let bytes = gc_store
                 .gc_object_data(gc_ref)?
                 .slice(layout.base_size, byte_len)?;
             let (chunks, rest) = bytes.as_chunks::<2>();
             debug_assert!(rest.is_empty());
-            core::char::decode_utf16(chunks.iter().map(|c| u16::from_le_bytes(*c)))
-                .collect::<Result<String, _>>()
-                .map_err(Into::into)
+            let decoded = core::char::decode_utf16(chunks.iter().map(|c| u16::from_le_bytes(*c)))
+                .collect::<Result<String, _>>()?;
+            ensure!(
+                decoded.len() <= max_len,
+                "string byte length exceeds maximum ({} > {max_len})",
+                decoded.len()
+            );
+            Ok(decoded)
         }
         (encoding, elem) => bail!("invalid GC string array element `{elem}` for {encoding:?}"),
     }
@@ -1047,6 +1085,12 @@ pub(crate) fn gc_lower_string<T: 'static>(
     target_heap: &WasmHeapType,
     s: &str,
 ) -> Result<Rooted<AnyRef>> {
+    let max_len = super::typed::MAX_STRING_BYTE_LENGTH;
+    ensure!(
+        s.len() <= max_len,
+        "string byte length exceeds maximum ({} > {max_len})",
+        s.len()
+    );
     match encoding {
         StringEncoding::Utf8 => gc_lower_u8_slice(scope, engine, target_heap, s.as_bytes()),
         StringEncoding::Utf16 => {
@@ -1064,6 +1108,11 @@ pub(crate) fn gc_lower_string<T: 'static>(
                     other => bail!("expected array heap type for string, got {other}"),
                 };
                 let latin1: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                ensure!(
+                    latin1.len() <= max_len,
+                    "string byte length exceeds maximum ({} > {max_len})",
+                    latin1.len()
+                );
                 let pre = ArrayRefPre::_new(scope.as_context_mut().0, array_ty);
                 Ok(ArrayRef::new_from_i8_slice(&mut *scope, &pre, &latin1)?.to_anyref())
             } else {
@@ -1097,11 +1146,20 @@ fn gc_alloc_utf16_array<T: 'static>(
     array_ty: ArrayType,
     s: &str,
 ) -> Result<Rooted<AnyRef>> {
-    let pre = ArrayRefPre::_new(scope.as_context_mut().0, array_ty);
+    let max_len = super::typed::MAX_STRING_BYTE_LENGTH;
     let elems: Vec<crate::Val> = s
         .encode_utf16()
         .map(|u| crate::Val::I32(i32::from(u)))
         .collect();
+    let byte_len = elems
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| format_err!("UTF-16 string byte length overflow"))?;
+    ensure!(
+        byte_len <= max_len,
+        "string byte length exceeds maximum ({byte_len} > {max_len})"
+    );
+    let pre = ArrayRefPre::_new(scope.as_context_mut().0, array_ty);
     Ok(ArrayRef::new_fixed(&mut *scope, &pre, &elems)?.to_anyref())
 }
 
