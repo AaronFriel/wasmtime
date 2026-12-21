@@ -429,22 +429,30 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
 
     match guest_buf {
         GuestTransmitBuffer::Linear { address } => {
-            let address = address + (T::SIZE32 * guest_offset);
             let lower = &mut if T::MAY_REQUIRE_REALLOC {
                 LowerContext::new(store.as_context_mut(), options, instance)
             } else {
                 LowerContext::new_without_realloc(store.as_context_mut(), options, instance)
             };
+            let payload = ty.payload(lower.types).copied();
+            // A `ValPayload` element takes its size and alignment from the payload type, not from the Rust type.
+            let (size32, align32) = match payload {
+                Some(p) if TypeId::of::<T>() == TypeId::of::<crate::component::ValPayload>() => {
+                    crate::component::ValPayload::abi(lower.types, &p)
+                }
+                _ => (T::SIZE32, T::ALIGN32),
+            };
+            let address = address + (size32 * guest_offset);
 
             // Note that validation only happens with operations that have a payload.
-            if let Some(ty) = ty.payload(lower.types).copied() {
-                if address % usize::try_from(T::ALIGN32)? != 0 {
+            if let Some(ty) = payload {
+                if address % usize::try_from(align32)? != 0 {
                     bail!("read pointer not aligned");
                 }
                 lower
                     .as_slice()
                     .get(address..)
-                    .and_then(|b| b.get(..T::SIZE32 * count))
+                    .and_then(|b| b.get(..size32 * count))
                     .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
 
                 T::linear_store_list_to_memory(lower, ty, address, &buffer.remaining()[..count])?;
@@ -553,15 +561,31 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
         };
         match guest_buf {
             GuestTransmitBuffer::Linear { address } => {
-                let address = address + (T::SIZE32 * guest_offset);
-                if address % usize::try_from(T::ALIGN32)? != 0 {
+                let dynamic = TypeId::of::<T>() == TypeId::of::<crate::component::ValPayload>();
+                // A `ValPayload` element takes its size and alignment from the payload type, not from the Rust type.
+                let (size32, align32) = if dynamic {
+                    crate::component::ValPayload::abi(lift.types, &ty)
+                } else {
+                    (T::SIZE32, T::ALIGN32)
+                };
+                let address = address + (size32 * guest_offset);
+                if address % usize::try_from(align32)? != 0 {
                     bail!("write pointer not aligned");
                 }
                 lift.memory()
                     .get(address..)
-                    .and_then(|b| b.get(..T::SIZE32 * count))
+                    .and_then(|b| b.get(..size32 * count))
                     .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
 
+                if dynamic {
+                    for i in 0..count {
+                        let start = address + size32 * i;
+                        let bytes = lift.memory()[start..][..size32].to_vec();
+                        let item = T::linear_lift_from_memory(lift, ty, &bytes)?;
+                        Extender(buffer).extend(iter::once(item));
+                    }
+                    return Ok(());
+                }
                 let list = &WasmList::new(address, count, lift, ty)?;
                 T::linear_lift_into_from_memory(lift, list, &mut Extender(buffer))?
             }

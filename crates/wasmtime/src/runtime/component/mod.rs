@@ -110,6 +110,7 @@ mod has_data;
 mod instance;
 mod linker;
 mod matching;
+mod payload;
 mod resource_table;
 mod resources;
 mod storage;
@@ -139,6 +140,7 @@ pub use self::resource_table::{
 };
 pub use self::resources::{Resource, ResourceAny, ResourceDynamic};
 pub use self::types::{ResourceType, Type};
+pub use self::payload::ValPayload;
 pub use self::values::Val;
 
 pub(crate) use self::instance::RuntimeImport;
