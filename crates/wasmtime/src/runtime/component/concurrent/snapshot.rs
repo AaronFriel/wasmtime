@@ -59,6 +59,19 @@ pub struct Snapshot {
     groups: u32,
 }
 
+impl Snapshot {
+    /// The embedder's names of the tasks in it, and whether each has given its
+    /// result already.
+    pub fn tasks(&self) -> impl Iterator<Item = (u64, bool)> {
+        self.tasks.iter().map(|t| (t.tag, t.returned))
+    }
+
+    /// The embedder's names of the host calls which are open in it.
+    pub fn host_calls(&self) -> impl Iterator<Item = u64> {
+        self.calls.iter().map(|c| c.tag)
+    }
+}
+
 /// A memory: its size in its own pages, and its non-zero 4 KiB pages.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SnapshotMemory {
