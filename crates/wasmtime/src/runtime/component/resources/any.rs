@@ -199,6 +199,20 @@ impl ResourceAny {
         }
     }
 
+    /// The representation of a resource the guest defines, which this handle
+    /// stands for. With [`Instance::resource_from_rep`] an embedder which
+    /// restores a snapshot gets a handle to the same resource again.
+    ///
+    /// [`Instance::resource_from_rep`]: crate::component::Instance::resource_from_rep
+    pub fn rep(&self, mut store: impl AsContextMut) -> Result<u32> {
+        match self.idx {
+            ResourceAnyIndex::Borrow(rep) => Ok(rep),
+            ResourceAnyIndex::Table(idx) => {
+                HostResourceTables::new_host(store.as_context_mut().0)?.host_resource_rep(idx)
+            }
+        }
+    }
+
     /// Returns the corresponding type associated with this resource, either a
     /// host-defined type or a guest-defined type.
     ///

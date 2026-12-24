@@ -1,11 +1,12 @@
 use crate::component::func::HostFunc;
 use crate::component::matching::InstanceType;
+use crate::component::resources::HostResourceTables;
 use crate::component::store::{ComponentInstanceId, StoreComponentInstanceId};
 use crate::component::{
     Component, ComponentExportIndex, ComponentNamedList, Func, Lift, Lower, ResourceType,
     TypedFunc, types::ComponentItem,
 };
-use crate::component::{ExportLookup, RuntimeInstance};
+use crate::component::{ExportLookup, ResourceAny, RuntimeInstance};
 use crate::instance::OwnedImports;
 use crate::linker::DefinitionType;
 use crate::prelude::*;
@@ -270,6 +271,40 @@ impl Instance {
             | Export::ModuleImport { .. }
             | Export::Instance { .. } => None,
         }
+    }
+
+    /// An `own` handle for the resource of type `ty`, which this instance
+    /// defines, whose representation is `rep`. `ty` is as
+    /// [`Instance::get_resource`] gives it.
+    ///
+    /// The guest's representation is not checked: this is for giving a
+    /// restored snapshot's resources to their holders again, and a wrong one
+    /// only confuses that guest.
+    pub fn resource_from_rep(
+        self,
+        mut store: impl AsContextMut,
+        ty: ResourceType,
+        rep: u32,
+    ) -> Result<ResourceAny> {
+        let store = store.as_context_mut().0;
+        let instance = self.id().get(store);
+        let types = instance.component().types().clone();
+        let env = instance.component().env_component();
+        let table = (0..types.num_resource_tables())
+            .map(|i| TypeResourceTableIndex::from_u32(i as u32))
+            .find(|i| match &types[*i] {
+                TypeResourceTable::Concrete { ty: index, .. } => {
+                    env.defined_resource_index(*index).is_some()
+                        && InstanceType::new(instance).resource_type(*i) == ty
+                }
+                TypeResourceTable::Abstract(_) => false,
+            })
+            .ok_or_else(|| format_err!("this instance does not define that resource"))?;
+        let (dtor, defined) = instance.dtor_and_instance(table);
+        let (tables, data) = store.component_resource_tables_and_host_resource_data(Some(self))?;
+        let idx = HostResourceTables::from_parts(tables, data)
+            .host_resource_lower_own(rep, dtor, defined)?;
+        Ok(ResourceAny::new(idx, ty, true))
     }
 
     /// A methods similar to [`Component::get_export`] except for this
