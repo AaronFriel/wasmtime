@@ -327,17 +327,6 @@ impl Val {
                     WasmValType::I32 => {
                         Val::Future(FutureAny::linear_lift_from_flat(cx, ty, raw)?)
                     }
-                    #[cfg(feature = "component-model-async")]
-                    WasmValType::Ref(_) => Val::Future(FutureAny::gc_lift_storage(
-                        cx,
-                        ty,
-                        GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
-                    )?),
-                    #[cfg(not(feature = "component-model-async"))]
-                    WasmValType::Ref(_) => {
-                        let _ = raw;
-                        bail!("support for component-model-async disabled at compile time")
-                    }
                     other => bail!("unexpected core type `{other}` for future"),
                 }
             }
@@ -347,17 +336,6 @@ impl Val {
                 match core_ty {
                     WasmValType::I32 => {
                         Val::Stream(StreamAny::linear_lift_from_flat(cx, ty, raw)?)
-                    }
-                    #[cfg(feature = "component-model-async")]
-                    WasmValType::Ref(_) => Val::Stream(StreamAny::gc_lift_storage(
-                        cx,
-                        ty,
-                        GcLiftStorage::from_flat_raw(&core_ty, *raw)?,
-                    )?),
-                    #[cfg(not(feature = "component-model-async"))]
-                    WasmValType::Ref(_) => {
-                        let _ = raw;
-                        bail!("support for component-model-async disabled at compile time")
                     }
                     other => bail!("unexpected core type `{other}` for stream"),
                 }
@@ -442,7 +420,11 @@ impl Val {
             }
         };
         Ok(match ty {
-            InterfaceType::Bool => Val::Bool(as_u32(val)? != 0),
+            InterfaceType::Bool => match as_u32(val)? {
+                0 => Val::Bool(false),
+                1 => Val::Bool(true),
+                value => bail!("invalid GC bool value {value}"),
+            },
             InterfaceType::U8 => Val::U8(u8::try_from(as_u32(val)?)?),
             InterfaceType::S8 => Val::S8(as_u32(val)? as i8),
             InterfaceType::U16 => Val::U16(u16::try_from(as_u32(val)?)?),
@@ -482,6 +464,8 @@ impl Val {
                     fty.names.len() <= 32,
                     "GC ABI does not support flags with >32 labels"
                 );
+                ensure!(fty.names.len() == 32 || bits < (1u32 << fty.names.len()),
+                    "invalid GC flags value {bits}");
                 let mut flags = Vec::new();
                 push_flags(cx, fty, &mut flags, 0, bits)?;
                 Val::Flags(flags)
@@ -1183,22 +1167,6 @@ impl Val {
                     f.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
                     LoweredGcVal::Raw(unsafe { slot.assume_init() })
                 }
-                #[cfg(feature = "component-model-async")]
-                WasmStorageType::Val(WasmValType::Ref(_)) => {
-                    let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
-                    let mut lower = LowerContext::new_without_realloc(
-                        gcx.scope.as_context_mut(),
-                        gcx.options,
-                        gcx.instance,
-                    );
-                    let idx = f.lower_to_index(&mut lower, ty)?;
-                    gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
-                }
-                #[cfg(not(feature = "component-model-async"))]
-                WasmStorageType::Val(WasmValType::Ref(_)) => {
-                    let _ = f;
-                    bail!("support for component-model-async disabled at compile time")
-                }
                 other => bail!("unexpected target `{other}` for future"),
             },
             (InterfaceType::Stream(_), Val::Stream(s)) => match target {
@@ -1208,22 +1176,6 @@ impl Val {
                     let mut slot = MaybeUninit::uninit();
                     s.linear_lower_to_flat(&mut lower, ty, &mut slot)?;
                     LoweredGcVal::Raw(unsafe { slot.assume_init() })
-                }
-                #[cfg(feature = "component-model-async")]
-                WasmStorageType::Val(WasmValType::Ref(_)) => {
-                    let runtime_instance = gc_async_table_instance(gcx.types, ty)?;
-                    let mut lower = LowerContext::new_without_realloc(
-                        gcx.scope.as_context_mut(),
-                        gcx.options,
-                        gcx.instance,
-                    );
-                    let idx = s.lower_to_index(&mut lower, ty)?;
-                    gc_box_async_handle(gcx.scope, gcx.instance, runtime_instance, idx)?
-                }
-                #[cfg(not(feature = "component-model-async"))]
-                WasmStorageType::Val(WasmValType::Ref(_)) => {
-                    let _ = s;
-                    bail!("support for component-model-async disabled at compile time")
                 }
                 other => bail!("unexpected target `{other}` for stream"),
             },
@@ -1315,13 +1267,6 @@ impl Val {
         target: &WasmStorageType,
     ) -> Result<LoweredGcVal> {
         match target {
-            WasmStorageType::I8 | WasmStorageType::I16 | WasmStorageType::Val(WasmValType::I32) => {
-                ensure!(
-                    payload.is_none(),
-                    "unexpected payload for scalar-lowered variant"
-                );
-                Ok(LoweredGcVal::Raw(ValRaw::u32(disc)))
-            }
             WasmStorageType::Val(WasmValType::Ref(r)) => {
                 let base_ty = struct_type_from_heap(gcx.engine, &r.heap_type)?;
                 if base_ty.registered_type().rec_group_shared_indices().len() <= 1

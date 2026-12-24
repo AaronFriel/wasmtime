@@ -426,18 +426,6 @@ impl Instance {
     }
 
     #[cfg(feature = "gc")]
-    pub(crate) fn get_handle_ref_in_bounds(
-        self,
-        store: &mut StoreOpaque,
-        runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
-        index: u32,
-    ) -> Result<Option<crate::OwnedRooted<crate::ExternRef>>> {
-        self.id().get_mut(store).instance_states().0[runtime_instance]
-            .handle_table()
-            .get_handle_ref_in_bounds(index)
-    }
-
-    #[cfg(feature = "gc")]
     pub(crate) fn set_cached_handle_ref(
         self,
         store: &mut StoreOpaque,
@@ -449,18 +437,6 @@ impl Instance {
         self.id().get_mut(store).instance_states().0[runtime_instance]
             .handle_table()
             .set_cached_handle_ref(index, expected_gen, handle_ref)
-    }
-
-    #[cfg(feature = "gc")]
-    pub(crate) fn handle_slot_resource_ty(
-        self,
-        store: &mut StoreOpaque,
-        runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
-        index: u32,
-    ) -> Result<Option<TypeResourceTableIndex>> {
-        self.id().get_mut(store).instance_states().0[runtime_instance]
-            .handle_table()
-            .slot_resource_ty(index)
     }
 
     /// Implementation of the `resource.new` intrinsic for `i32`

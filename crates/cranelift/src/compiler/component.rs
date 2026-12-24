@@ -331,13 +331,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::WaitableSetNew { instance, is_gc } => {
+            Trampoline::WaitableSetNew { instance } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_waitable_set_new
-                    } else {
-                        host::waitable_set_new
-                    },
+                    host::waitable_set_new,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -397,13 +393,9 @@ impl<'a> TrampolineCompiler<'a> {
                     );
                 }
             }
-            Trampoline::WaitableSetDrop { instance, is_gc } => {
+            Trampoline::WaitableSetDrop { instance } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_waitable_set_drop
-                    } else {
-                        host::waitable_set_drop
-                    },
+                    host::waitable_set_drop,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -411,13 +403,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::WaitableJoin { instance, is_gc } => {
+            Trampoline::WaitableJoin { instance } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_waitable_join
-                    } else {
-                        host::waitable_join
-                    },
+                    host::waitable_join,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -425,13 +413,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::SubtaskDrop { instance, is_gc } => {
+            Trampoline::SubtaskDrop { instance } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_subtask_drop
-                    } else {
-                        host::subtask_drop
-                    },
+                    host::subtask_drop,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -439,17 +423,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::SubtaskCancel {
-                instance,
-                async_,
-                is_gc,
-            } => {
+            Trampoline::SubtaskCancel { instance, async_ } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_subtask_cancel
-                    } else {
-                        host::subtask_cancel
-                    },
+                    host::subtask_cancel,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -458,35 +434,16 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::StreamNew {
-                instance,
-                ty,
-                is_gc,
-            } => {
-                if *is_gc {
-                    self.translate_libcall(
-                        host::gc_stream_new,
-                        HostResult::MultiValue {
-                            ptr: None,
-                            len: None,
-                        },
-                        WasmArgs::ValRawList,
-                        |me, params| {
-                            params.push(me.index_value(*instance));
-                            params.push(me.index_value(*ty));
-                        },
-                    );
-                } else {
-                    self.translate_libcall(
-                        host::stream_new,
-                        TrapSentinel::NegativeOne,
-                        WasmArgs::InRegisters,
-                        |me, params| {
-                            params.push(me.index_value(*instance));
-                            params.push(me.index_value(*ty));
-                        },
-                    );
-                }
+            Trampoline::StreamNew { instance, ty } => {
+                self.translate_libcall(
+                    host::stream_new,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, params| {
+                        params.push(me.index_value(*instance));
+                        params.push(me.index_value(*ty));
+                    },
+                );
             }
             Trampoline::StreamRead {
                 instance,
@@ -590,14 +547,9 @@ impl<'a> TrampolineCompiler<'a> {
                 instance,
                 ty,
                 async_,
-                is_gc,
             } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_stream_cancel_read
-                    } else {
-                        host::stream_cancel_read
-                    },
+                    host::stream_cancel_read,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -611,14 +563,9 @@ impl<'a> TrampolineCompiler<'a> {
                 instance,
                 ty,
                 async_,
-                is_gc,
             } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_stream_cancel_write
-                    } else {
-                        host::stream_cancel_write
-                    },
+                    host::stream_cancel_write,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -628,17 +575,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::StreamDropReadable {
-                instance,
-                ty,
-                is_gc,
-            } => {
+            Trampoline::StreamDropReadable { instance, ty } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_stream_drop_readable
-                    } else {
-                        host::stream_drop_readable
-                    },
+                    host::stream_drop_readable,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -647,17 +586,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::StreamDropWritable {
-                instance,
-                ty,
-                is_gc,
-            } => {
+            Trampoline::StreamDropWritable { instance, ty } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_stream_drop_writable
-                    } else {
-                        host::stream_drop_writable
-                    },
+                    host::stream_drop_writable,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -666,35 +597,16 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::FutureNew {
-                instance,
-                ty,
-                is_gc,
-            } => {
-                if *is_gc {
-                    self.translate_libcall(
-                        host::gc_future_new,
-                        HostResult::MultiValue {
-                            ptr: None,
-                            len: None,
-                        },
-                        WasmArgs::ValRawList,
-                        |me, params| {
-                            params.push(me.index_value(*instance));
-                            params.push(me.index_value(*ty));
-                        },
-                    );
-                } else {
-                    self.translate_libcall(
-                        host::future_new,
-                        TrapSentinel::NegativeOne,
-                        WasmArgs::InRegisters,
-                        |me, params| {
-                            params.push(me.index_value(*instance));
-                            params.push(me.index_value(*ty));
-                        },
-                    );
-                }
+            Trampoline::FutureNew { instance, ty } => {
+                self.translate_libcall(
+                    host::future_new,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, params| {
+                        params.push(me.index_value(*instance));
+                        params.push(me.index_value(*ty));
+                    },
+                );
             }
             Trampoline::FutureRead {
                 instance,
@@ -758,14 +670,9 @@ impl<'a> TrampolineCompiler<'a> {
                 instance,
                 ty,
                 async_,
-                is_gc,
             } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_future_cancel_read
-                    } else {
-                        host::future_cancel_read
-                    },
+                    host::future_cancel_read,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -779,14 +686,9 @@ impl<'a> TrampolineCompiler<'a> {
                 instance,
                 ty,
                 async_,
-                is_gc,
             } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_future_cancel_write
-                    } else {
-                        host::future_cancel_write
-                    },
+                    host::future_cancel_write,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -796,17 +698,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::FutureDropReadable {
-                instance,
-                ty,
-                is_gc,
-            } => {
+            Trampoline::FutureDropReadable { instance, ty } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_future_drop_readable
-                    } else {
-                        host::future_drop_readable
-                    },
+                    host::future_drop_readable,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -815,17 +709,9 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::FutureDropWritable {
-                instance,
-                ty,
-                is_gc,
-            } => {
+            Trampoline::FutureDropWritable { instance, ty } => {
                 self.translate_libcall(
-                    if *is_gc {
-                        host::gc_future_drop_writable
-                    } else {
-                        host::future_drop_writable
-                    },
+                    host::future_drop_writable,
                     TrapSentinel::Falsy,
                     WasmArgs::InRegisters,
                     |me, params| {
@@ -900,36 +786,6 @@ impl<'a> TrampolineCompiler<'a> {
                     |me, params| {
                         params.push(me.index_value(*instance));
                         params.push(me.index_value(*ty));
-                    },
-                );
-            }
-            Trampoline::GcHandleRefIndex { instance } => {
-                self.translate_libcall(
-                    host::gc_handle_ref_index,
-                    TrapSentinel::NegativeOne,
-                    WasmArgs::InRegisters,
-                    |me, params| {
-                        params.push(me.index_value(*instance));
-                    },
-                );
-            }
-            Trampoline::GcHandleRefNew { instance } => {
-                self.translate_libcall(
-                    host::gc_handle_ref_new,
-                    TrapSentinel::NegativeOne,
-                    WasmArgs::InRegisters,
-                    |me, params| {
-                        params.push(me.index_value(*instance));
-                    },
-                );
-            }
-            Trampoline::GcHandleRefGet { instance } => {
-                self.translate_libcall(
-                    host::gc_handle_ref_get,
-                    TrapSentinel::NegativeOne,
-                    WasmArgs::InRegisters,
-                    |me, params| {
-                        params.push(me.index_value(*instance));
                     },
                 );
             }
@@ -1739,9 +1595,6 @@ impl<'a> TrampolineCompiler<'a> {
             | Trampoline::ErrorContextNew { instance, .. }
             | Trampoline::ErrorContextDebugMessage { instance, .. }
             | Trampoline::ErrorContextDrop { instance, .. }
-            | Trampoline::GcHandleRefIndex { instance }
-            | Trampoline::GcHandleRefNew { instance }
-            | Trampoline::GcHandleRefGet { instance }
             | Trampoline::StreamNew { instance, .. }
             | Trampoline::StreamRead { instance, .. }
             | Trampoline::StreamWrite { instance, .. }

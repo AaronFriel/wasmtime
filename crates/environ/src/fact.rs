@@ -1267,6 +1267,8 @@ impl Options {
                 | InterfaceType::Float64
                 | InterfaceType::Char
                 | InterfaceType::Enum(_)
+                | InterfaceType::Future(_)
+                | InterfaceType::Stream(_)
                 | InterfaceType::Flags(_) => Lowering::Scalars(flat.memory32),
 
                 InterfaceType::Tuple(_)
@@ -1278,27 +1280,11 @@ impl Options {
                 | InterfaceType::Own(_)
                 | InterfaceType::Borrow(_) => Lowering::GcRef,
 
-                InterfaceType::Variant(v) => {
-                    if types[*v].cases.iter().any(|(_, c)| c.is_some()) {
-                        Lowering::GcRef
-                    } else {
-                        Lowering::Scalars(flat.memory32)
-                    }
-                }
-                InterfaceType::Result(r) => {
-                    let r = &types[*r];
-                    if r.ok.is_some() || r.err.is_some() {
-                        Lowering::GcRef
-                    } else {
-                        Lowering::Scalars(flat.memory32)
-                    }
-                }
+                InterfaceType::Variant(_) | InterfaceType::Result(_) => Lowering::GcRef,
 
                 // These also lower to a reference, but FACT cannot translate
                 // them yet.
                 InterfaceType::Map(_)
-                | InterfaceType::Future(_)
-                | InterfaceType::Stream(_)
                 | InterfaceType::ErrorContext(_) => todo!("CM+GC"),
             },
             DataModel::LinearMemory(mem_opts) => Lowering::Scalars(if mem_opts.memory64() {

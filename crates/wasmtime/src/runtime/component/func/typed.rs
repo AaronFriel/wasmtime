@@ -1703,7 +1703,22 @@ unsafe impl Lift for bool {
         storage: GcLiftStorage,
     ) -> Result<Self> {
         debug_assert!(matches!(ty, InterfaceType::Bool));
-        Ok(storage.as_u32()? != 0)
+        match storage.as_u32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            value => bail!("invalid GC bool value {value}"),
+        }
+    }
+
+    fn gc_lift_flat(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        core_tys: &mut core::slice::Iter<'_, WasmValType>,
+        src: &mut core::slice::Iter<'_, ValRaw>,
+    ) -> Result<Self> {
+        let _ = gc_next_core_ty(core_tys)?;
+        let raw = src.next().ok_or_else(|| format_err!("missing ValRaw during GC lift"))?;
+        Self::linear_lift_from_flat(cx, ty, raw)
     }
 }
 

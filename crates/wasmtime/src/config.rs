@@ -1478,8 +1478,8 @@ impl Config {
         self
     }
 
-    /// Configures whether zero-copy GC pass-through is enabled for identical
-    /// validated immutable GC aggregates across component boundaries.
+    /// Retains compatibility with earlier GC engine configurations. The ABI
+    /// requires eligible immutable objects to retain identity in either mode.
     #[doc(hidden)]
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_gc_zero_copy(&mut self, enable: bool) -> &mut Self {

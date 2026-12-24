@@ -1277,6 +1277,325 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_ty: &InterfaceType,
         dst: &Destination,
     ) -> Result<()> {
+        // A GC source object is observable through ref.eq. Validate the entire
+        // value before reusing it, including all nested scalar and string data.
+        // Handles must be translated between instance tables instead.
+        let object_type = matches!(
+            src_ty,
+            InterfaceType::String
+                | InterfaceType::List(_)
+                | InterfaceType::FixedLengthList(_)
+                | InterfaceType::Record(_)
+                | InterfaceType::Tuple(_)
+                | InterfaceType::Variant(_)
+                | InterfaceType::Option(_)
+                | InterfaceType::Result(_)
+        );
+        if object_type
+            && self.reuse_types_match(src_ty, dst_ty)
+            && src.opts().data_model.is_gc()
+            && dst.opts().data_model.is_gc()
+            && !self.types.ty_contains_any_handle(src_ty)
+            && (!self.types.ty_contains_string(src_ty)
+                || src.opts().string_encoding == dst.opts().string_encoding)
+        {
+            let src_is_ref = match src {
+                Source::GcRef(_) => true,
+                Source::Stack(s) => {
+                    !matches!(src_ty, InterfaceType::Record(_) | InterfaceType::Tuple(_))
+                        && matches!(s.locals, [(_, ValType::Ref(_))])
+                }
+                Source::Struct(s) => matches!(
+                    self.gc_field_type(s).element_type,
+                    WasmStorageType::Val(WasmValType::Ref(_))
+                ),
+                Source::Array(a) => matches!(a.elem_val_ty, ValType::Ref(_)),
+                Source::Memory(_) => false,
+            };
+            let dst_is_ref = match dst {
+                Destination::GcRef(_) => true,
+                Destination::Stack(s, _) => {
+                    !matches!(dst_ty, InterfaceType::Record(_) | InterfaceType::Tuple(_))
+                        && matches!(*s, [ValType::Ref(_)])
+                }
+                Destination::Struct(s) => matches!(
+                    self.gc_field_type(s).element_type,
+                    WasmStorageType::Val(WasmValType::Ref(_))
+                ),
+                Destination::Array(a) => matches!(a.elem_val_ty, ValType::Ref(_)),
+                Destination::Memory(_) => false,
+            };
+            if src_is_ref && dst_is_ref {
+                let src_ref = self.extract_gc_array_src_ref_ty(src);
+                let dst_ref = self.extract_gc_array_dst_ref_ty(dst);
+                let same_heap = match (src_ref.heap_type, dst_ref.heap_type) {
+                    (HeapType::Concrete(a), HeapType::Concrete(b)) => {
+                        let a = self.module.core_types.module_type_of(a);
+                        let b = self.module.core_types.module_type_of(b);
+                        a == b
+                            && is_gc_type_reuse_immutable(
+                                self.types.module_types_builder().types(),
+                                a,
+                                self.types.ty_contains_string(src_ty),
+                            )
+                    }
+                    (a, b) => a == b,
+                };
+                if same_heap {
+                    let (local, _) = self.extract_gc_array_src(src);
+                    let source = Source::GcRef(GcRefSrc {
+                        opts: src.opts(),
+                        local: local.idx,
+                        ty: src_ref,
+                    });
+                    self.validate_gc_value(src_ty, &source)?;
+                    self.instruction(LocalGet(local.idx));
+                    if src_ref.nullable && !dst_ref.nullable {
+                        self.instruction(RefAsNonNull);
+                    }
+                    self.free_temp_local(local);
+                    return Ok(());
+                }
+            }
+        }
+        self.translate_inner(src_ty, src, dst_ty, dst)
+    }
+
+    /// Validate a lifted GC value without creating a replacement object.
+    fn validate_gc_value(&mut self, ty: &InterfaceType, src: &Source<'_>) -> Result<()> {
+        match ty {
+            InterfaceType::Bool | InterfaceType::Char | InterfaceType::Enum(_) => {
+                let result_types = [ValType::I32];
+                let dst = Destination::Stack(&result_types, src.opts());
+                match ty {
+                    InterfaceType::Bool => self.translate_bool(src, ty, &dst)?,
+                    InterfaceType::Char => self.translate_char(src, ty, &dst)?,
+                    InterfaceType::Enum(i) => self.translate_enum(*i, src, ty, &dst)?,
+                    _ => unreachable!(),
+                }
+                self.instruction(Drop);
+            }
+            InterfaceType::Flags(i) => {
+                let count = self.types[*i].names.len();
+                let mask = if count >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << count) - 1
+                };
+                match src {
+                    Source::Struct(s) => self.struct_get_u(s),
+                    Source::Array(a) => self.array_get_u(a),
+                    _ => bail!("expected GC heap storage for flags"),
+                }
+                self.validate_gc_bits(mask);
+                self.instruction(Drop);
+            }
+            InterfaceType::String => {
+                let (local, ref_ty) = self.extract_gc_array_src(src);
+                self.consume_gc_hostcall_fuel(local.idx, src.opts().string_encoding);
+                let validate = self.module.import_gc_string_prepare_to_linear();
+                let encoding = i32::from(src.opts().string_encoding as u8);
+                self.instruction(I32Const(encoding));
+                self.instruction(I32Const(encoding));
+                self.instruction(LocalGet(local.idx));
+                if ref_ty.nullable {
+                    self.instruction(RefAsNonNull);
+                }
+                self.instruction(Call(validate.as_u32()));
+                self.instruction(Drop);
+                self.free_temp_local(local);
+            }
+            InterfaceType::List(i) => {
+                let element = self.types[*i].element;
+                self.validate_gc_list(&element, src, None)?;
+            }
+            InterfaceType::FixedLengthList(i) => {
+                let element = self.types[*i].element;
+                let len = self.types[*i].size;
+                self.validate_gc_list(&element, src, Some(len))?;
+            }
+            InterfaceType::Record(i) => {
+                let fields: Vec<_> = self.types[*i].fields.iter().map(|f| f.ty).collect();
+                self.validate_gc_record(&fields, src)?;
+            }
+            InterfaceType::Tuple(i) => {
+                let fields: Vec<_> = self.types[*i].types.iter().copied().collect();
+                self.validate_gc_record(&fields, src)?;
+            }
+            InterfaceType::Variant(i) => {
+                let cases: Vec<_> = self.types[*i].cases.iter().map(|(_, t)| *t).collect();
+                self.validate_gc_variant(&cases, src)?;
+            }
+            InterfaceType::Option(i) => {
+                let t = self.types[*i].ty;
+                self.validate_gc_variant(&[None, Some(t)], src)?;
+            }
+            InterfaceType::Result(i) => {
+                let t = &self.types[*i];
+                self.validate_gc_variant(&[t.ok, t.err], src)?;
+            }
+            InterfaceType::U8
+            | InterfaceType::S8
+            | InterfaceType::U16
+            | InterfaceType::S16
+            | InterfaceType::U32
+            | InterfaceType::S32
+            | InterfaceType::U64
+            | InterfaceType::S64
+            | InterfaceType::Float32
+            | InterfaceType::Float64 => {}
+            _ => bail!("GC source object contains an unsupported handle or value"),
+        }
+        Ok(())
+    }
+
+    fn validate_gc_record(&mut self, fields: &[InterfaceType], src: &Source<'_>) -> Result<()> {
+        let (local, ref_ty) = self.extract_gc_array_src(src);
+        let struct_ty = struct_type_index(ref_ty);
+        for (field, ty) in fields.iter().enumerate() {
+            let source = Source::Struct(GcStruct {
+                opts: src.opts(),
+                local: Some(local.idx),
+                ty: struct_ty,
+                field: field as u32,
+            });
+            self.validate_gc_value(ty, &source)?;
+        }
+        // Even an empty record must trap on a null source.
+        self.instruction(LocalGet(local.idx));
+        self.instruction(RefAsNonNull);
+        self.instruction(Drop);
+        self.free_temp_local(local);
+        Ok(())
+    }
+
+    fn validate_gc_list(
+        &mut self,
+        element: &InterfaceType,
+        src: &Source<'_>,
+        fixed_len: Option<u32>,
+    ) -> Result<()> {
+        let (array, ref_ty) = self.extract_gc_array_src(src);
+        let (array_ty, _, packed, elem_val_ty, field) = self.gc_array_type_details(ref_ty);
+        self.instruction(LocalGet(array.idx));
+        self.instruction(ArrayLen);
+        let len = self.local_set_new_tmp(ValType::I32);
+        if let Some(expected) = fixed_len {
+            self.instruction(LocalGet(len.idx));
+            self.instruction(I32Const(expected as i32));
+            self.instruction(I32Ne);
+            self.instruction(If(BlockType::Empty));
+            self.trap(Trap::ListOutOfBounds);
+            self.instruction(End);
+        } else {
+            self.check_gc_list_byte_len(len.idx, &field.element_type);
+        }
+        // Integer and float elements need no per-element validation.
+        if matches!(
+            element,
+            InterfaceType::U8
+                | InterfaceType::S8
+                | InterfaceType::U16
+                | InterfaceType::S16
+                | InterfaceType::U32
+                | InterfaceType::S32
+                | InterfaceType::U64
+                | InterfaceType::S64
+                | InterfaceType::Float32
+                | InterfaceType::Float64
+        ) {
+            self.free_temp_local(len);
+            self.free_temp_local(array);
+            return Ok(());
+        }
+        self.instruction(I32Const(0));
+        let index = self.local_set_new_tmp(ValType::I32);
+        self.instruction(Block(BlockType::Empty));
+        self.instruction(Loop(BlockType::Empty));
+        self.instruction(LocalGet(index.idx));
+        self.instruction(LocalGet(len.idx));
+        self.instruction(I32GeU);
+        self.instruction(BrIf(1));
+        let source = Source::Array(GcArray {
+            opts: src.opts(),
+            ty: array_ty,
+            local: array.idx,
+            index: ArrayIndex::Local(index.idx),
+            packed,
+            elem_val_ty,
+        });
+        self.validate_gc_value(element, &source)?;
+        self.instruction(LocalGet(index.idx));
+        self.instruction(I32Const(1));
+        self.instruction(I32Add);
+        self.instruction(LocalSet(index.idx));
+        self.instruction(Br(0));
+        self.instruction(End);
+        self.instruction(End);
+        self.free_temp_local(index);
+        self.free_temp_local(len);
+        self.free_temp_local(array);
+        Ok(())
+    }
+
+    fn validate_gc_variant(
+        &mut self,
+        cases: &[Option<InterfaceType>],
+        src: &Source<'_>,
+    ) -> Result<()> {
+        let (local, ref_ty) = self.extract_gc_array_src(src);
+        let base = struct_type_index(ref_ty);
+        let group = self.gc_variant_rec_group(base);
+        self.struct_get_u(&GcStruct {
+            opts: src.opts(),
+            local: Some(local.idx),
+            ty: base,
+            field: 0,
+        });
+        let disc = self.local_tee_new_tmp(ValType::I32);
+        self.instruction(I32Const(cases.len() as i32));
+        self.instruction(I32GeU);
+        self.instruction(If(BlockType::Empty));
+        self.trap(Trap::InvalidDiscriminant);
+        self.instruction(End);
+        for (i, payload) in cases.iter().enumerate() {
+            let case_ty = group[i + 1];
+            self.instruction(LocalGet(disc.idx));
+            self.instruction(I32Const(i as i32));
+            self.instruction(I32Eq);
+            self.instruction(If(BlockType::Empty));
+            self.instruction(LocalGet(local.idx));
+            self.instruction(RefCastNonNull(HeapType::Concrete(case_ty)));
+            if let Some(payload) = payload {
+                let case = self.local_set_new_tmp(ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(case_ty),
+                }));
+                let source = Source::Struct(GcStruct {
+                    opts: src.opts(),
+                    local: Some(case.idx),
+                    ty: case_ty,
+                    field: 1,
+                });
+                self.validate_gc_value(payload, &source)?;
+                self.free_temp_local(case);
+            } else {
+                self.instruction(Drop);
+            }
+            self.instruction(End);
+        }
+        self.free_temp_local(disc);
+        self.free_temp_local(local);
+        Ok(())
+    }
+
+    fn translate_inner(
+        &mut self,
+        src_ty: &InterfaceType,
+        src: &Source<'_>,
+        dst_ty: &InterfaceType,
+        dst: &Destination,
+    ) -> Result<()> {
         if let Source::Memory(mem) = src {
             self.assert_aligned(src_ty, mem);
         }
@@ -1599,8 +1918,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         assert!(matches!(dst_ty, InterfaceType::Bool));
         self.push_dst_addr(dst);
 
-        // Booleans are canonicalized to 0 or 1 as they pass through the
-        // component boundary, so use a `select` instruction to do so.
+        // Flat and linear-memory booleans canonicalize any nonzero value.
+        // GC heap storage must already contain 0 or 1.
         self.instruction(I32Const(1));
         self.instruction(I32Const(0));
         match src {
@@ -1609,6 +1928,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Struct(s) => self.struct_get_u(s),
             Source::Array(a) => self.array_get_u(a),
             Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for bool"),
+        }
+        if matches!(src, Source::Struct(_) | Source::Array(_)) {
+            self.validate_gc_bits(1);
         }
         self.instruction(Select);
 
@@ -1619,6 +1941,23 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Destination::GcRef(_) => bail!("CM+GC: unexpected GC ref destination for bool"),
         }
         Ok(())
+    }
+
+    // Heap bools and flags must be canonical before their enclosing object
+    // can be reused. The input value remains on the stack after this check.
+    fn validate_gc_bits(&mut self, allowed: u32) {
+        if allowed == u32::MAX {
+            return;
+        }
+        let value = self.local_set_new_tmp(ValType::I32);
+        self.instruction(LocalGet(value.idx));
+        self.instruction(I32Const(!allowed as i32));
+        self.instruction(I32And);
+        self.instruction(If(BlockType::Empty));
+        self.instruction(Unreachable);
+        self.instruction(End);
+        self.instruction(LocalGet(value.idx));
+        self.free_temp_local(value);
     }
 
     fn translate_u8(
@@ -1657,6 +1996,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 needs_mask = mask != 0xff;
             }
             Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u8"),
+        }
+        if matches!(src, Source::Struct(_) | Source::Array(_)) {
+            self.validate_gc_bits(u32::from(mask));
         }
         if needs_mask {
             self.instruction(I32Const(i32::from(mask)));
@@ -1736,6 +2078,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
             Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u16"),
         }
+        if matches!(src, Source::Struct(_) | Source::Array(_)) {
+            self.validate_gc_bits(u32::from(mask));
+        }
         if needs_mask {
             self.instruction(I32Const(i32::from(mask)));
             self.instruction(I32And);
@@ -1801,6 +2146,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
             Source::Struct(s) => self.struct_get(s),
             Source::Array(a) => self.array_get(a),
             Source::GcRef(_) => bail!("CM+GC: unexpected GC ref source for u32"),
+        }
+        if matches!(src, Source::Struct(_) | Source::Array(_)) {
+            self.validate_gc_bits(mask);
         }
         if mask != 0xffffffff {
             self.instruction(I32Const(mask as i32));
@@ -3685,7 +4033,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let nested_dst = self.nested_gc_ref_dst(dst);
         let dst = nested_dst.as_ref().unwrap_or(dst);
 
-        if self.module.tunables.cm_gc_zero_copy {
+        {
             if let (Source::GcRef(src_r), Destination::GcRef(dst_r)) = (src, dst) {
                 let same_fields = src_ty.fields.iter().zip(dst_ty.fields.iter()).all(|(a, b)| {
                     a.name == b.name && self.interface_types_zero_copy_match(&a.ty, &b.ty)
@@ -3822,7 +4170,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         let nested_dst = self.nested_gc_ref_dst(dst);
         let dst = nested_dst.as_ref().unwrap_or(dst);
 
-        if self.module.tunables.cm_gc_zero_copy {
+        {
             if let (Source::GcRef(src_r), Destination::GcRef(dst_r)) = (src, dst) {
                 let same_types = src_ty
                     .types
@@ -4240,12 +4588,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
         src_cases: impl ExactSizeIterator<Item = VariantCase<'c>>,
     ) -> Result<()> {
         let cases: Vec<_> = src_cases.collect();
-        let src_has_payload = cases.iter().any(|c| c.src_ty.is_some());
-        let dst_has_payload = cases.iter().any(|c| c.dst_ty.is_some());
-        let src_is_gc_variant =
-            matches!(src.opts().data_model, DataModel::Gc {}) && src_has_payload;
-        let dst_is_gc_variant =
-            matches!(dst.opts().data_model, DataModel::Gc {}) && dst_has_payload;
+        let src_is_gc_variant = matches!(src.opts().data_model, DataModel::Gc {});
+        let dst_is_gc_variant = matches!(dst.opts().data_model, DataModel::Gc {});
 
         let (src_gc, src_nested_local) = if src_is_gc_variant {
             let (local, ty) = self.extract_gc_array_src(src);
@@ -4281,7 +4625,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 },
                 Destination::Memory(_) => BlockType::Empty,
                 Destination::Struct(_) | Destination::Array(_) => BlockType::Result(ValType::I32),
-                Destination::GcRef(_) => unreachable!("payload-bearing GC variant handled above"),
+                Destination::GcRef(_) => unreachable!("GC variant handled above"),
             }
         };
         self.instruction(Block(outer_block_ty));
@@ -4318,7 +4662,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 },
                 Source::Struct(s) => self.struct_get_u(s),
                 Source::Array(a) => self.array_get_u(a),
-                Source::GcRef(_) => unreachable!("payload-bearing GC variant handled above"),
+                Source::GcRef(_) => unreachable!("GC variant handled above"),
             }
         }
 
@@ -4406,7 +4750,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                         // Packed discriminant value remains on stack for parent struct/array.
                     }
                     Destination::GcRef(_) => {
-                        unreachable!("payload-bearing GC variant handled above")
+                        unreachable!("GC variant handled above")
                     }
                 }
 
@@ -4469,9 +4813,6 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_ty: &InterfaceType,
         dst: &Destination,
     ) -> Result<()> {
-        if src.opts().data_model.is_gc() || dst.opts().data_model.is_gc() {
-            bail!("CM+GC: `future` is not supported with the GC data model");
-        }
         let dst_ty = match dst_ty {
             InterfaceType::Future(t) => *t,
             _ => panic!("expected a `Future`"),
@@ -4487,9 +4828,6 @@ impl<'a, 'b> Compiler<'a, 'b> {
         dst_ty: &InterfaceType,
         dst: &Destination,
     ) -> Result<()> {
-        if src.opts().data_model.is_gc() || dst.opts().data_model.is_gc() {
-            bail!("CM+GC: `stream` is not supported with the GC data model");
-        }
         let dst_ty = match dst_ty {
             InterfaceType::Stream(t) => *t,
             _ => panic!("expected a `Stream`"),
@@ -4671,9 +5009,9 @@ impl<'a, 'b> Compiler<'a, 'b> {
         match src {
             Source::Memory(mem) => self.i32_load(mem),
             Source::Stack(stack) => self.stack_get(stack, ValType::I32),
-            Source::GcRef(_) | Source::Struct(_) | Source::Array(_) => {
-                bail!("CM+GC: linear-memory handle transfer cannot use GC source")
-            }
+            Source::Struct(s) => self.struct_get_u(s),
+            Source::Array(a) => self.array_get_u(a),
+            Source::GcRef(_) => bail!("CM+GC: handle index cannot be a GC ref"),
         }
         for ty in types {
             self.instruction(I32Const(*ty as i32));
@@ -5743,6 +6081,63 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
+    // The destination must preserve the meaning and ordering of every field
+    // and case; matching core layouts alone is insufficient.
+    fn reuse_types_match(&self, src: &InterfaceType, dst: &InterfaceType) -> bool {
+        if src == dst {
+            return true;
+        }
+        let opt = |a: &Option<InterfaceType>, b: &Option<InterfaceType>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => self.reuse_types_match(a, b),
+            _ => false,
+        };
+        match (src, dst) {
+            (InterfaceType::List(a), InterfaceType::List(b)) => {
+                self.reuse_types_match(&self.types[*a].element, &self.types[*b].element)
+            }
+            (InterfaceType::FixedLengthList(a), InterfaceType::FixedLengthList(b)) => {
+                let (a, b) = (&self.types[*a], &self.types[*b]);
+                a.size == b.size && self.reuse_types_match(&a.element, &b.element)
+            }
+            (InterfaceType::Record(a), InterfaceType::Record(b)) => {
+                let (a, b) = (&self.types[*a].fields, &self.types[*b].fields);
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(a, b)| a.name == b.name && self.reuse_types_match(&a.ty, &b.ty))
+            }
+            (InterfaceType::Tuple(a), InterfaceType::Tuple(b)) => {
+                let (a, b) = (&self.types[*a].types, &self.types[*b].types);
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(a, b)| self.reuse_types_match(a, b))
+            }
+            (InterfaceType::Variant(a), InterfaceType::Variant(b)) => {
+                let (a, b) = (&self.types[*a].cases, &self.types[*b].cases);
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|((an, at), (bn, bt))| an == bn && opt(at, bt))
+            }
+            (InterfaceType::Option(a), InterfaceType::Option(b)) => {
+                self.reuse_types_match(&self.types[*a].ty, &self.types[*b].ty)
+            }
+            (InterfaceType::Result(a), InterfaceType::Result(b)) => {
+                let (a, b) = (&self.types[*a], &self.types[*b]);
+                opt(&a.ok, &b.ok) && opt(&a.err, &b.err)
+            }
+            (InterfaceType::Enum(a), InterfaceType::Enum(b)) => {
+                self.types[*a].names.iter().eq(self.types[*b].names.iter())
+            }
+            (InterfaceType::Flags(a), InterfaceType::Flags(b)) => {
+                self.types[*a].names.iter().eq(self.types[*b].names.iter())
+            }
+            _ => false,
+        }
+    }
+
     fn interface_types_zero_copy_match(&self, src: &InterfaceType, dst: &InterfaceType) -> bool {
         // Only lossless fixed-width integers and immutable flat aggregates
         // composed of them may skip canonical lowering. Nested `list<T>` inside
@@ -5839,8 +6234,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             && matches!(src.opts().data_model, DataModel::Gc {})
             && matches!(dst.opts().data_model, DataModel::Gc {})
         {
-            if self.module.tunables.cm_gc_zero_copy
-                && self.interface_types_zero_copy_match(src_element_ty, dst_element_ty)
+            if self.interface_types_zero_copy_match(src_element_ty, dst_element_ty)
             {
                 let src_ref_ty = self.extract_gc_array_src_ref_ty(src);
                 let dst_ref_ty = self.extract_gc_array_dst_ref_ty(dst);
@@ -6885,6 +7279,16 @@ fn is_gc_type_deeply_immutable(
     types: &crate::ModuleTypes,
     root_mod_ty: ModuleInternedTypeIndex,
 ) -> bool {
+    is_gc_type_reuse_immutable(types, root_mod_ty, false)
+}
+
+// Compact strings use an abstract array reference. Full string validation in
+// the reuse path checks the concrete array type and its immutability.
+fn is_gc_type_reuse_immutable(
+    types: &crate::ModuleTypes,
+    root_mod_ty: ModuleInternedTypeIndex,
+    allow_string_array: bool,
+) -> bool {
     let mut visited = HashSet::new();
     let mut worklist = vec![root_mod_ty];
     while let Some(mod_ty) = worklist.pop() {
@@ -6906,6 +7310,7 @@ fn is_gc_type_deeply_immutable(
                         worklist.push(m);
                         true
                     }
+                    WasmHeapType::Array if allow_string_array => true,
                     _ => false,
                 },
                 _ => false,

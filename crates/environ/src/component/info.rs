@@ -808,7 +808,7 @@ pub enum Trampoline {
         ty: TypeResourceTableIndex,
     },
 
-    /// `canon gc.resource.new`
+    /// `canon resource.new … gc`
     GcResourceNew {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
@@ -816,7 +816,7 @@ pub enum Trampoline {
         ty: TypeResourceTableIndex,
     },
 
-    /// `canon gc.resource.rep`
+    /// `canon resource.rep … gc`
     GcResourceRep {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
@@ -824,7 +824,7 @@ pub enum Trampoline {
         ty: TypeResourceTableIndex,
     },
 
-    /// `canon gc.resource.drop`
+    /// `canon resource.drop … gc`
     GcResourceDrop {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
@@ -868,8 +868,6 @@ pub enum Trampoline {
     WaitableSetNew {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `waitable-set.wait` intrinsic, which waits for at least one
@@ -896,24 +894,18 @@ pub enum Trampoline {
     WaitableSetDrop {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `waitable.join` intrinsic.
     WaitableJoin {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `subtask.drop` intrinsic to drop a specified task which has completed.
     SubtaskDrop {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `subtask.cancel` intrinsic to drop an in-progress task.
@@ -923,8 +915,6 @@ pub enum Trampoline {
         /// If `false`, block until cancellation completes rather than return
         /// `BLOCKED`.
         async_: bool,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `stream.new` intrinsic to create a new `stream` handle of the
@@ -934,8 +924,6 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         /// The table index for the specific `stream` type and caller instance.
         ty: TypeStreamTableIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `stream.read` intrinsic to read from a `stream` of the specified type.
@@ -970,8 +958,6 @@ pub enum Trampoline {
         /// If `false`, block until cancellation completes rather than return
         /// `BLOCKED`.
         async_: bool,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `stream.cancel-write` intrinsic to cancel an in-progress write from a
@@ -984,8 +970,6 @@ pub enum Trampoline {
         /// If `false`, block until cancellation completes rather than return
         /// `BLOCKED`.
         async_: bool,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `stream.drop-readable` intrinsic to drop the readable end of a
@@ -995,8 +979,6 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         /// The table index for the specific `stream` type and caller instance.
         ty: TypeStreamTableIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `stream.drop-writable` intrinsic to drop the writable end of a
@@ -1006,8 +988,6 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         /// The table index for the specific `stream` type and caller instance.
         ty: TypeStreamTableIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `future.new` intrinsic to create a new `future` handle of the
@@ -1017,8 +997,6 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         /// The table index for the specific `future` type and caller instance.
         ty: TypeFutureTableIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `future.read` intrinsic to read from a `future` of the specified type.
@@ -1053,8 +1031,6 @@ pub enum Trampoline {
         /// If `false`, block until cancellation completes rather than return
         /// `BLOCKED`.
         async_: bool,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `future.cancel-write` intrinsic to cancel an in-progress write from a
@@ -1067,8 +1043,6 @@ pub enum Trampoline {
         /// If `false`, block until cancellation completes rather than return
         /// `BLOCKED`.
         async_: bool,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `future.drop-readable` intrinsic to drop the readable end of a
@@ -1078,8 +1052,6 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         /// The table index for the specific `future` type and caller instance.
         ty: TypeFutureTableIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `future.drop-writable` intrinsic to drop the writable end of a
@@ -1089,8 +1061,6 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         /// The table index for the specific `future` type and caller instance.
         ty: TypeFutureTableIndex,
-        /// Whether this intrinsic uses GC `(ref extern)` handles.
-        is_gc: bool,
     },
 
     /// A `error-context.new` intrinsic to create a new `error-context` with a
@@ -1126,24 +1096,6 @@ pub enum Trampoline {
         ty: TypeComponentLocalErrorContextTableIndex,
         /// Whether this intrinsic uses GC `(ref extern)` handles.
         is_gc: bool,
-    },
-
-    /// A `gc.handle-ref.index` intrinsic.
-    GcHandleRefIndex {
-        /// The specific component instance which is calling the intrinsic.
-        instance: RuntimeComponentInstanceIndex,
-    },
-
-    /// A `gc.handle-ref.new` intrinsic.
-    GcHandleRefNew {
-        /// The specific component instance which is calling the intrinsic.
-        instance: RuntimeComponentInstanceIndex,
-    },
-
-    /// A `gc.handle-ref.get` intrinsic.
-    GcHandleRefGet {
-        /// The specific component instance which is calling the intrinsic.
-        instance: RuntimeComponentInstanceIndex,
     },
 
     /// An intrinsic used by FACT-generated modules which will transfer an owned
@@ -1359,8 +1311,7 @@ impl Trampoline {
             BackpressureDec { .. } => format!("backpressure-dec"),
             TaskReturn { .. } => format!("task-return"),
             TaskCancel { .. } => format!("task-cancel"),
-            WaitableSetNew { is_gc: false, .. } => format!("waitable-set-new"),
-            WaitableSetNew { is_gc: true, .. } => format!("gc-waitable-set-new"),
+            WaitableSetNew { .. } => format!("waitable-set-new"),
             WaitableSetWait { .. } => format!("waitable-set-wait"),
             WaitableSetPoll { .. } => format!("waitable-set-poll"),
             WaitableSetDrop { .. } => format!("waitable-set-drop"),
@@ -1384,9 +1335,6 @@ impl Trampoline {
             ErrorContextNew { .. } => format!("error-context-new"),
             ErrorContextDebugMessage { .. } => format!("error-context-debug-message"),
             ErrorContextDrop { .. } => format!("error-context-drop"),
-            GcHandleRefIndex { .. } => format!("gc-handle-ref-index"),
-            GcHandleRefNew { .. } => format!("gc-handle-ref-new"),
-            GcHandleRefGet { .. } => format!("gc-handle-ref-get"),
             ResourceTransferOwn => format!("component-resource-transfer-own"),
             ResourceTransferBorrow => format!("component-resource-transfer-borrow"),
             ResourceTransferBorrowToOwner { ty } => {

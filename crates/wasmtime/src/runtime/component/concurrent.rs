@@ -3374,10 +3374,7 @@ impl Instance {
             )
         };
 
-        let (callee_instance, callee_is_gc) = {
-            let task = store.0.concurrent_state_mut()?.get_mut(guest_thread.task)?;
-            (task.instance, task.is_gc)
-        };
+        let callee_instance = store.0.concurrent_state_mut()?.get_mut(guest_thread.task)?.instance;
 
         let fun = if callback.is_some() {
             assert!(async_);
@@ -3391,32 +3388,9 @@ impl Instance {
                 self.handle_callback_code(store, guest_thread, callee_instance, |store| {
                     let storage = call(store)?;
 
-                    // SAFETY: `wasmparser` validated the lifted export return
-                    // signature: `i32` (linear) or `(i32, externref)` (GC).
-                    let raw0 = unsafe { storage[0].assume_init() }.get_i32() as u32;
-                    if callee_is_gc {
-                        #[cfg(feature = "gc")]
-                        {
-                            let set = if raw0 == callback_code::WAIT {
-                                let raw_set = unsafe { storage[1].assume_init() }.get_externref();
-                                crate::runtime::vm::component::gc_handles::unbox_async_handle_ref(
-                                    store,
-                                    self,
-                                    callee_instance.index,
-                                    raw_set,
-                                )?
-                            } else {
-                                0
-                            };
-                            Ok((raw0, set))
-                        }
-                        #[cfg(not(feature = "gc"))]
-                        {
-                            bail!("GC canonical ABI requires the `gc` crate feature")
-                        }
-                    } else {
-                        Ok(unpack_callback_code(raw0))
-                    }
+                    // The callback result is packed identically for both data models.
+                    let raw0 = unsafe { storage[0].assume_init() }.get_u32();
+                    Ok(unpack_callback_code(raw0))
                 })
             }) as Box<dyn FnOnce(&mut dyn VMStore) -> Result<()> + Send + Sync>
         } else {
@@ -3764,54 +3738,7 @@ impl Instance {
         runtime_instance: RuntimeComponentInstanceIndex,
     ) -> Result<(u32, u32)> {
         let (ordinal, result) = event.parts();
-        if is_gc {
-            #[cfg(feature = "gc")]
-            {
-                let handle_ref = if handle == 0 {
-                    0
-                } else {
-                    crate::runtime::vm::component::gc_handles::box_async_handle_ref(
-                        store.0,
-                        self,
-                        runtime_instance,
-                        handle,
-                    )?
-                };
-                let params = &mut [
-                    ValRaw::u32(ordinal),
-                    ValRaw::u32(result),
-                    ValRaw::externref(handle_ref),
-                ];
-                // SAFETY: `wasmparser` validated the GC callback signature is
-                // `(i32, i32, externref) -> (i32, externref)`.
-                unsafe {
-                    crate::Func::call_unchecked_raw(
-                        &mut store,
-                        function.as_non_null(),
-                        params.as_mut_slice().into(),
-                        CallKind::Component,
-                    )?;
-                }
-                let code = params[0].get_u32();
-                let set = if code == callback_code::WAIT {
-                    crate::runtime::vm::component::gc_handles::unbox_async_handle_ref(
-                        store.0,
-                        self,
-                        runtime_instance,
-                        params[1].get_externref(),
-                    )?
-                } else {
-                    0
-                };
-                return Ok((code, set));
-            }
-            #[cfg(not(feature = "gc"))]
-            {
-                let _ = runtime_instance;
-                bail!("GC canonical ABI requires the `gc` crate feature")
-            }
-        }
-        let _ = runtime_instance;
+        let _ = (is_gc, runtime_instance);
         let params = &mut [
             ValRaw::u32(ordinal),
             ValRaw::u32(handle),
@@ -4518,7 +4445,7 @@ impl Instance {
         )
     }
 
-    /// Implements the `gc.waitable-set.wait` intrinsic, returning `(ordinal, handle, result)`.
+    /// Implements the `waitable-set.wait gc` intrinsic, returning `(ordinal, handle, result)`.
     #[cfg(feature = "gc")]
     pub(crate) fn gc_waitable_set_wait(
         self,
@@ -4578,7 +4505,7 @@ impl Instance {
         )
     }
 
-    /// Implements the `gc.waitable-set.poll` intrinsic, returning `(ordinal, handle, result)`.
+    /// Implements the `waitable-set.poll gc` intrinsic, returning `(ordinal, handle, result)`.
     #[cfg(feature = "gc")]
     pub(crate) fn gc_waitable_set_poll(
         self,

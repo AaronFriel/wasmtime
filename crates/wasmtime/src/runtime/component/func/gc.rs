@@ -234,9 +234,6 @@ pub(crate) fn from_raw_anyref(raw: ValRaw) -> Result<Self> {
         #[cfg(feature = "gc")]
         {
             match self.inner {
-                GcStorageRead::I8(b) => Ok((u32::from(b), None)),
-                GcStorageRead::I16(s) => Ok((u32::from(s), None)),
-                GcStorageRead::I32(w) => Ok((w as u32, None)),
                 GcStorageRead::Ref(opt_ref) => {
                     let gc_ref =
                         opt_ref.ok_or_else(|| format_err!("null GC reference for variant"))?;
@@ -489,9 +486,6 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
         #[cfg(feature = "gc")]
         {
             match target {
-                WasmStorageType::I8
-                | WasmStorageType::I16
-                | WasmStorageType::Val(WasmValType::I32) => Ok(GcLowered::raw(ValRaw::u32(disc))),
                 WasmStorageType::Val(WasmValType::Ref(r)) => {
                     let base_ty = struct_type_from_heap(&self.engine, &r.heap_type)?;
                     if base_ty.registered_type().rec_group_shared_indices().len() <= 1
@@ -799,6 +793,7 @@ pub(crate) fn gc_lower_async_handle_storage<T: 'static>(
             Ok(GcLowered::raw(ValRaw::u32(idx)))
         }
         WasmStorageType::Val(WasmValType::Ref(_)) => {
+            ensure!(matches!(ty, InterfaceType::ErrorContext(_)), "expected i32 waitable handle");
             let runtime_instance = gc_async_table_instance(cx.types, ty)?;
             let idx = cx.lower_with_temp_context(to_index)?;
             Ok(GcLowered::from_inner(gc_box_async_handle(
@@ -820,6 +815,7 @@ pub(crate) fn gc_lift_async_handle_storage<R>(
     from_index: impl FnOnce(&mut LiftContext<'_>, u32) -> Result<R>,
 ) -> Result<R> {
     let idx = if storage.is_ref() {
+        ensure!(matches!(ty, InterfaceType::ErrorContext(_)), "expected i32 waitable handle");
         let runtime_instance = gc_async_table_instance(cx.types, ty)?;
         let gc_ref = storage
             .into_opt_gc_ref()?

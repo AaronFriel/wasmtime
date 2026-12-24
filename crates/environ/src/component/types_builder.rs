@@ -899,7 +899,7 @@ impl ComponentTypesBuilder {
 
     /// Returns whether the type specified contains any handle within it, where
     /// "handle" means `own`, `borrow`, `future`, `stream`, or `error-context`.
-    fn ty_contains_any_handle(&self, ty: &InterfaceType) -> bool {
+    pub(crate) fn ty_contains_any_handle(&self, ty: &InterfaceType) -> bool {
         self.type_information(ty).handles.has_any()
     }
 

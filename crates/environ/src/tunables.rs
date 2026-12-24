@@ -124,8 +124,7 @@ define_tunables! {
         /// assertions baked into them.
         pub debug_adapter_modules: bool,
 
-        /// Whether FACT trampolines may pass identical validated immutable GC
-        /// aggregates zero-copy between GC components.
+        /// Legacy cache discriminator. GC object reuse is required in both modes.
         pub cm_gc_zero_copy: bool,
 
         /// Whether or not lowerings for relaxed simd instructions are forced to

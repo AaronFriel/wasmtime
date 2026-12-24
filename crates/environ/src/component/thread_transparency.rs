@@ -263,9 +263,6 @@ fn trampoline_callable(
         | GcResourceNew { instance, .. }
         | GcResourceRep { instance, .. }
         | GcResourceDrop { instance, .. }
-        | GcHandleRefIndex { instance }
-        | GcHandleRefNew { instance }
-        | GcHandleRefGet { instance }
         | BackpressureInc { instance }
         | BackpressureDec { instance }
         | TaskReturn { instance, .. }

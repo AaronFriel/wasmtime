@@ -290,25 +290,6 @@ impl HandleTable {
         Ok(self.handle_refs.get(i).and_then(|r| r.as_ref()).cloned())
     }
 
-    /// Returns the cached `HandleRef` for slot `idx`, or `None` if `idx == 0` or the
-    /// slot currently has no `HandleRef`. Traps if `idx` is out of bounds of this table.
-    #[cfg(feature = "gc")]
-    pub fn get_handle_ref_in_bounds(
-        &self,
-        idx: u32,
-    ) -> Result<Option<crate::OwnedRooted<crate::ExternRef>>> {
-        if idx == 0 {
-            return Ok(None);
-        }
-        let i = self
-            .handle_index_to_table_index(idx)
-            .ok_or_else(|| crate::format_err!("handle index {idx} out of bounds"))?;
-        if i >= self.slots.len() {
-            bail!("handle index {idx} out of bounds");
-        }
-        Ok(self.handle_refs.get(i).and_then(|r| r.as_ref()).cloned())
-    }
-
     /// Caches `handle_ref` on live slot `idx`, verifying `expected_gen` and that
     /// no `HandleRef` was already attached to this slot.
     #[cfg(feature = "gc")]
@@ -331,17 +312,6 @@ impl HandleTable {
         );
         self.handle_refs[i] = Some(handle_ref);
         Ok(())
-    }
-
-    /// Returns the component resource table type if live slot `idx` is a resource handle.
-    #[cfg(feature = "gc")]
-    pub fn slot_resource_ty(&self, idx: u32) -> Result<Option<TypeResourceTableIndex>> {
-        let i = self.live_slot_index(idx)?;
-        Ok(match &self.slots[i] {
-            VMHandleTableSlot::ResourceOwn { resource, .. }
-            | VMHandleTableSlot::ResourceBorrow { resource, .. } => resource.component_ty(),
-            _ => None,
-        })
     }
 
     fn handle_index_to_table_index(&self, idx: u32) -> Option<usize> {

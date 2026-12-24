@@ -2313,86 +2313,8 @@ pub(crate) mod gc_handles {
         expose_owned_externref(store, &owned)
     }
 
-    #[cfg(feature = "component-model-async")]
-    pub(super) fn box_async_handle_ref_pair(
-        store: &mut dyn VMStore,
-        instance: Instance,
-        runtime_instance: RuntimeComponentInstanceIndex,
-        pair: &ResourcePair,
-    ) -> Result<(u32, u32)> {
-        let read_owned =
-            get_or_alloc_handle_ref_rooted(store, instance, runtime_instance, None, pair.read)?;
-        let write_owned =
-            get_or_alloc_handle_ref_rooted(store, instance, runtime_instance, None, pair.write)?;
-        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-        let mut no_gc = crate::store::AutoAssertNoGc::new(store_opaque);
-        let read_raw = read_owned._to_raw(&mut no_gc)?;
-        let write_raw = write_owned._to_raw(&mut no_gc)?;
-        Ok((read_raw, write_raw))
-    }
 
-    pub(super) fn box_new_handle_ref(
-        store: &mut dyn VMStore,
-        instance: Instance,
-        runtime_instance: RuntimeComponentInstanceIndex,
-        index: u32,
-    ) -> Result<u32> {
-        let (generation, resource_ty) = {
-            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-            if instance
-                .get_cached_handle_ref(store_opaque, runtime_instance, index)?
-                .is_some()
-            {
-                bail!("handle {index} already has a handle-ref");
-            }
-            let generation =
-                instance.handle_table_generation(store_opaque, runtime_instance, index)?;
-            let resource_ty =
-                instance.handle_slot_resource_ty(store_opaque, runtime_instance, index)?;
-            (generation, resource_ty)
-        };
-        let store_id = store.id();
-        let owned = alloc_handle_ref_rooted(
-            store,
-            ComponentHandleRef {
-                store_id,
-                instance_id: Some(instance.id()),
-                runtime_instance: if resource_ty.is_some() {
-                    None
-                } else {
-                    Some(runtime_instance)
-                },
-                ty: resource_ty,
-                index,
-                generation,
-            },
-        )?;
-        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-        instance.set_cached_handle_ref(
-            store_opaque,
-            runtime_instance,
-            index,
-            generation,
-            owned.clone(),
-        )?;
-        expose_owned_externref(store, &owned)
-    }
 
-    pub(super) fn get_handle_ref_in_bounds(
-        store: &mut dyn VMStore,
-        instance: Instance,
-        runtime_instance: RuntimeComponentInstanceIndex,
-        index: u32,
-    ) -> Result<u32> {
-        let owned = {
-            let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-            instance.get_handle_ref_in_bounds(store_opaque, runtime_instance, index)?
-        };
-        match owned {
-            Some(owned) => expose_owned_externref(store, &owned),
-            None => Ok(0),
-        }
-    }
 
     #[cfg(feature = "component-model-async")]
     pub(crate) fn unbox_async_handle_ref(
@@ -2428,37 +2350,6 @@ pub(crate) mod gc_handles {
         Ok(handle_ref.index)
     }
 
-    pub(super) fn unbox_any_handle_ref(
-        store: &mut dyn VMStore,
-        instance: Instance,
-        runtime_instance: RuntimeComponentInstanceIndex,
-        raw: u32,
-    ) -> Result<u32> {
-        let (_, store_opaque) = store.resource_limiter_and_store_opaque();
-        let handle_ref = read_handle_ref(store_opaque, raw)?;
-        ensure!(
-            handle_ref.store_id == store_opaque.id(),
-            "handle belongs to a different store"
-        );
-        ensure!(
-            handle_ref.instance_id == Some(instance.id()),
-            "handle belongs to a different component instance"
-        );
-        let live_gen = if let Some(ty) = handle_ref.ty {
-            instance.resource_handle_generation(store_opaque, ty, handle_ref.index)?
-        } else {
-            ensure!(
-                handle_ref.runtime_instance == Some(runtime_instance),
-                "handle belongs to a different component sub-instance"
-            );
-            instance.handle_table_generation(store_opaque, runtime_instance, handle_ref.index)?
-        };
-        ensure!(
-            live_gen == handle_ref.generation,
-            "stale or dropped handle"
-        );
-        Ok(handle_ref.index)
-    }
 }
 
 fn gc_resource_new(
@@ -2588,90 +2479,12 @@ fn gc_resource_transfer(
     }
 }
 
-fn gc_handle_ref_index(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    handle: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, handle);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        gc_handles::unbox_any_handle_ref(store, instance, caller, handle)
-    }
-}
-
-fn gc_handle_ref_new(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    index: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, index);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        gc_handles::box_new_handle_ref(store, instance, caller, index)
-    }
-}
-
-fn gc_handle_ref_get(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    index: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, index);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        gc_handles::get_handle_ref_in_bounds(store, instance, caller, index)
-    }
-}
-
 #[cfg(all(feature = "gc", feature = "component-model-async"))]
 fn component_types<'a>(store: &'a mut dyn VMStore, instance: Instance) -> &'a ComponentTypes {
     let (_, store_opaque) = store.resource_limiter_and_store_opaque();
     instance.id().get(store_opaque).component().types()
 }
 
-#[cfg(feature = "component-model-async")]
-fn gc_waitable_set_new(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let idx = instance.waitable_set_new(store, caller)?;
-        match gc_handles::box_async_handle_ref(store, instance, caller, idx) {
-            Ok(raw) => Ok(raw),
-            Err(e) => {
-                let _ = instance.waitable_set_drop(store, caller, idx);
-                Err(e)
-            }
-        }
-    }
-}
 
 #[cfg(feature = "component-model-async")]
 unsafe fn gc_waitable_set_wait(
@@ -2690,18 +2503,13 @@ unsafe fn gc_waitable_set_wait(
     #[cfg(feature = "gc")]
     {
         let storage = unsafe { slice::from_raw_parts_mut(storage.cast::<crate::ValRaw>(), storage_len) };
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let set = gc_handles::unbox_async_handle_ref(store, instance, caller, storage[0].get_externref())?;
+        let _ = caller_instance;
+        let set = storage[0].get_u32();
         let (ordinal, handle, result) =
             instance.gc_waitable_set_wait(store, OptionsIndex::from_u32(options), set)?;
-        let handle_ref = if handle == 0 {
-            0
-        } else {
-            gc_handles::box_async_handle_ref(store, instance, caller, handle)?
-        };
         storage[0] = crate::ValRaw::u32(ordinal);
-        storage[1] = crate::ValRaw::u32(result);
-        storage[2] = crate::ValRaw::externref(handle_ref);
+        storage[1] = crate::ValRaw::u32(handle);
+        storage[2] = crate::ValRaw::u32(result);
         Ok(())
     }
 }
@@ -2723,149 +2531,21 @@ unsafe fn gc_waitable_set_poll(
     #[cfg(feature = "gc")]
     {
         let storage = unsafe { slice::from_raw_parts_mut(storage.cast::<crate::ValRaw>(), storage_len) };
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let set = gc_handles::unbox_async_handle_ref(store, instance, caller, storage[0].get_externref())?;
+        let _ = caller_instance;
+        let set = storage[0].get_u32();
         let (ordinal, handle, result) =
             instance.gc_waitable_set_poll(store, OptionsIndex::from_u32(options), set)?;
-        let handle_ref = if handle == 0 {
-            0
-        } else {
-            gc_handles::box_async_handle_ref(store, instance, caller, handle)?
-        };
         storage[0] = crate::ValRaw::u32(ordinal);
-        storage[1] = crate::ValRaw::u32(result);
-        storage[2] = crate::ValRaw::externref(handle_ref);
+        storage[1] = crate::ValRaw::u32(handle);
+        storage[2] = crate::ValRaw::u32(result);
         Ok(())
     }
 }
 
-#[cfg(feature = "component-model-async")]
-fn gc_waitable_set_drop(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    set: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, set);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let set_idx = gc_handles::unbox_async_handle_ref(store, instance, caller, set)?;
-        instance.waitable_set_drop(store, caller, set_idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_waitable_join(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    waitable: u32,
-    set: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, waitable, set);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let waitable_idx = gc_handles::unbox_async_handle_ref(store, instance, caller, waitable)?;
-        let set_idx = if set == 0 {
-            0
-        } else {
-            gc_handles::unbox_async_handle_ref(store, instance, caller, set)?
-        };
-        instance.waitable_join(store, caller, waitable_idx, set_idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_subtask_drop(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    task_id: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, task_id);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let task_idx = gc_handles::unbox_async_handle_ref(store, instance, caller, task_id)?;
-        instance.subtask_drop(store, caller, task_idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_subtask_cancel(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    async_: u8,
-    task_id: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, async_, task_id);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let caller = RuntimeComponentInstanceIndex::from_u32(caller_instance);
-        let task_idx = gc_handles::unbox_async_handle_ref(store, instance, caller, task_id)?;
-        instance.subtask_cancel(store, caller, async_ != 0, task_idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-unsafe fn gc_stream_new(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    _caller_instance: u32,
-    ty: u32,
-    storage: *mut u8,
-    storage_len: usize,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, ty, storage, storage_len);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let storage = unsafe { slice::from_raw_parts_mut(storage.cast::<crate::ValRaw>(), storage_len) };
-        let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let pair = instance.stream_new(store, stream_ty)?;
-        let (read_ref, write_ref) = match gc_handles::box_async_handle_ref_pair(
-            store,
-            instance,
-            table_instance,
-            &pair,
-        ) {
-            Ok(refs) => refs,
-            Err(e) => {
-                let _ = instance.stream_drop_readable(store, stream_ty, pair.read);
-                let _ = store
-                    .component_async_store()
-                    .stream_drop_writable(instance, stream_ty, pair.write);
-                return Err(e);
-            }
-        };
-        storage[0] = crate::ValRaw::externref(read_ref);
-        storage[1] = crate::ValRaw::externref(write_ref);
-        Ok(())
-    }
-}
 
 #[cfg(feature = "component-model-async")]
 unsafe fn gc_stream_read(
@@ -2886,13 +2566,7 @@ unsafe fn gc_stream_read(
     {
         let storage = unsafe { slice::from_raw_parts(storage.cast::<crate::ValRaw>(), storage_len) };
         let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let stream = gc_handles::unbox_async_handle_ref(
-            store,
-            instance,
-            table_instance,
-            storage[0].get_externref(),
-        )?;
+        let stream = storage[0].get_u32();
         let (array_raw, offset, count) = match storage.len() {
             2 => (None, 0, storage[1].get_u32()),
             4 => (Some(storage[1].get_anyref()), storage[2].get_u32(), storage[3].get_u32()),
@@ -2930,13 +2604,7 @@ unsafe fn gc_stream_write(
     {
         let storage = unsafe { slice::from_raw_parts(storage.cast::<crate::ValRaw>(), storage_len) };
         let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let stream = gc_handles::unbox_async_handle_ref(
-            store,
-            instance,
-            table_instance,
-            storage[0].get_externref(),
-        )?;
+        let stream = storage[0].get_u32();
         let (array_raw, offset, count) = match storage.len() {
             2 => (None, 0, storage[1].get_u32()),
             4 => (Some(storage[1].get_anyref()), storage[2].get_u32(), storage[3].get_u32()),
@@ -2955,148 +2623,10 @@ unsafe fn gc_stream_write(
     }
 }
 
-#[cfg(feature = "component-model-async")]
-fn gc_stream_cancel_read(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    ty: u32,
-    async_: u8,
-    reader: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, ty, async_, reader);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, reader)?;
-        instance.stream_cancel_read(
-            store,
-            RuntimeComponentInstanceIndex::from_u32(caller_instance),
-            stream_ty,
-            async_ != 0,
-            idx,
-        )
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_stream_cancel_write(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    ty: u32,
-    async_: u8,
-    writer: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, ty, async_, writer);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, writer)?;
-        instance.stream_cancel_write(
-            store,
-            RuntimeComponentInstanceIndex::from_u32(caller_instance),
-            stream_ty,
-            async_ != 0,
-            idx,
-        )
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_stream_drop_readable(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    _caller_instance: u32,
-    ty: u32,
-    reader: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, ty, reader);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, reader)?;
-        instance.stream_drop_readable(store, stream_ty, idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_stream_drop_writable(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    _caller_instance: u32,
-    ty: u32,
-    writer: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, ty, writer);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let stream_ty = TypeStreamTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[stream_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, writer)?;
-        store.component_async_store().stream_drop_writable(instance, stream_ty, idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-unsafe fn gc_future_new(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    _caller_instance: u32,
-    ty: u32,
-    storage: *mut u8,
-    storage_len: usize,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, ty, storage, storage_len);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let storage = unsafe { slice::from_raw_parts_mut(storage.cast::<crate::ValRaw>(), storage_len) };
-        let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let pair = instance.future_new(store, future_ty)?;
-        let (read_ref, write_ref) = match gc_handles::box_async_handle_ref_pair(
-            store,
-            instance,
-            table_instance,
-            &pair,
-        ) {
-            Ok(refs) => refs,
-            Err(e) => {
-                let _ = instance.future_drop_readable(store, future_ty, pair.read);
-                let _ = store
-                    .component_async_store()
-                    .future_drop_writable(instance, future_ty, pair.write);
-                return Err(e);
-            }
-        };
-        storage[0] = crate::ValRaw::externref(read_ref);
-        storage[1] = crate::ValRaw::externref(write_ref);
-        Ok(())
-    }
-}
 
 #[cfg(feature = "component-model-async")]
 unsafe fn gc_future_read(
@@ -3117,13 +2647,7 @@ unsafe fn gc_future_read(
     {
         let storage = unsafe { slice::from_raw_parts(storage.cast::<crate::ValRaw>(), storage_len) };
         let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let future = gc_handles::unbox_async_handle_ref(
-            store,
-            instance,
-            table_instance,
-            storage[0].get_externref(),
-        )?;
+        let future = storage[0].get_u32();
         let out_struct = match storage.len() {
             1 => None,
             2 => Some(storage[1].get_anyref()),
@@ -3159,13 +2683,7 @@ unsafe fn gc_future_write(
     {
         let storage = unsafe { slice::from_raw_parts(storage.cast::<crate::ValRaw>(), storage_len) };
         let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let future = gc_handles::unbox_async_handle_ref(
-            store,
-            instance,
-            table_instance,
-            storage[0].get_externref(),
-        )?;
+        let future = storage[0].get_u32();
         let val = match storage.len() {
             1 => None,
             2 => Some(storage[1]),
@@ -3182,107 +2700,9 @@ unsafe fn gc_future_write(
     }
 }
 
-#[cfg(feature = "component-model-async")]
-fn gc_future_cancel_read(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    ty: u32,
-    async_: u8,
-    reader: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, ty, async_, reader);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, reader)?;
-        instance.future_cancel_read(
-            store,
-            RuntimeComponentInstanceIndex::from_u32(caller_instance),
-            future_ty,
-            async_ != 0,
-            idx,
-        )
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_future_cancel_write(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    ty: u32,
-    async_: u8,
-    writer: u32,
-) -> Result<u32> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, caller_instance, ty, async_, writer);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, writer)?;
-        instance.future_cancel_write(
-            store,
-            RuntimeComponentInstanceIndex::from_u32(caller_instance),
-            future_ty,
-            async_ != 0,
-            idx,
-        )
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_future_drop_readable(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    _caller_instance: u32,
-    ty: u32,
-    reader: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, ty, reader);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, reader)?;
-        instance.future_drop_readable(store, future_ty, idx)
-    }
-}
 
-#[cfg(feature = "component-model-async")]
-fn gc_future_drop_writable(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    _caller_instance: u32,
-    ty: u32,
-    writer: u32,
-) -> Result<()> {
-    #[cfg(not(feature = "gc"))]
-    {
-        let _ = (store, instance, ty, writer);
-        bail!("GC support is disabled");
-    }
-    #[cfg(feature = "gc")]
-    {
-        let future_ty = TypeFutureTableIndex::from_u32(ty);
-        let table_instance = component_types(store, instance)[future_ty].instance;
-        let idx = gc_handles::unbox_async_handle_ref(store, instance, table_instance, writer)?;
-        store.component_async_store().future_drop_writable(instance, future_ty, idx)
-    }
-}
 
 #[cfg(feature = "component-model-async")]
 fn gc_error_context_new(

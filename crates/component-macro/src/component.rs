@@ -1322,6 +1322,7 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
     let eq;
 
     let count = flags.flags.len();
+    let label_count = count;
 
     match size {
         FlagsSize::Size0 => {
@@ -1727,6 +1728,26 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
                 Ok(Self { #(#field_names,)* })
             }
 
+            fn gc_lift_flat(
+                cx: &mut #internal::LiftContext<'_>,
+                _ty: #internal::InterfaceType,
+                core_tys: &mut core::slice::Iter<'_, #internal::WasmValType>,
+                src: &mut core::slice::Iter<'_, #wt::ValRaw>,
+            ) -> #wt::Result<Self> {
+                let _ = core_tys.next().ok_or_else(|| #wt::format_err!("missing core type during GC lift"))?;
+                let bits = src.next().ok_or_else(|| #wt::format_err!("missing ValRaw during GC lift"))?.get_u32();
+                let mut out = Self::default();
+                #(
+                    out.#field_names = #wt::component::Lift::gc_lift_storage(
+                        cx, #field_interface_type,
+                        #internal::GcLiftStorage::from_flat_raw(
+                            &#internal::WasmValType::I32, #wt::ValRaw::u32(bits),
+                        )?,
+                    )?;
+                )*
+                Ok(out)
+            }
+
             fn gc_lift_storage(
                 cx: &mut #internal::LiftContext<'_>,
                 _ty: #internal::InterfaceType,
@@ -1736,6 +1757,9 @@ pub fn expand_flags(flags: &Flags) -> Result<TokenStream> {
                     0 => Ok(Self::default()),
                     1 => {
                         let bits = storage.as_u32()?;
+                        if bits.checked_shr(#label_count as u32).unwrap_or(0) != 0 {
+                            #wt::bail!("invalid GC flags value {}", bits);
+                        }
                         let mut out = Self::default();
                         #(
                             out.#field_names = #wt::component::Lift::gc_lift_storage(

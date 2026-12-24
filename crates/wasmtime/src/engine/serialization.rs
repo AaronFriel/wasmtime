@@ -36,7 +36,8 @@ use object::{
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, obj};
 
-const VERSION: u8 = 0;
+// The GC trampoline layout changed within the same 53.0.0-dev version.
+const VERSION: u8 = 1;
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
 /// `engine` provided.

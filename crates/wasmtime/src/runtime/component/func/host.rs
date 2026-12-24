@@ -599,28 +599,6 @@ where
         )?;
 
         storage[0].write(ValRaw::u32(rc));
-        #[cfg(feature = "gc")]
-        if is_gc {
-            let status = rc & 0xF;
-            let handle_ref = if status == (crate::component::concurrent::Status::Returned as u32) {
-                0
-            } else {
-                let caller_instance = instance
-                    .id()
-                    .get(store.0)
-                    .component()
-                    .env_component()
-                    .options[options]
-                    .instance;
-                crate::runtime::vm::component::gc_handles::box_async_handle_ref(
-                    store.0,
-                    instance,
-                    caller_instance,
-                    rc >> 4,
-                )?
-            };
-            storage[1].write(ValRaw::externref(handle_ref));
-        }
 
         Ok(())
     }
