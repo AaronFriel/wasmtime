@@ -140,6 +140,33 @@ pub struct CallContext {
 }
 
 impl CallContext {
+    /// The lent handles, as (index, resource table) with no table for the
+    /// host's own, and the number of borrows received.
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn snapshot(&self) -> (Vec<(u32, Option<u32>)>, u32) {
+        let lenders = self
+            .lenders
+            .iter()
+            .map(|l| match l {
+                TypedResourceIndex::Host(i) => (*i, None),
+                TypedResourceIndex::Component { index, ty } => (*index, Some(ty.as_u32())),
+            })
+            .collect();
+        (lenders, self.borrow_count)
+    }
+
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn restore(&mut self, lenders: &[(u32, u32)], borrows: u32) -> Result<()> {
+        for &(index, ty) in lenders {
+            self.lenders.push(TypedResourceIndex::Component {
+                index,
+                ty: TypeResourceTableIndex::from_u32(ty),
+            })?;
+        }
+        self.borrow_count = borrows;
+        Ok(())
+    }
+
     #[cfg_attr(
         not(feature = "component-model-async"),
         expect(dead_code, reason = "only used with component-model-async")

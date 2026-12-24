@@ -180,6 +180,12 @@ impl VMScope {
         }
     }
 
+    /// The concurrent guest task this is the scope of, if it is one.
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn guest_task(&self) -> Option<u32> {
+        (self.kind == Self::KIND_ID).then_some(self.id)
+    }
+
     /// A concurrent host-task scope.
     #[cfg_attr(
         not(feature = "component-model-async"),

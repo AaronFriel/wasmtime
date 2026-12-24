@@ -157,6 +157,81 @@ impl HandleTable {
         }
     }
 
+    /// The free list's head and every slot, for a snapshot. A table which has
+    /// given out references has state a snapshot does not carry.
+    pub fn raw_slots(&self) -> Result<(u32, crate::prelude::Vec<VMHandleTableSlot>)> {
+        if !self.generations.is_empty() {
+            bail!("not now: handles are held as references");
+        }
+        let slots = self
+            .slots
+            .iter()
+            .map(|slot| {
+                Ok(match slot {
+                    VMHandleTableSlot::Free { next } => VMHandleTableSlot::Free { next: *next },
+                    VMHandleTableSlot::ResourceOwn {
+                        resource,
+                        lend_count,
+                    } => VMHandleTableSlot::ResourceOwn {
+                        resource: *resource,
+                        lend_count: *lend_count,
+                    },
+                    VMHandleTableSlot::ResourceBorrow {
+                        resource,
+                        scope,
+                        lend_count,
+                    } => VMHandleTableSlot::ResourceBorrow {
+                        resource: *resource,
+                        scope: *scope,
+                        lend_count: *lend_count,
+                    },
+                    VMHandleTableSlot::Stream { rep, ty, state } => VMHandleTableSlot::Stream {
+                        rep: *rep,
+                        ty: *ty,
+                        state: VMTransmitLocalState {
+                            kind: state.kind,
+                            done: state.done,
+                        },
+                    },
+                    VMHandleTableSlot::WaitableSet { rep } => {
+                        VMHandleTableSlot::WaitableSet { rep: *rep }
+                    }
+                    VMHandleTableSlot::HostTask { rep } => {
+                        VMHandleTableSlot::HostTask { rep: *rep }
+                    }
+                    VMHandleTableSlot::GuestThread { rep } => {
+                        VMHandleTableSlot::GuestThread { rep: *rep }
+                    }
+                    other => bail!("not now: it holds a handle of a kind not carried: {other:?}"),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok((self.next, slots))
+    }
+
+    /// Fills an empty table with slots whose free list the caller has checked.
+    /// The table must be published again if compiled code reads it.
+    pub fn load_slots(
+        &mut self,
+        counter: &mut HandleCounter,
+        next: u32,
+        slots: crate::prelude::Vec<VMHandleTableSlot>,
+    ) -> Result<()> {
+        if !self.slots.is_empty() {
+            bail!("the handle table of a fresh instance is not empty");
+        }
+        if !counter.has_room(slots.len()) {
+            bail!("cannot allocate another handle: store handle limit exceeded");
+        }
+        self.slots.reserve_exact(slots.len())?;
+        for slot in slots {
+            counter.used += 1;
+            self.slots.push(slot)?;
+        }
+        self.next = next;
+        Ok(())
+    }
+
     /// Returns whether or not this table is empty.
     pub fn is_empty(&self) -> bool {
         self.slots
@@ -879,6 +954,26 @@ pub struct ThreadHandleTable(HandleTable);
 
 #[cfg(feature = "component-model-async")]
 impl ThreadHandleTable {
+    /// See [`HandleTable::is_empty`].
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// See [`HandleTable::raw_slots`].
+    pub fn raw_slots(&self) -> Result<(u32, crate::prelude::Vec<VMHandleTableSlot>)> {
+        self.0.raw_slots()
+    }
+
+    /// See [`HandleTable::load_slots`].
+    pub fn load_slots(
+        &mut self,
+        counter: &mut HandleCounter,
+        next: u32,
+        slots: crate::prelude::Vec<VMHandleTableSlot>,
+    ) -> Result<()> {
+        self.0.load_slots(counter, next, slots)
+    }
+
     /// Inserts the guest thread `rep` into this table, returning the index it
     /// now resides at.
     pub fn guest_thread_insert(&mut self, counter: &mut HandleCounter, rep: u32) -> Result<u32> {

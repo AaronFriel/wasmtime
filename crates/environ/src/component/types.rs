@@ -340,6 +340,21 @@ impl TypeTrace for ComponentTypes {
 }
 
 impl ComponentTypes {
+    /// How many function types there are.
+    pub fn num_functions(&self) -> usize {
+        self.functions.len()
+    }
+
+    /// How many resource tables there are.
+    pub fn num_resource_tables(&self) -> usize {
+        self.resource_tables.len()
+    }
+
+    /// How many stream tables there are.
+    pub fn num_stream_tables(&self) -> usize {
+        self.stream_tables.len()
+    }
+
     /// Returns whether the resource that `ty` points to is owned by the very
     /// instance that `ty` itself belongs to.
     pub fn resource_owned_by_own_instance(
