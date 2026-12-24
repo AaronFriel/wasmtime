@@ -2,85 +2,62 @@
 ;;! multi_memory = true
 ;;! gc = true
 
-;; Tests for component model `variant` under the GC data model:
-;; - payload-free `variant` (scalar `i32` on stack, packed `i8` in structs/arrays)
-;; - payload-bearing `variant` (`rec` group `[base, case_0, ...]` subtyping)
-;; - GC <-> GC, Linear <-> GC, GC <-> Linear
-;; - invalid discriminant and forged case subtype (`ref.cast`) traps
-
-;; 1. Payload-free variant (top-level & packed in record), plus invalid discriminant trap.
+;; Variants always use a base struct and one subtype per case, including
+;; variants with no payload. Enums retain their packed integer representation.
 (component
   (type $color' (variant (case "red") (case "green") (case "blue")))
   (export $color "color" (type $color'))
-
   (component $Callee
     (import "color" (type $c (eq $color)))
-    (type $b' (record (field "c" $c) (field "v" u32)))
-    (export $b "b" (type $b'))
     (core module $m
-      (func (export "echo-color") (param i32) (result i32) local.get 0)
-      (func (export "echo-box") (param i32 i32) (result i32 i32)
-        local.get 0
-        local.get 1)
-    )
-    (core instance $i (instantiate $m))
-    (func (export "echo-color") (param "c" $c) (result $c)
-      (canon lift (core func $i "echo-color") gc))
-    (func (export "echo-box") (param "b" $b) (result $b)
-      (canon lift (core func $i "echo-box") gc))
-  )
-
-  (instance $cal (instantiate $Callee (with "color" (type $color))))
-  (alias export $cal "echo-color" (func $echo_color))
-  (alias export $cal "echo-box" (func $echo_box))
-
-  (core type $sig_color (func (param i32) (result i32)))
-  (core type $sig_box (func (param i32 i32) (result i32 i32)))
-  (core func $l_color (canon lower (func $echo_color) gc (core-type $sig_color)))
-  (core func $l_box (canon lower (func $echo_box) gc (core-type $sig_box)))
-
-  ;; Packed i8 inside list<color>
-  (component $ListCallee
-    (import "color" (type $c (eq $color)))
-    (core module $m
-      (type $arr (array i8))
+      (rec
+        (type $v (sub (struct (field i8))))
+        (type $v0 (sub final $v (struct (field i8))))
+        (type $v1 (sub final $v (struct (field i8))))
+        (type $v2 (sub final $v (struct (field i8)))))
+      (type $arr (array (ref $v)))
+      (func (export "echo") (param (ref $v)) (result (ref $v)) local.get 0)
       (func (export "echo-list") (param (ref $arr)) (result (ref $arr)) local.get 0))
     (core instance $i (instantiate $m))
+    (func (export "echo") (param "c" $c) (result $c)
+      (canon lift (core func $i "echo") gc))
     (func (export "echo-list") (param "xs" (list $c)) (result (list $c))
-      (canon lift (core func $i "echo-list") gc))
-  )
-  (instance $lc (instantiate $ListCallee (with "color" (type $color))))
-  (alias export $lc "echo-list" (func $echo_list))
-  (core type $arr_i8 (array i8))
-  (core type $sig_list (func (param (ref $arr_i8)) (result (ref $arr_i8))))
-  (core func $l_list (canon lower (func $echo_list) gc (core-type $sig_list)))
-
+      (canon lift (core func $i "echo-list") gc)))
+  (instance $cal (instantiate $Callee (with "color" (type $color))))
+  (alias export $cal "echo" (func $echo))
+  (alias export $cal "echo-list" (func $echo_list))
+  (core rec
+    (type $v (sub (struct (field i8))))
+    (type $v0 (sub final $v (struct (field i8))))
+    (type $v1 (sub final $v (struct (field i8))))
+    (type $v2 (sub final $v (struct (field i8)))))
+  (core type $arr (array (ref $v)))
+  (core type $sig (func (param (ref $v)) (result (ref $v))))
+  (core type $list_sig (func (param (ref $arr)) (result (ref $arr))))
+  (core func $l (canon lower (func $echo) gc (core-type $sig)))
+  (core func $ll (canon lower (func $echo_list) gc (core-type $list_sig)))
   (core module $m
-    (type $arr_i8 (array i8))
-    (import "" "color" (func $color (param i32) (result i32)))
-    (import "" "box" (func $box (param i32 i32) (result i32 i32)))
-    (import "" "list" (func $list (param (ref $arr_i8)) (result (ref $arr_i8))))
-
+    (rec
+      (type $v (sub (struct (field i8))))
+      (type $v0 (sub final $v (struct (field i8))))
+      (type $v1 (sub final $v (struct (field i8))))
+      (type $v2 (sub final $v (struct (field i8)))))
+    (type $arr (array (ref $v)))
+    (import "" "echo" (func $echo (param (ref $v)) (result (ref $v))))
+    (import "" "list" (func $list (param (ref $arr)) (result (ref $arr))))
     (func (export "test-ok") (result i32)
-      (local $xs (ref $arr_i8))
-      (if (i32.ne (call $color (i32.const 2)) (i32.const 2)) (then (unreachable)))
-      (call $box (i32.const 1) (i32.const 42))
-      (if (i32.ne (i32.const 42)) (then (unreachable)))
-      (if (i32.ne (i32.const 1)) (then (unreachable)))
-      (local.set $xs (call $list (array.new_fixed $arr_i8 3 (i32.const 0) (i32.const 1) (i32.const 2))))
-      (array.get_u $arr_i8 (local.get $xs) (i32.const 2)))
-
+      (local $v (ref $v))
+      (local.set $v (call $echo (struct.new $v2 (i32.const 2))))
+      (drop (ref.cast (ref $v2) (local.get $v)))
+      (struct.get_u $v 0 (array.get $arr
+        (call $list (array.new_fixed $arr 1 (local.get $v))) (i32.const 0))))
     (func (export "bad-disc") (result i32)
-      (call $color (i32.const 3)))
-  )
+      (drop (call $echo (struct.new $v0 (i32.const 3))))
+      (i32.const 0)))
   (core instance $mi (instantiate $m
-    (with "" (instance
-      (export "color" (func $l_color))
-      (export "box" (func $l_box))
-      (export "list" (func $l_list))))))
+    (with "" (instance (export "echo" (func $l)) (export "list" (func $ll))))))
   (func (export "test-ok") (result s32) (canon lift (core func $mi "test-ok") gc))
-  (func (export "bad-disc") (result s32) (canon lift (core func $mi "bad-disc") gc))
-)
+  (func (export "bad-disc") (result s32) (canon lift (core func $mi "bad-disc") gc)))
 (assert_return (invoke "test-ok") (s32.const 2))
 (assert_trap (invoke "bad-disc") "invalid variant discriminant")
 

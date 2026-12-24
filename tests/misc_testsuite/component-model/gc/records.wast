@@ -186,11 +186,11 @@
     (canon lift (core func $i "get_perms") gc))
 )
 
-;; Non-zero `bool` (2) is canonicalized to `1`; unused flag bits (0xff) masked to `3`.
+;; GC heap bools and flags use canonical bit patterns.
 (assert_return
   (invoke "get-bool"
-    (u32.const 2) (u32.const 255) (s32.const -42) (u32.const 65535) (s32.const -300)
-    (u64.const 99) (f64.const 2.5) (u32.const 97) (u32.const 1) (u32.const 255))
+    (u32.const 1) (u32.const 255) (s32.const -42) (u32.const 65535) (s32.const -300)
+    (u64.const 99) (f64.const 2.5) (u32.const 97) (u32.const 1) (u32.const 3))
   (u32.const 1))
 (assert_return
   (invoke "get-s8"
@@ -210,7 +210,7 @@
 (assert_return
   (invoke "get-perms"
     (u32.const 0) (u32.const 0) (s32.const 0) (u32.const 0) (s32.const 0)
-    (u64.const 0) (f64.const 0) (u32.const 97) (u32.const 0) (u32.const 255))
+    (u64.const 0) (f64.const 0) (u32.const 97) (u32.const 0) (u32.const 3))
   (u32.const 3))
 
 ;; Invalid char and invalid enum discriminant inside GC record must trap.
@@ -219,6 +219,59 @@
     (u32.const 0) (u32.const 0) (s32.const 0) (u32.const 0) (s32.const 0)
     (u64.const 0) (f64.const 0) (u32.const 0xd800) (u32.const 0) (u32.const 0))
   "invalid `char` bit pattern")
+
+;; Each malformed heap value gets a fresh component instance after a trap.
+(component
+  (component $A
+    (type $r' (record (field "value" bool)))
+    (export $r "r" (type $r'))
+    (core module $m
+      (type $record (struct (field i8)))
+      (type $array (array (ref $record)))
+      (func (export "echo") (param (ref $array)) (result (ref $array)) local.get 0))
+    (core instance $i (instantiate $m))
+    (func (export "echo") (param "x" (list $r)) (result (list $r))
+      (canon lift (core func $i "echo") gc)))
+  (instance $a (instantiate $A))
+  (alias export $a "echo" (func $echo))
+  (core func $lower (canon lower (func $echo) gc))
+  (core module $m
+    (type $record (struct (field i8)))
+    (type $array (array (ref $record)))
+    (import "" "echo" (func $echo (param (ref $array)) (result (ref $array))))
+    (func (export "bad-bool") (result i32)
+      (drop (call $echo (array.new_fixed $array 1 (struct.new $record (i32.const 2)))))
+      (i32.const 0)))
+  (core instance $i (instantiate $m (with "" (instance (export "echo" (func $lower))))))
+  (func (export "bad-bool") (result s32) (canon lift (core func $i "bad-bool") gc)))
+(assert_trap (invoke "bad-bool") "unreachable")
+
+(component
+  (component $A
+    (type $flags' (flags "read" "write"))
+    (export $flags "flags" (type $flags'))
+    (type $r' (record (field "value" $flags)))
+    (export $r "r" (type $r'))
+    (core module $m
+      (type $record (struct (field i8)))
+      (type $array (array (ref $record)))
+      (func (export "echo") (param (ref $array)) (result (ref $array)) local.get 0))
+    (core instance $i (instantiate $m))
+    (func (export "echo") (param "x" (list $r)) (result (list $r))
+      (canon lift (core func $i "echo") gc)))
+  (instance $a (instantiate $A))
+  (alias export $a "echo" (func $echo))
+  (core func $lower (canon lower (func $echo) gc))
+  (core module $m
+    (type $record (struct (field i8)))
+    (type $array (array (ref $record)))
+    (import "" "echo" (func $echo (param (ref $array)) (result (ref $array))))
+    (func (export "bad-flags") (result i32)
+      (drop (call $echo (array.new_fixed $array 1 (struct.new $record (i32.const 4)))))
+      (i32.const 0)))
+  (core instance $i (instantiate $m (with "" (instance (export "echo" (func $lower))))))
+  (func (export "bad-flags") (result s32) (canon lift (core func $i "bad-flags") gc)))
+(assert_trap (invoke "bad-flags") "unreachable")
 
 (component
   (type $color (enum "red" "green" "blue"))
@@ -445,7 +498,7 @@
       (if (i32.ne (i32.const 0xfffff)) (then (unreachable)))
       (if (i32.ne (i32.const 123)) (then (unreachable)))
       (local.set $out
-        (call $flist (array.new_fixed $arr 1 (struct.new $s (i32.const 99) (i32.const -1)))))
+        (call $flist (array.new_fixed $arr 1 (struct.new $s (i32.const 99) (i32.const 0xfffff)))))
       (i32.add
         (struct.get $s 0 (array.get $arr (local.get $out) (i32.const 0)))
         (struct.get $s 1 (array.get $arr (local.get $out) (i32.const 0))))))

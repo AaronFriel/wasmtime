@@ -174,7 +174,7 @@ fn wide_gc_outlining_flattened_record_and_scalar_fields() -> Result<()> {
     for i in 0..n {
         write!(rec_fields, "(field \"c{i}\" char) (field \"f{i}\" $f20) ").unwrap();
         struct_fields.push_str("(field i32) (field i32) ");
-        write!(struct_args, "i32.const 97\ni32.const -1\n").unwrap();
+        write!(struct_args, "i32.const 97\ni32.const 0xfffff\n").unwrap();
     }
 
     let mut var_cases = String::new();
@@ -275,9 +275,11 @@ fn wide_gc_outlining_flattened_record_and_scalar_fields() -> Result<()> {
     let instance = linker.instantiate(&mut store, &component)?;
     let g = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "g")?;
     assert_eq!(g.call(&mut store, (0x1_0000_0000u64 as u32 | 0x5a,))?, (0x5a,));
-    assert_eq!(g.call(&mut store, (0xffff_ffffu32,))?, (0xfffff,));
+    assert_eq!(g.call(&mut store, (0xfffffu32,))?, (0xfffff,));
     let g_stack = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "g-stack")?;
     assert_eq!(g_stack.call(&mut store, (0xffff_ffffu32,))?, (0xfffff,));
+    // Flat flags mask excess bits, while invalid stored flags trap.
+    g.call(&mut store, (0xffff_ffffu32,)).unwrap_err();
 
     Ok(())
 }
@@ -466,7 +468,7 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (local.set $in (struct.new $c_ov {ov_struct_args}))
       (ref.eq (local.get $in) (call $ov (struct.new $c_ov_params (local.get $in)))))
 
-    (func (export "eq-non-eligible") (result i32)
+    (func (export "eq-validated") (result i32)
       (local $b (ref $u8_arr))
       (local $s (ref $u8_arr))
       (local $vr (ref $v))
@@ -474,12 +476,12 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (local $bo (ref $u8_arr))
       (local $fs (ref $f32_arr))
       (local $fso (ref $f32_arr))
-      (local.set $b (array.new_fixed $u8_arr 2 (i32.const 0) (i32.const 255)))
+      (local.set $b (array.new_fixed $u8_arr 2 (i32.const 0) (i32.const 1)))
       (local.set $bo (call $bools (local.get $b)))
-      ;; Canonicalization 255 -> 1 must always run even under zero_copy=true.
+      ;; Reuse preserves the validated boolean.
       (if (i32.ne (array.get_u $u8_arr (local.get $bo) (i32.const 1)) (i32.const 1))
         (then (unreachable)))
-      ;; `list<f32>` must still copy (`ref.eq == 0`) even under `zero_copy=true`.
+      ;; A reused float list retains its original NaN payload.
       (local.set $fs (array.new_fixed $f32_arr 1 (f32.reinterpret_i32 (i32.const 0x7fc0_0001))))
       (local.set $fso (call $f32s (local.get $fs)))
       (if (i32.ne (i32.reinterpret_f32 (array.get $f32_arr (local.get $fso) (i32.const 0))) (i32.const 0x7fc0_0001))
@@ -487,11 +489,11 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
       (local.set $s (array.new_fixed $u8_arr 2 (i32.const 0x6f) (i32.const 0x6b)))
       (local.set $vr (struct.new $v1 (i32.const 1) (i32.const 42)))
       (local.set $f4 (array.new_fixed $u8_arr 4 (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)))
-      (i32.or
-        (i32.or (ref.eq (local.get $b) (local.get $bo))
+      (i32.and
+        (i32.and (ref.eq (local.get $b) (local.get $bo))
                 (ref.eq (local.get $s) (call $str (local.get $s))))
-        (i32.or
-          (i32.or (ref.eq (local.get $vr) (call $var (local.get $vr)))
+        (i32.and
+          (i32.and (ref.eq (local.get $vr) (call $var (local.get $vr)))
                   (ref.eq (local.get $f4) (call $fixed4 (local.get $f4))))
           (ref.eq (local.get $fs) (local.get $fso)))))
 
@@ -516,7 +518,7 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
   (func (export "eq-nested-pair") (result s32) (canon lift (core func $mi "eq-nested-pair") gc))
   (func (export "eq-pairs") (result s32) (canon lift (core func $mi "eq-pairs") gc))
   (func (export "eq-ov") (result s32) (canon lift (core func $mi "eq-ov") gc))
-  (func (export "eq-non-eligible") (result s32) (canon lift (core func $mi "eq-non-eligible") gc))
+  (func (export "eq-validated") (result s32) (canon lift (core func $mi "eq-validated") gc))
   (func (export "bad-char") (result s32) (canon lift (core func $mi "bad-char") gc))
 )
 "#
@@ -535,14 +537,14 @@ fn zero_copy_gc_passthrough_ab_toggle() -> Result<()> {
         let mut store = Store::new(&engine, ());
         let instance = linker.instantiate(&mut store, &parsed)?;
 
-        let expected = i32::from(zero_copy);
+        let expected = 1;
         for name in ["eq-bytes", "eq-nested-pair", "eq-pairs", "eq-ov"] {
             let f = instance.get_typed_func::<(), (i32,)>(&mut store, name)?;
             assert_eq!(f.call(&mut store, ())?, (expected,), "zero_copy={zero_copy} fn={name}");
         }
-        // Validated types ALWAYS copy (`ref.eq == 0`) regardless of toggle.
-        let non_elig = instance.get_typed_func::<(), (i32,)>(&mut store, "eq-non-eligible")?;
-        assert_eq!(non_elig.call(&mut store, ())?, (0,), "zero_copy={zero_copy} fn=eq-non-eligible");
+        // Validation still runs before reusing immutable aggregates.
+        let validated = instance.get_typed_func::<(), (i32,)>(&mut store, "eq-validated")?;
+        assert_eq!(validated.call(&mut store, ())?, (1,), "zero_copy={zero_copy} fn=eq-validated");
         let bad_char = instance.get_typed_func::<(), (i32,)>(&mut store, "bad-char")?;
         let err = bad_char.call(&mut store, ()).unwrap_err();
         assert!(
@@ -862,10 +864,8 @@ fn codex8_nested_list_zero_copy_runs_inner_len_check() -> Result<()> {
 
         let check_nested = instance.get_typed_func::<(), (i32,)>(&mut store, "check-nested")?;
         let check_wrap = instance.get_typed_func::<(), (i32,)>(&mut store, "check-wrap")?;
-        // Under zero_copy=true, outer `list<list<u8>>` and outer boxed `record { ..., buf: list<u8> }`
-        // must STILL walk their elements/fields (`bit 0 == 0`) so inner `MAX_LIST_BYTE_LENGTH`
-        // checks run, while the inner `list<u8>` itself preserves identity (`bit 1 == 1`).
-        let expected = if zero_copy { 0b10 } else { 0b00 };
+        // Both the enclosing object and its validated child retain identity.
+        let expected = 0b11;
         assert_eq!(check_nested.call(&mut store, ())?, (expected,));
         assert_eq!(check_wrap.call(&mut store, ())?, (expected,));
     }
@@ -873,7 +873,7 @@ fn codex8_nested_list_zero_copy_runs_inner_len_check() -> Result<()> {
 }
 
 #[test]
-fn r4_bulk_memcpy_gc_list_copy_roundtrip() -> Result<()> {
+fn gc_list_reuse_roundtrip() -> Result<()> {
     let component = r#"
 (component
   (component $Callee
@@ -914,7 +914,7 @@ fn r4_bulk_memcpy_gc_list_copy_roundtrip() -> Result<()> {
 
         (local.set $in8 (array.new_fixed $u8_arr 5 (i32.const 10) (i32.const 20) (i32.const 30) (i32.const 40) (i32.const 255)))
         (local.set $out8 (call $u8s (local.get $in8)))
-        (if (ref.eq (local.get $in8) (local.get $out8)) (then (return (i32.const 1))))
+        (if (i32.eqz (ref.eq (local.get $in8) (local.get $out8))) (then (return (i32.const 1))))
         (if (i32.ne (array.get_u $u8_arr (local.get $out8) (i32.const 0)) (i32.const 10)) (then (return (i32.const 2))))
         (if (i32.ne (array.get_u $u8_arr (local.get $out8) (i32.const 4)) (i32.const 255)) (then (return (i32.const 3))))
 
@@ -924,14 +924,14 @@ fn r4_bulk_memcpy_gc_list_copy_roundtrip() -> Result<()> {
 
         (local.set $in32 (array.new_fixed $u32_arr 3 (i32.const 0x11223344) (i32.const -1) (i32.const 0x76543210)))
         (local.set $out32 (call $u32s (local.get $in32)))
-        (if (ref.eq (local.get $in32) (local.get $out32)) (then (return (i32.const 5))))
+        (if (i32.eqz (ref.eq (local.get $in32) (local.get $out32))) (then (return (i32.const 5))))
         (if (i32.ne (array.get $u32_arr (local.get $out32) (i32.const 0)) (i32.const 0x11223344)) (then (return (i32.const 6))))
         (if (i32.ne (array.get $u32_arr (local.get $out32) (i32.const 1)) (i32.const -1)) (then (return (i32.const 7))))
         (if (i32.ne (array.get $u32_arr (local.get $out32) (i32.const 2)) (i32.const 0x76543210)) (then (return (i32.const 8))))
 
         (local.set $in64 (array.new_fixed $f64_arr 2 (f64.const 1.5) (f64.const -2.25)))
         (local.set $out64 (call $f64s (local.get $in64)))
-        (if (ref.eq (local.get $in64) (local.get $out64)) (then (return (i32.const 9))))
+        (if (i32.eqz (ref.eq (local.get $in64) (local.get $out64))) (then (return (i32.const 9))))
         (if (f64.ne (array.get $f64_arr (local.get $out64) (i32.const 0)) (f64.const 1.5)) (then (return (i32.const 10))))
         (if (f64.ne (array.get $f64_arr (local.get $out64) (i32.const 1)) (f64.const -2.25)) (then (return (i32.const 11))))
 

@@ -3,7 +3,7 @@
 ;;! gc = true
 
 ;; Tests for component model `result` types under the GC data model:
-;; - payload-free `result` (scalar `i32` on stack, packed `i8` in struct/array)
+;; - payload-free `result` (base struct and two case subtypes)
 ;; - `result<u32>` (ok payload, unit err)
 ;; - `result<_, string>` (unit ok, err payload)
 ;; - `result<u32, string>` (both payloads, GC <-> GC and Linear <-> GC)
@@ -13,7 +13,11 @@
   (component $GcCallee
     (core module $m
       (type $u8 (array i8))
-      (type $arr_res0 (array i8))
+      (rec
+        (type $r_unit (sub (struct (field i8))))
+        (type $r_unit_0 (sub final $r_unit (struct (field i8))))
+        (type $r_unit_1 (sub final $r_unit (struct (field i8)))))
+      (type $arr_res0 (array (ref $r_unit)))
       (rec
         (type $r_ok (sub (struct (field i8))))
         (type $r_ok_0 (sub final $r_ok (struct (field i8) (field i32))))
@@ -30,7 +34,7 @@
         (type $r_both_1 (sub final $r_both (struct (field i8) (field (ref $u8)))))
       )
 
-      (func (export "echo-unit") (param i32) (result i32) local.get 0)
+      (func (export "echo-unit") (param (ref $r_unit)) (result (ref $r_unit)) local.get 0)
       (func (export "echo-unit-list") (param (ref $arr_res0)) (result (ref $arr_res0)) local.get 0)
       (func (export "echo-ok") (param (ref $r_ok)) (result (ref $r_ok)) local.get 0)
       (func (export "echo-err") (param (ref $r_err)) (result (ref $r_err)) local.get 0)
@@ -79,7 +83,11 @@
   (alias export $lin "echo-both" (func $lin_both))
 
   (core type $u8 (array i8))
-  (core type $arr_res0 (array i8))
+  (core rec
+    (type $r_unit (sub (struct (field i8))))
+    (type $r_unit_0 (sub final $r_unit (struct (field i8))))
+    (type $r_unit_1 (sub final $r_unit (struct (field i8)))))
+  (core type $arr_res0 (array (ref $r_unit)))
   (core rec
     (type $r_ok (sub (struct (field i8))))
     (type $r_ok_0 (sub final $r_ok (struct (field i8) (field i32))))
@@ -96,7 +104,7 @@
     (type $r_both_1 (sub final $r_both (struct (field i8) (field (ref $u8)))))
   )
 
-  (core type $sig_unit (func (param i32) (result i32)))
+  (core type $sig_unit (func (param (ref $r_unit)) (result (ref $r_unit))))
   (core type $sig_unit_list (func (param (ref $arr_res0)) (result (ref $arr_res0))))
   (core type $sig_ok (func (param (ref $r_ok)) (result (ref $r_ok))))
   (core type $sig_err (func (param (ref $r_err)) (result (ref $r_err))))
@@ -111,7 +119,11 @@
 
   (core module $m
     (type $u8 (array i8))
-    (type $arr_res0 (array i8))
+    (rec
+        (type $r_unit (sub (struct (field i8))))
+        (type $r_unit_0 (sub final $r_unit (struct (field i8))))
+        (type $r_unit_1 (sub final $r_unit (struct (field i8)))))
+      (type $arr_res0 (array (ref $r_unit)))
     (rec
       (type $r_ok (sub (struct (field i8))))
       (type $r_ok_0 (sub final $r_ok (struct (field i8) (field i32))))
@@ -128,7 +140,7 @@
       (type $r_both_1 (sub final $r_both (struct (field i8) (field (ref $u8)))))
     )
 
-    (import "" "unit" (func $unit (param i32) (result i32)))
+    (import "" "unit" (func $unit (param (ref $r_unit)) (result (ref $r_unit))))
     (import "" "unit_list" (func $unit_list (param (ref $arr_res0)) (result (ref $arr_res0))))
     (import "" "ok" (func $ok (param (ref $r_ok)) (result (ref $r_ok))))
     (import "" "err" (func $err (param (ref $r_err)) (result (ref $r_err))))
@@ -140,10 +152,11 @@
       (local $o2 (ref $r_err))
       (local $o3 (ref $r_both))
       (local $ul (ref $arr_res0))
-      (if (i32.ne (call $unit (i32.const 0)) (i32.const 0)) (then (unreachable)))
-      (if (i32.ne (call $unit (i32.const 1)) (i32.const 1)) (then (unreachable)))
-      (local.set $ul (call $unit_list (array.new_fixed $arr_res0 2 (i32.const 0) (i32.const 1))))
-      (if (i32.ne (array.get_u $arr_res0 (local.get $ul) (i32.const 1)) (i32.const 1)) (then (unreachable)))
+      (drop (ref.cast (ref $r_unit_0) (call $unit (struct.new $r_unit_0 (i32.const 0)))))
+      (drop (ref.cast (ref $r_unit_1) (call $unit (struct.new $r_unit_1 (i32.const 1)))))
+      (local.set $ul (call $unit_list (array.new_fixed $arr_res0 2
+        (struct.new $r_unit_0 (i32.const 0)) (struct.new $r_unit_1 (i32.const 1)))))
+      (drop (ref.cast (ref $r_unit_1) (array.get $arr_res0 (local.get $ul) (i32.const 1))))
 
       (local.set $o1 (call $ok (struct.new $r_ok_0 (i32.const 0) (i32.const 55))))
       (if (i32.ne (struct.get $r_ok_0 1 (ref.cast (ref $r_ok_0) (local.get $o1))) (i32.const 55)) (then (unreachable)))
@@ -162,7 +175,8 @@
       (array.get_u $u8 (struct.get $r_both_1 1 (ref.cast (ref $r_both_1) (local.get $o3))) (i32.const 0)))
 
     (func (export "bad-disc") (result i32)
-      (call $unit (i32.const 2)))
+      (drop (call $unit (struct.new $r_unit_0 (i32.const 2))))
+      (i32.const 0))
   )
 
   (core instance $mi (instantiate $m

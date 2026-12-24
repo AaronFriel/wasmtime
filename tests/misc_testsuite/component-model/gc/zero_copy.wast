@@ -3,11 +3,8 @@
 ;;! multi_memory = true
 ;;! gc = true
 
-;; Baseline (`cm_gc_zero_copy = false` by default) identity (`ref.eq`) checks:
-;; GC->GC crossings copy validated values across component boundaries, so
-;; `ref.eq` returns `0` for `list<u8>`, nested `record`, `list<record>`, and
-;; overflow `record`, as well as non-eligible validated types (`list<bool>`,
-;; `list<char>`, `string`, `variant`, `list<u8, 4>`).
+;; GC-to-GC identity must preserve the validated source object. This includes
+;; nested records, booleans, strings, variants and fixed-length lists.
 
 (component
   (component $Callee
@@ -132,7 +129,11 @@
       (local.set $in (array.new_fixed $c_pair_arr 1 (struct.new $c_pair (i32.const 3) (i64.const 4))))
       (ref.eq (local.get $in) (call $pairs (local.get $in))))
 
-    (func (export "eq-non-eligible") (result i32)
+    (func (export "bad-bool") (result i32)
+      (drop (call $bools (array.new_fixed $u8_arr 1 (i32.const 2))))
+      (i32.const 0))
+
+    (func (export "eq-validated") (result i32)
       (local $b (ref $u8_arr))
       (local $s (ref $u8_arr))
       (local $vr (ref $v))
@@ -141,11 +142,11 @@
       (local.set $s (array.new_fixed $u8_arr 2 (i32.const 0x6f) (i32.const 0x6b)))
       (local.set $vr (struct.new $v1 (i32.const 1) (i32.const 42)))
       (local.set $f4 (array.new_fixed $u8_arr 4 (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)))
-      (i32.or
-        (i32.or (ref.eq (local.get $b) (call $bools (local.get $b)))
-                (ref.eq (local.get $s) (call $str (local.get $s))))
-        (i32.or (ref.eq (local.get $vr) (call $var (local.get $vr)))
-                (ref.eq (local.get $f4) (call $fixed4 (local.get $f4))))))
+      (i32.and
+        (i32.and (ref.eq (local.get $b) (call $bools (local.get $b)))
+                 (ref.eq (local.get $s) (call $str (local.get $s))))
+        (i32.and (ref.eq (local.get $vr) (call $var (local.get $vr)))
+                 (ref.eq (local.get $f4) (call $fixed4 (local.get $f4))))))
   )
 
   (core instance $mi (instantiate $m
@@ -161,9 +162,35 @@
   (func (export "eq-bytes") (result s32) (canon lift (core func $mi "eq-bytes") gc))
   (func (export "eq-nested-pair") (result s32) (canon lift (core func $mi "eq-nested-pair") gc))
   (func (export "eq-pairs") (result s32) (canon lift (core func $mi "eq-pairs") gc))
-  (func (export "eq-non-eligible") (result s32) (canon lift (core func $mi "eq-non-eligible") gc))
+  (func (export "bad-bool") (result s32) (canon lift (core func $mi "bad-bool") gc))
+  (func (export "eq-validated") (result s32) (canon lift (core func $mi "eq-validated") gc))
 )
-(assert_return (invoke "eq-bytes") (s32.const 0))
-(assert_return (invoke "eq-nested-pair") (s32.const 0))
-(assert_return (invoke "eq-pairs") (s32.const 0))
-(assert_return (invoke "eq-non-eligible") (s32.const 0))
+(assert_return (invoke "eq-bytes") (s32.const 1))
+(assert_return (invoke "eq-nested-pair") (s32.const 1))
+(assert_return (invoke "eq-pairs") (s32.const 1))
+(assert_return (invoke "eq-validated") (s32.const 1))
+
+(assert_trap (invoke "bad-bool") "unreachable")
+;; A fresh instance is required after the previous trap.
+(component
+  (component $Callee
+    (core module $m
+      (type $bytes (array i8))
+      (func (export "echo") (param (ref $bytes)) (result (ref $bytes)) local.get 0))
+    (core instance $i (instantiate $m))
+    (func (export "echo") (param "s" string) (result string)
+      (canon lift (core func $i "echo") string-encoding=utf8 gc)))
+  (instance $c (instantiate $Callee))
+  (alias export $c "echo" (func $echo))
+  (core type $bytes (array i8))
+  (core type $sig (func (param (ref $bytes)) (result (ref $bytes))))
+  (core func $lower (canon lower (func $echo) string-encoding=utf8 gc (core-type $sig)))
+  (core module $m
+    (type $bytes (array i8))
+    (import "" "echo" (func $echo (param (ref $bytes)) (result (ref $bytes))))
+    (func (export "bad-string") (result i32)
+      (drop (call $echo (array.new_fixed $bytes 1 (i32.const 0xff))))
+      (i32.const 0)))
+  (core instance $i (instantiate $m (with "" (instance (export "echo" (func $lower))))))
+  (func (export "bad-string") (result s32) (canon lift (core func $i "bad-string") gc)))
+(assert_trap (invoke "bad-string") "invalid utf8 encoding")

@@ -3,7 +3,7 @@
 ;;! gc = true
 
 ;; Tests for `(ref extern)` resources under the CM+GC ABI:
-;; - `canon gc.resource.new`, `gc.resource.rep`, `gc.resource.drop`
+;; - `canon resource.new`, `resource.rep`, `resource.drop`
 ;; - `own<R>` `(ref extern)` transfer, `borrow<R>` local-rep pass-through (`i32`),
 ;;   and non-owner `borrow<R>` `(ref extern)` transfer + drop
 ;; - GC <-> GC, Linear <-> GC, GC <-> Linear interoperability
@@ -26,9 +26,9 @@
     (type $r' (resource (rep i32) (dtor (core func $mi "dtor"))))
     (export $r "r" (type $r'))
 
-    (core func $new (canon gc.resource.new $r))
-    (core func $rep (canon gc.resource.rep $r))
-    (core func $drop (canon gc.resource.drop $r))
+    (core func $new (canon resource.new $r gc))
+    (core func $rep (canon resource.rep $r gc))
+    (core func $drop (canon resource.drop $r gc))
 
     (core module $impl
       (type $arr_own (array (ref extern)))
@@ -108,7 +108,7 @@
     (import "read-borrow" (func $rb (param "h" (borrow $rt)) (result s32)))
     (core type $sig_rb (func (param (ref extern)) (result i32)))
     (core func $l_rb (canon lower (func $rb) gc (core-type $sig_rb)))
-    (core func $drop (canon gc.resource.drop $rt))
+    (core func $drop (canon resource.drop $rt gc))
     (core module $m
       (import "" "rb" (func $rb (param (ref extern)) (result i32)))
       (import "" "drop" (func $drop (param (ref extern))))
@@ -147,7 +147,7 @@
   (core func $l_make_list (canon lower (func $make_list) gc (core-type $sig_list)))
   (core func $l_take_opt (canon lower (func $take_opt) gc (core-type $sig_opt)))
   (core func $l_stats (canon lower (func $get_stats) gc (core-type $sig_stats)))
-  (core func $l_drop (canon gc.resource.drop $r))
+  (core func $l_drop (canon resource.drop $r gc))
 
   (core module $caller
     (type $arr_own (array (ref extern)))
@@ -246,7 +246,7 @@
     (core instance $mi (instantiate $m))
     (type $r' (resource (rep i32) (dtor (core func $mi "dtor"))))
     (export $r "r" (type $r'))
-    (core func $new (canon gc.resource.new $r))
+    (core func $new (canon resource.new $r gc))
     (core module $impl
       (import "" "new" (func $new (param i32) (result (ref extern))))
       (import "" "drops" (func $drops (result i32)))
@@ -279,7 +279,7 @@
   (core func $l_lo_make (canon lower (func $lo_make) gc (core-type $sig_make_gc)))
   (core func $l_lo_rb (canon lower (func $lo_rb) gc (core-type $sig_rb_gc)))
   (core func $l_lo_drops (canon lower (func $lo_drops) gc (core-type $sig_drops)))
-  (core func $l_lo_drop (canon gc.resource.drop $lr))
+  (core func $l_lo_drop (canon resource.drop $lr gc))
 
   ;; Linear caller calling GC owner
   (core func $l_go_make (canon lower (func $go_make)))
@@ -331,9 +331,9 @@
 (component
   (type $r' (resource (rep i32)))
   (export $r "r" (type $r'))
-  (core func $new (canon gc.resource.new $r))
-  (core func $rep (canon gc.resource.rep $r))
-  (core func $drop (canon gc.resource.drop $r))
+  (core func $new (canon resource.new $r gc))
+  (core func $rep (canon resource.rep $r gc))
+  (core func $drop (canon resource.drop $r gc))
   (core module $m
     (import "" "new" (func $new (param i32) (result (ref extern))))
     (import "" "rep" (func $rep (param (ref extern)) (result i32)))
@@ -363,7 +363,7 @@
   (component $Owner
     (type $r' (resource (rep i32)))
     (export $r "r" (type $r'))
-    (core func $new (canon gc.resource.new $r))
+    (core func $new (canon resource.new $r gc))
     (core module $m
       (import "" "new" (func $new (param i32) (result (ref extern))))
       (func (export "make") (result (ref extern)) (call $new (i32.const 5))))
@@ -405,7 +405,7 @@
   (component $Owner
     (type $r' (resource (rep i32)))
     (export $r "r" (type $r'))
-    (core func $new (canon gc.resource.new $r))
+    (core func $new (canon resource.new $r gc))
     (core module $m
       (import "" "new" (func $new (param i32) (result (ref extern))))
       (func (export "make") (result (ref extern)) (call $new (i32.const 9)))
@@ -487,7 +487,7 @@
     (core instance $mi (instantiate $m))
     (type $r' (resource (rep i32) (dtor (core func $mi "dtor"))))
     (export $r "r" (type $r'))
-    (core func $new (canon gc.resource.new $r))
+    (core func $new (canon resource.new $r gc))
     (core module $impl
       (import "" "new" (func $new (param i32) (result (ref extern))))
       (func (export "make") (param i32) (result (ref extern)) (call $new (local.get 0)))

@@ -765,7 +765,7 @@ async fn host_concurrent_async_gc_during_await() -> Result<()> {
     (type $pkt_box (struct (field i32) (field (ref $bytes)) (field (ref $bytes))))
     (type $out_box (struct (field (mut (ref null $pkt_box)))))
     (import "" "async-work" (func $w (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))))
-    (import "" "fast-async" (func $f (param i32 (ref $bytes) (ref $bytes) (ref $out_box)) (result i32 (ref null extern))))
+    (import "" "fast-async" (func $f (param i32 (ref $bytes) (ref $bytes) (ref $out_box)) (result i32)))
     (import "" "task-return" (func $ret (param i32 (ref $bytes) (ref $bytes))))
 
     (func (export "process") (param i32 (ref $bytes) (ref $bytes))
@@ -774,7 +774,6 @@ async fn host_concurrent_async_gc_during_await() -> Result<()> {
       (local $out (ref $out_box))
       (local $pkt (ref $pkt_box))
       (local $status i32)
-      (local $handle (ref null extern))
 
       ;; Keep live GC array references across the suspending host call.
       (local.set $live_tag (local.get 1))
@@ -789,7 +788,6 @@ async fn host_concurrent_async_gc_during_await() -> Result<()> {
       (local.set $out (struct.new $out_box (ref.null $pkt_box)))
       (local.get $out)
       (call $f)
-      (local.set $handle)
       (local.set $status)
       (if (i32.ne (i32.and (local.get $status) (i32.const 0xf)) (i32.const 2))
         (then (unreachable)))
@@ -919,7 +917,7 @@ fn host_773_resources_own_and_borrow() -> Result<()> {
           (import "bounce-host-own" (func $bounce-host-own (param "r" (own $host-res)) (result (own $host-res))))
           (import "host-dtor-log" (func $host-dtor-log (param "rep" u32)))
 
-          (core func $host-res-drop (canon gc.resource.drop $host-res))
+          (core func $host-res-drop (canon resource.drop $host-res gc))
           (core func $host-borrow-core (canon lower (func $read-host-borrow) gc))
           (core func $make-host-own-core (canon lower (func $make-host-own) gc))
           (core func $bounce-host-own-core (canon lower (func $bounce-host-own) gc))
@@ -938,9 +936,9 @@ fn host_773_resources_own_and_borrow() -> Result<()> {
           (type $guest-res (resource (rep i32) (dtor (core func $dtor_fn))))
           (export $guest-res-exp "guest-res" (type $guest-res))
 
-          (core func $g-new (canon gc.resource.new $guest-res))
-          (core func $g-rep (canon gc.resource.rep $guest-res))
-          (core func $g-drop (canon gc.resource.drop $guest-res))
+          (core func $g-new (canon resource.new $guest-res gc))
+          (core func $g-rep (canon resource.rep $guest-res gc))
+          (core func $g-drop (canon resource.drop $guest-res gc))
 
           (core module $m
             (import "env" "host-res-drop" (func $hr_drop (param (ref extern))))
@@ -1153,73 +1151,38 @@ fn host_773_resources_own_and_borrow() -> Result<()> {
 }
 
 #[tokio::test]
-async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
+async fn host_async_gc_callback_waitable_set() -> Result<()> {
     let component_wat = r#"
 (component
   (import "suspend-work" (func $work async (param "s" string) (result string)))
 
   (core func $lower_work (canon lower (func $work) async gc))
-  (core func $lin_ws_new (canon waitable-set.new))
-  (core func $ws_new (canon gc.waitable-set.new))
-  (core func $ws_poll (canon gc.waitable-set.poll))
-  (core func $ws_drop (canon gc.waitable-set.drop))
-  (core func $w_join (canon gc.waitable.join))
-  (core func $subtask_drop (canon gc.subtask.drop))
-  (core func $href_idx (canon gc.handle-ref.index))
-  (core func $href_new (canon gc.handle-ref.new))
-  (core func $href_get (canon gc.handle-ref.get))
+  (core func $ws_new (canon waitable-set.new))
+  (core func $ws_poll (canon waitable-set.poll gc))
+  (core func $ws_drop (canon waitable-set.drop))
+  (core func $w_join (canon waitable.join))
+  (core func $subtask_drop (canon subtask.drop))
 
   (core module $m
     (type $bytes (array i8))
     (type $out_box (struct (field (mut (ref null $bytes)))))
-    (import "" "suspend-work" (func $work (param (ref $bytes) (ref $out_box)) (result i32 (ref null extern))))
+    (import "" "suspend-work" (func $work (param (ref $bytes) (ref $out_box)) (result i32)))
     (import "" "task-return" (func $ret (param (ref $bytes) (ref $bytes))))
-    (import "" "lin-ws-new" (func $lin_ws_new (result i32)))
-    (import "" "ws-new" (func $ws_new (result (ref extern))))
-    (import "" "ws-poll" (func $ws_poll (param (ref extern)) (result i32 i32 (ref null extern))))
-    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
-    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
-    (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
-    (import "" "href-idx" (func $href_idx (param (ref extern)) (result i32)))
-    (import "" "href-new" (func $href_new (param i32) (result (ref extern))))
-    (import "" "href-get" (func $href_get (param i32) (result (ref null extern))))
+    (import "" "ws-new" (func $ws_new (result i32)))
+    (import "" "ws-poll" (func $ws_poll (param i32) (result i32 i32 i32)))
+    (import "" "ws-drop" (func $ws_drop (param i32)))
+    (import "" "w-join" (func $w_join (param i32 i32)))
+    (import "" "subtask-drop" (func $subtask_drop (param i32)))
 
-    (global $g_ws (mut (ref null extern)) (ref.null extern))
-    (global $g_subtask (mut (ref null extern)) (ref.null extern))
+    (global $g_ws (mut i32) (i32.const 0))
     (global $g_sub_idx (mut i32) (i32.const 0))
     (global $g_out (mut (ref null $out_box)) (ref.null $out_box))
     (global $g_saved (mut (ref null $bytes)) (ref.null $bytes))
 
-    (func (export "run") (param $msg (ref $bytes)) (result i32 (ref null extern))
-      (local $ws (ref extern))
-      (local $ws_lin i32)
-      (local $ws_ref1 (ref extern))
-      (local $ws_ref2 (ref extern))
+    (func (export "run") (param $msg (ref $bytes)) (result i32)
+      (local $ws i32)
       (local $out (ref $out_box))
       (local $status i32)
-      (local $subtask (ref null extern))
-      (local $sub_nn (ref extern))
-      (local $raw_idx i32)
-      (local $ev_code i32)
-      (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
-
-      ;; `gc.handle-ref.get(0)` returns null.
-      (if (i32.eqz (ref.is_null (call $href_get (i32.const 0))))
-        (then (unreachable)))
-
-      ;; `#773` uniqueness: linear waitable-set handle starts with no HandleRef (`get` -> null),
-      ;; then `new` allocates a unique HandleRef that `get` returns (`bad-href-new-dup` tests dup trap).
-      (local.set $ws_lin (call $lin_ws_new))
-      (if (i32.eqz (ref.is_null (call $href_get (local.get $ws_lin))))
-        (then (unreachable)))
-      (local.set $ws_ref1 (call $href_new (local.get $ws_lin)))
-      (local.set $ws_ref2 (ref.as_non_null (call $href_get (local.get $ws_lin))))
-      (if (i32.ne (call $href_idx (local.get $ws_ref1)) (local.get $ws_lin))
-        (then (unreachable)))
-      (if (i32.ne (call $href_idx (local.get $ws_ref2)) (local.get $ws_lin))
-        (then (unreachable)))
-      (call $ws_drop (local.get $ws_ref1))
 
       (local.set $ws (call $ws_new))
       (local.set $out (struct.new $out_box (ref.null $bytes)))
@@ -1227,43 +1190,22 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
       (global.set $g_out (local.get $out))
       (global.set $g_saved (local.get $msg))
 
-      ;; Call suspending async import -> expects packed `Status::Started | (subtaski << 4)` + HandleRef.
-      (local.get $msg)
-      (local.get $out)
-      (call $work)
-      (local.set $subtask)
-      (local.set $status)
+      ;; A suspended call packs the subtask index above the status nibble.
+      (local.set $status (call $work (local.get $msg) (local.get $out)))
       (if (i32.ne (i32.and (local.get $status) (i32.const 0xf)) (i32.const 1))
         (then (unreachable)))
-      (local.set $sub_nn (ref.as_non_null (local.get $subtask)))
-      (global.set $g_subtask (local.get $sub_nn))
+      (global.set $g_sub_idx (i32.shr_u (local.get $status) (i32.const 4)))
+      (if (i32.eqz (global.get $g_sub_idx)) (then (unreachable)))
+      (call $w_join (global.get $g_sub_idx) (local.get $ws))
 
-      ;; Verify packed `(status >> 4) == href_idx(subtask)` and `href_get` returns the handle.
-      (local.set $raw_idx (call $href_idx (local.get $sub_nn)))
-      (global.set $g_sub_idx (local.get $raw_idx))
-      (if (i32.le_s (local.get $raw_idx) (i32.const 0))
-        (then (unreachable)))
-      (if (i32.ne (i32.shr_u (local.get $status) (i32.const 4)) (local.get $raw_idx))
-        (then (unreachable)))
-      (if (i32.ne (call $href_idx (ref.as_non_null (call $href_get (local.get $raw_idx)))) (local.get $raw_idx))
-        (then (unreachable)))
-
-      ;; Join subtask to waitable-set, verify poll sees EVENT_NONE (0), then return CallbackCode::Wait (2).
-      (call $w_join (local.get $sub_nn) (local.get $ws))
+      ;; Before the host resumes, all three EVENT_NONE fields are zero.
       (call $ws_poll (local.get $ws))
-      (local.set $ev_w)
-      (local.set $ev_p1)
-      (local.set $ev_code)
-      (if (i32.ne (local.get $ev_code) (i32.const 0))
-        (then (unreachable)))
-
-      (i32.const 2)
-      (local.get $ws)
+      i32.or i32.or
+      (if (then (unreachable)))
+      (i32.or (i32.shl (local.get $ws) (i32.const 4)) (i32.const 2))
     )
 
-    (func (export "cb") (param $ev_code i32) (param $ev_p1 i32) (param $ev_w (ref null extern)) (result i32 (ref null extern))
-      (local $sub (ref extern))
-      (local $ws (ref extern))
+    (func (export "cb") (param $ev_code i32) (param $sub i32) (param $ev_p1 i32) (result i32)
       (local $from_host (ref $bytes))
       (local $saved (ref $bytes))
 
@@ -1272,36 +1214,26 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
         (then (unreachable)))
       (if (i32.ne (local.get $ev_p1) (i32.const 2))
         (then (unreachable)))
-      (local.set $sub (ref.as_non_null (local.get $ev_w)))
-      (if (i32.ne (call $href_idx (local.get $sub)) (global.get $g_sub_idx))
+      (if (i32.ne (local.get $sub) (global.get $g_sub_idx))
         (then (unreachable)))
-
-      ;; Detach, drop subtask, drop waitable-set.
-      (call $w_join (local.get $sub) (ref.null extern))
+      (call $w_join (local.get $sub) (i32.const 0))
       (call $subtask_drop (local.get $sub))
-      (local.set $ws (ref.as_non_null (global.get $g_ws)))
-      (call $ws_drop (local.get $ws))
+      (call $ws_drop (global.get $g_ws))
 
       ;; Pass surviving global `$g_saved` and async out-struct string `$from_host` to task.return.
       (local.set $saved (ref.as_non_null (global.get $g_saved)))
       (local.set $from_host (ref.as_non_null (struct.get $out_box 0 (ref.as_non_null (global.get $g_out)))))
       (call $ret (local.get $saved) (local.get $from_host))
       (i32.const 0)
-      (ref.null extern)
     )
 
-    (func (export "bad-href-new")
-      (drop (call $href_new (i32.const 0))))
-
-    (func (export "bad-href-new-dup")
-      (local $ws (ref extern))
-      (local $idx i32)
+    (func (export "bad-zero") (call $ws_drop (i32.const 0)))
+    (func (export "bad-double-drop")
+      (local $ws i32)
       (local.set $ws (call $ws_new))
-      (local.set $idx (call $href_idx (local.get $ws)))
-      (drop (call $href_new (local.get $idx))))
-
-    (func (export "bad-href-get-oob")
-      (drop (call $href_get (i32.const 999))))
+      (call $ws_drop (local.get $ws))
+      (call $ws_drop (local.get $ws)))
+    (func (export "bad-oob") (call $ws_drop (i32.const 999)))
   )
 
   (core func $task_return (canon task.return (result (tuple string string)) gc))
@@ -1310,24 +1242,20 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
       (with "" (instance
         (export "suspend-work" (func $lower_work))
         (export "task-return" (func $task_return))
-        (export "lin-ws-new" (func $lin_ws_new))
         (export "ws-new" (func $ws_new))
         (export "ws-poll" (func $ws_poll))
         (export "ws-drop" (func $ws_drop))
         (export "w-join" (func $w_join))
-        (export "subtask-drop" (func $subtask_drop))
-        (export "href-idx" (func $href_idx))
-        (export "href-new" (func $href_new))
-        (export "href-get" (func $href_get))))))
+        (export "subtask-drop" (func $subtask_drop))))))
 
   (func (export "run") async (param "s" string) (result (tuple string string))
     (canon lift (core func $i "run") async (callback (core func $i "cb")) gc))
-  (func (export "bad-href-new")
-    (canon lift (core func $i "bad-href-new") gc))
-  (func (export "bad-href-new-dup")
-    (canon lift (core func $i "bad-href-new-dup") gc))
-  (func (export "bad-href-get-oob")
-    (canon lift (core func $i "bad-href-get-oob") gc))
+  (func (export "bad-zero")
+    (canon lift (core func $i "bad-zero") gc))
+  (func (export "bad-double-drop")
+    (canon lift (core func $i "bad-double-drop") gc))
+  (func (export "bad-oob")
+    (canon lift (core func $i "bad-oob") gc))
 )
 "#;
 
@@ -1362,34 +1290,13 @@ async fn host_async_gc_callback_waitable_set_and_handle_ref() -> Result<()> {
     assert_eq!(saved_out, "cb-gc");
     assert_eq!(host_out, "->[cb-gc:ok]");
 
-    // Verify `gc.handle-ref.new(0)` traps cleanly in a fresh store.
-    let mut store2 = Store::new(&engine, ());
-    let instance2 = linker.instantiate_async(&mut store2, &component).await?;
-    let bad = instance2.get_typed_func::<(), ()>(&mut store2, "bad-href-new")?;
-    let err = bad.call_async(&mut store2, ()).await.unwrap_err();
-    assert!(
-        format!("{err:#}").contains("unknown handle index 0"),
-        "unexpected error for bad handle-ref.new(0): {err:#}"
-    );
-
-    // Verify duplicate `gc.handle-ref.new(idx)` and out-of-bounds `gc.handle-ref.get(999)` trap cleanly.
-    let mut store3 = Store::new(&engine, ());
-    let instance3 = linker.instantiate_async(&mut store3, &component).await?;
-    let bad_dup = instance3.get_typed_func::<(), ()>(&mut store3, "bad-href-new-dup")?;
-    let err_dup = bad_dup.call_async(&mut store3, ()).await.unwrap_err();
-    assert!(
-        format!("{err_dup:#}").contains("already has a handle-ref"),
-        "unexpected error for duplicate handle-ref.new: {err_dup:#}"
-    );
-
-    let mut store4 = Store::new(&engine, ());
-    let instance4 = linker.instantiate_async(&mut store4, &component).await?;
-    let bad_oob = instance4.get_typed_func::<(), ()>(&mut store4, "bad-href-get-oob")?;
-    let err_oob = bad_oob.call_async(&mut store4, ()).await.unwrap_err();
-    assert!(
-        format!("{err_oob:#}").contains("out of bounds"),
-        "unexpected error for OOB handle-ref.get: {err_oob:#}"
-    );
+    for name in ["bad-zero", "bad-double-drop", "bad-oob"] {
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let bad = instance.get_typed_func::<(), ()>(&mut store, name)?;
+        let err = bad.call_async(&mut store, ()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("handle"), "{name}: {err:#}");
+    }
 
     Ok(())
 }
@@ -1457,35 +1364,35 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
   (type $str_fut (future string))
   (type $str_stream (stream string))
   (core func $fut_read (canon future.read $str_fut async gc))
-  (core func $fut_drop_r (canon gc.future.drop-readable $str_fut))
+  (core func $fut_drop_r (canon future.drop-readable $str_fut))
   (core func $str_read (canon stream.read $str_stream async gc))
-  (core func $str_drop_r (canon gc.stream.drop-readable $str_stream))
-  (core func $ws_new (canon gc.waitable-set.new))
-  (core func $ws_wait (canon gc.waitable-set.wait))
-  (core func $ws_drop (canon gc.waitable-set.drop))
-  (core func $w_join (canon gc.waitable.join))
+  (core func $str_drop_r (canon stream.drop-readable $str_stream))
+  (core func $ws_new (canon waitable-set.new))
+  (core func $ws_wait (canon waitable-set.wait gc))
+  (core func $ws_drop (canon waitable-set.drop))
+  (core func $w_join (canon waitable.join))
 
   (core module $rm
     (type $bytes (array i8))
     (type $str_mut_arr (array (mut (ref null $bytes))))
     (type $out_str (struct (field (mut (ref null $bytes)))))
-    (import "" "s-read" (func $s_read (param (ref extern) (ref $str_mut_arr) i32 i32) (result i32)))
-    (import "" "s-drop-r" (func $s_drop_r (param (ref extern))))
-    (import "" "fut-read" (func $fut_read (param (ref extern) (ref $out_str)) (result i32)))
-    (import "" "fut-drop-r" (func $fut_drop_r (param (ref extern))))
-    (import "" "ws-new" (func $ws_new (result (ref extern))))
-    (import "" "ws-wait" (func $ws_wait (param (ref extern)) (result i32 i32 (ref null extern))))
-    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
-    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
+    (import "" "s-read" (func $s_read (param i32 (ref $str_mut_arr) i32 i32) (result i32)))
+    (import "" "s-drop-r" (func $s_drop_r (param i32)))
+    (import "" "fut-read" (func $fut_read (param i32 (ref $out_str)) (result i32)))
+    (import "" "fut-drop-r" (func $fut_drop_r (param i32)))
+    (import "" "ws-new" (func $ws_new (result i32)))
+    (import "" "ws-wait" (func $ws_wait (param i32) (result i32 i32 i32)))
+    (import "" "ws-drop" (func $ws_drop (param i32)))
+    (import "" "w-join" (func $w_join (param i32 i32)))
 
-    (func (export "read-both") (param $sr (ref extern)) (param $fr (ref extern)) (result (ref $bytes) (ref $bytes))
+    (func (export "read-both") (param $sr i32) (param $fr i32) (result (ref $bytes) (ref $bytes))
       (local $r_arr (ref $str_mut_arr))
       (local $out (ref $out_str))
       (local $rc i32)
-      (local $ws (ref extern))
+      (local $ws i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local.set $ws (call $ws_new))
       (local.set $r_arr (array.new_default $str_mut_arr (i32.const 3)))
       (local.set $rc (call $s_read (local.get $sr) (local.get $r_arr) (i32.const 1) (i32.const 2)))
@@ -1493,12 +1400,12 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (then
           (call $w_join (local.get $sr) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 2))
             (then (unreachable)))
-          (call $w_join (local.get $sr) (ref.null extern))))
+          (call $w_join (local.get $sr) (i32.const 0))))
       (call $s_drop_r (local.get $sr))
 
       (local.set $out (struct.new $out_str (ref.null $bytes)))
@@ -1507,12 +1414,12 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (then
           (call $w_join (local.get $fr) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 4))
             (then (unreachable)))
-          (call $w_join (local.get $fr) (ref.null extern))))
+          (call $w_join (local.get $fr) (i32.const 0))))
       (call $fut_drop_r (local.get $fr))
       (call $ws_drop (local.get $ws))
 
@@ -1550,29 +1457,28 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
   (core func $lower_ec (canon lower (func $host_ec) gc))
   (core func $lower_consume_s (canon lower (func $host_consume_s) async gc))
   (core func $lower_handoff (canon lower (func $handoff) async gc))
-  (core func $ws_new (canon gc.waitable-set.new))
-  (core func $ws_wait (canon gc.waitable-set.wait))
-  (core func $ws_drop (canon gc.waitable-set.drop))
-  (core func $w_join (canon gc.waitable.join))
-  (core func $subtask_drop (canon gc.subtask.drop))
-  (core func $href_idx (canon gc.handle-ref.index))
-  (core func $fut_new (canon gc.future.new $str_fut))
+  (core func $ws_new (canon waitable-set.new))
+  (core func $ws_wait (canon waitable-set.wait gc))
+  (core func $ws_drop (canon waitable-set.drop))
+  (core func $w_join (canon waitable.join))
+  (core func $subtask_drop (canon subtask.drop))
+  (core func $fut_new (canon future.new $str_fut))
   (core func $fut_read (canon future.read $str_fut async gc))
   (core func $fut_write (canon future.write $str_fut async gc))
-  (core func $fut_drop_r (canon gc.future.drop-readable $str_fut))
-  (core func $fut_drop_w (canon gc.future.drop-writable $str_fut))
+  (core func $fut_drop_r (canon future.drop-readable $str_fut))
+  (core func $fut_drop_w (canon future.drop-writable $str_fut))
   (core func $ufut_read (canon future.read $unit_fut async gc))
-  (core func $ufut_drop_r (canon gc.future.drop-readable $unit_fut))
+  (core func $ufut_drop_r (canon future.drop-readable $unit_fut))
   (core func $str_u8_read (canon stream.read $u8_stream async gc))
-  (core func $str_u8_drop_r (canon gc.stream.drop-readable $u8_stream))
-  (core func $str_s_new (canon gc.stream.new $str_stream))
+  (core func $str_u8_drop_r (canon stream.drop-readable $u8_stream))
+  (core func $str_s_new (canon stream.new $str_stream))
   (core func $str_s_read (canon stream.read $str_stream async gc))
   (core func $str_s_write (canon stream.write $str_stream async gc))
-  (core func $str_s_drop_r (canon gc.stream.drop-readable $str_stream))
-  (core func $str_s_drop_w (canon gc.stream.drop-writable $str_stream))
+  (core func $str_s_drop_r (canon stream.drop-readable $str_stream))
+  (core func $str_s_drop_w (canon stream.drop-writable $str_stream))
   (core func $ec_new (canon error-context.new string-encoding=utf8 gc))
   (core func $ec_dbg (canon error-context.debug-message string-encoding=utf8 gc))
-  (core func $ec_drop (canon gc.error-context.drop))
+  (core func $ec_drop (canon error-context.drop gc))
 
   (core module $m
     (type $bytes (array i8))
@@ -1582,40 +1488,39 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
     (type $out_str (struct (field (mut (ref null $bytes)))))
     (type $out_u32 (struct (field (mut i32))))
 
-    (import "" "handoff-streams" (func $handoff (param (ref extern) (ref extern)) (result i32 (ref null extern))))
+    (import "" "handoff-streams" (func $handoff (param i32 i32) (result i32)))
     (import "" "roundtrip-ec" (func $host_ec (param (ref extern)) (result (ref extern))))
-    (import "" "consume-str-stream" (func $host_consume_s (param (ref extern) (ref $out_u32)) (result i32 (ref null extern))))
-    (import "" "ws-new" (func $ws_new (result (ref extern))))
-    (import "" "ws-wait" (func $ws_wait (param (ref extern)) (result i32 i32 (ref null extern))))
-    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
-    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
-    (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
-    (import "" "href-idx" (func $href_idx (param (ref extern)) (result i32)))
-    (import "" "fut-new" (func $fut_new (result (ref extern) (ref extern))))
-    (import "" "fut-read" (func $fut_read (param (ref extern) (ref $out_str)) (result i32)))
-    (import "" "fut-write" (func $fut_write (param (ref extern) (ref $bytes)) (result i32)))
-    (import "" "fut-drop-r" (func $fut_drop_r (param (ref extern))))
-    (import "" "fut-drop-w" (func $fut_drop_w (param (ref extern))))
-    (import "" "ufut-read" (func $ufut_read (param (ref extern)) (result i32)))
-    (import "" "ufut-drop-r" (func $ufut_drop_r (param (ref extern))))
-    (import "" "u8-read" (func $u8_read (param (ref extern) (ref $mut_bytes) i32 i32) (result i32)))
-    (import "" "u8-drop-r" (func $u8_drop_r (param (ref extern))))
-    (import "" "s-new" (func $s_new (result (ref extern) (ref extern))))
-    (import "" "s-read" (func $s_read (param (ref extern) (ref $str_mut_arr) i32 i32) (result i32)))
-    (import "" "s-write" (func $s_write (param (ref extern) (ref $str_arr) i32 i32) (result i32)))
-    (import "" "s-drop-r" (func $s_drop_r (param (ref extern))))
-    (import "" "s-drop-w" (func $s_drop_w (param (ref extern))))
+    (import "" "consume-str-stream" (func $host_consume_s (param i32 (ref $out_u32)) (result i32)))
+    (import "" "ws-new" (func $ws_new (result i32)))
+    (import "" "ws-wait" (func $ws_wait (param i32) (result i32 i32 i32)))
+    (import "" "ws-drop" (func $ws_drop (param i32)))
+    (import "" "w-join" (func $w_join (param i32 i32)))
+    (import "" "subtask-drop" (func $subtask_drop (param i32)))
+    (import "" "fut-new" (func $fut_new (result i64)))
+    (import "" "fut-read" (func $fut_read (param i32 (ref $out_str)) (result i32)))
+    (import "" "fut-write" (func $fut_write (param i32 (ref $bytes)) (result i32)))
+    (import "" "fut-drop-r" (func $fut_drop_r (param i32)))
+    (import "" "fut-drop-w" (func $fut_drop_w (param i32)))
+    (import "" "ufut-read" (func $ufut_read (param i32) (result i32)))
+    (import "" "ufut-drop-r" (func $ufut_drop_r (param i32)))
+    (import "" "u8-read" (func $u8_read (param i32 (ref $mut_bytes) i32 i32) (result i32)))
+    (import "" "u8-drop-r" (func $u8_drop_r (param i32)))
+    (import "" "s-new" (func $s_new (result i64)))
+    (import "" "s-read" (func $s_read (param i32 (ref $str_mut_arr) i32 i32) (result i32)))
+    (import "" "s-write" (func $s_write (param i32 (ref $str_arr) i32 i32) (result i32)))
+    (import "" "s-drop-r" (func $s_drop_r (param i32)))
+    (import "" "s-drop-w" (func $s_drop_w (param i32)))
     (import "" "ec-new" (func $ec_new (param (ref $bytes)) (result (ref extern))))
     (import "" "ec-dbg" (func $ec_dbg (param (ref extern)) (result (ref $bytes))))
     (import "" "ec-drop" (func $ec_drop (param (ref extern))))
 
-    (func (export "read-futures") (param $fr (ref extern)) (param $ufr (ref extern)) (result (ref $bytes))
+    (func (export "read-futures") (param $fr i32) (param $ufr i32) (result (ref $bytes))
       (local $out (ref $out_str))
       (local $rc i32)
-      (local $ws (ref extern))
+      (local $ws i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local.set $ws (call $ws_new))
       (local.set $out (struct.new $out_str (ref.null $bytes)))
       (local.set $rc (call $fut_read (local.get $fr) (local.get $out)))
@@ -1623,15 +1528,15 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (then
           (call $w_join (local.get $fr) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           ;; EVENT_FUTURE_READ == 4, Completed == 0
           (if (i32.ne (local.get $ev_code) (i32.const 4))
             (then (unreachable)))
           (if (i32.ne (i32.and (local.get $ev_p1) (i32.const 0xf)) (i32.const 0))
             (then (unreachable)))
-          (call $w_join (local.get $fr) (ref.null extern)))
+          (call $w_join (local.get $fr) (i32.const 0)))
         (else
           (if (i32.ne (i32.and (local.get $rc) (i32.const 0xf)) (i32.const 0))
             (then (unreachable)))))
@@ -1642,12 +1547,12 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (then
           (call $w_join (local.get $ufr) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 4))
             (then (unreachable)))
-          (call $w_join (local.get $ufr) (ref.null extern)))
+          (call $w_join (local.get $ufr) (i32.const 0)))
         (else
           (if (i32.ne (i32.and (local.get $rc) (i32.const 0xf)) (i32.const 0))
             (then (unreachable)))))
@@ -1657,45 +1562,45 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
     )
 
     (func (export "write-both") (param $a (ref $bytes)) (param $b (ref $bytes))
-      (local $sr (ref extern))
-      (local $sw (ref extern))
-      (local $fr (ref extern))
-      (local $fw (ref extern))
+      (local $pair i64)
+      (local $sr i32)
+      (local $sw i32)
+      (local $fr i32)
+      (local $fw i32)
       (local $w_arr (ref $str_arr))
-      (local $ws (ref extern))
-      (local $sub (ref extern))
-      (local $sub_opt (ref null extern))
+      (local $ws i32)
+      (local $sub i32)
+      (local $sub_opt i32)
       (local $status i32)
       (local $rc i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
 
-      (call $s_new)
-      (local.set $sw)
-      (local.set $sr)
-      (call $fut_new)
-      (local.set $fw)
-      (local.set $fr)
+      (local.set $pair (call $s_new))
+      (local.set $sr (i32.wrap_i64 (local.get $pair)))
+      (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
+      (local.set $pair (call $fut_new))
+      (local.set $fr (i32.wrap_i64 (local.get $pair)))
+      (local.set $fw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
 
       ;; Hand off reader halves to the second GC component via host channel.
       (local.get $sr)
       (local.get $fr)
       (call $handoff)
-      (local.set $sub_opt)
       (local.set $status)
       (if (i32.eq (i32.and (local.get $status) (i32.const 0xf)) (i32.const 1))
         (then
-          (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+          (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
           (call $w_join (local.get $sub) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 1))
             (then (unreachable)))
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
 
       ;; Rendezvous cross-component `stream<string>` (`GcStream <-> GcStream`).
@@ -1705,12 +1610,12 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (then
           (call $w_join (local.get $sw) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 3))
             (then (unreachable)))
-          (call $w_join (local.get $sw) (ref.null extern))))
+          (call $w_join (local.get $sw) (i32.const 0))))
       (call $s_drop_w (local.get $sw))
 
       ;; Rendezvous cross-component `future<string>` (`GcFutureWrite <-> GcFutureRead`).
@@ -1719,17 +1624,17 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (then
           (call $w_join (local.get $fw) (local.get $ws))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 5))
             (then (unreachable)))
-          (call $w_join (local.get $fw) (ref.null extern))))
+          (call $w_join (local.get $fw) (i32.const 0))))
       (call $fut_drop_w (local.get $fw))
       (call $ws_drop (local.get $ws))
     )
 
-    (func (export "read-bytes-stream") (param $sr (ref extern)) (result (ref $bytes))
+    (func (export "read-bytes-stream") (param $sr i32) (result (ref $bytes))
       (local $buf (ref $mut_bytes))
       (local $rc i32)
       (local $off i32)
@@ -1760,24 +1665,25 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
     ;; Guest writes stream<string> to host StreamConsumer<String>, waits for Event::StreamWrite,
     ;; drops writer, and returns count from host consumer!
     (func (export "send-string-stream") (param $a (ref $bytes)) (param $b (ref $bytes)) (result i32)
-      (local $sr (ref extern))
-      (local $sw (ref extern))
+      (local $pair i64)
+      (local $sr i32)
+      (local $sw i32)
       (local $arr (ref $str_arr))
-      (local $ws (ref extern))
+      (local $ws i32)
       (local $out (ref $out_u32))
-      (local $sub (ref extern))
-      (local $sub_opt (ref null extern))
+      (local $sub i32)
+      (local $sub_opt i32)
       (local $status i32)
       (local $rc i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local $saw_stream_write i32)
       (local $saw_subtask i32)
 
-      (call $s_new)
-      (local.set $sw)
-      (local.set $sr)
+      (local.set $pair (call $s_new))
+      (local.set $sr (i32.wrap_i64 (local.get $pair)))
+      (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
       (local.set $out (struct.new $out_u32 (i32.const 0)))
       (local.set $arr (array.new_fixed $str_arr 2 (local.get $a) (local.get $b)))
@@ -1786,13 +1692,10 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
       (local.get $sr)
       (local.get $out)
       (call $host_consume_s)
-      (local.set $sub_opt)
       (local.set $status)
       (if (i32.ne (i32.and (local.get $status) (i32.const 0xf)) (i32.const 1))
         (then (unreachable)))
-      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
-      (if (i32.ne (i32.shr_u (local.get $status) (i32.const 4)) (call $href_idx (local.get $sub)))
-        (then (unreachable)))
+      (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
       (call $w_join (local.get $sub) (local.get $ws))
 
       ;; Write 2 strings; blocks (-1) until host StreamConsumer reads them!
@@ -1802,29 +1705,29 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
           (call $w_join (local.get $sw) (local.get $ws))
           (loop $ev_loop
             (call $ws_wait (local.get $ws))
-            (local.set $ev_w)
             (local.set $ev_p1)
+            (local.set $ev_w)
             (local.set $ev_code)
-            ;; EVENT_STREAM_WRITE == 3 -> verify waitable HandleRef idx, then drop writable end.
+            ;; EVENT_STREAM_WRITE == 3 -> verify waitable handle index, then drop writable end.
             (if (i32.eq (local.get $ev_code) (i32.const 3))
               (then
                 (if (i32.ne
-                      (call $href_idx (ref.as_non_null (local.get $ev_w)))
-                      (call $href_idx (local.get $sw)))
+                      (local.get $ev_w)
+                      (local.get $sw))
                   (then (unreachable)))
-                (call $w_join (local.get $sw) (ref.null extern))
+                (call $w_join (local.get $sw) (i32.const 0))
                 (call $s_drop_w (local.get $sw))
                 (local.set $saw_stream_write (i32.const 1))))
-            ;; EVENT_SUBTASK == 1 with Status::Returned == 2 -> verify subtask HandleRef idx.
+            ;; EVENT_SUBTASK == 1 with Status::Returned == 2 -> verify subtask handle index.
             (if (i32.eq (local.get $ev_code) (i32.const 1))
               (then
                 (if (i32.ne (local.get $ev_p1) (i32.const 2))
                   (then (unreachable)))
                 (if (i32.ne
-                      (call $href_idx (ref.as_non_null (local.get $ev_w)))
-                      (call $href_idx (local.get $sub)))
+                      (local.get $ev_w)
+                      (local.get $sub))
                   (then (unreachable)))
-                (call $w_join (local.get $sub) (ref.null extern))
+                (call $w_join (local.get $sub) (i32.const 0))
                 (call $subtask_drop (local.get $sub))
                 (local.set $saw_subtask (i32.const 1))))
             (if (i32.or (i32.eqz (local.get $saw_stream_write)) (i32.eqz (local.get $saw_subtask)))
@@ -1832,12 +1735,12 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (else
           (call $s_drop_w (local.get $sw))
           (call $ws_wait (local.get $ws))
-          (local.set $ev_w)
           (local.set $ev_p1)
+          (local.set $ev_w)
           (local.set $ev_code)
           (if (i32.ne (local.get $ev_code) (i32.const 1))
             (then (unreachable)))
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
 
       (call $ws_drop (local.get $ws))
@@ -1868,7 +1771,6 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
         (export "ws-drop" (func $ws_drop))
         (export "w-join" (func $w_join))
         (export "subtask-drop" (func $subtask_drop))
-        (export "href-idx" (func $href_idx))
         (export "fut-new" (func $fut_new))
         (export "fut-read" (func $fut_read))
         (export "fut-write" (func $fut_write))
@@ -2017,7 +1919,7 @@ async fn host_async_gc_streams_futures_and_error_context() -> Result<()> {
 }
 
 /// Regression test for `#71` bug 1: a pure CM+GC component that drops an imported
-/// host resource solely via `canon gc.resource.drop` (`(externref) -> ()`) and
+/// host resource solely via `canon resource.drop ... gc` (`(externref) -> ()`) and
 /// declares no `(i32) -> ()` core function type must still compile
 /// `FuncKey::ResourceDropTrampoline` and run the host destructor without
 /// dereferencing a null `VMFuncRef::wasm_call`.
@@ -2028,7 +1930,7 @@ fn host_gc_resource_drop_calls_host_destructor() -> Result<()> {
     let wat = r#"
         (component
           (import "host-res" (type $host-res (sub resource)))
-          (core func $host-res-drop (canon gc.resource.drop $host-res))
+          (core func $host-res-drop (canon resource.drop $host-res gc))
           (core module $m
             (import "env" "drop" (func $drop (param (ref extern))))
             (func (export "drop-it") (param $h (ref extern))
@@ -2119,58 +2021,58 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
   (core func $lower_u8 (canon lower (func $host_consume_u8) async gc))
   (core func $lower_str (canon lower (func $host_consume_str) async gc))
   (core func $lower_relay (canon lower (func $relay_u8) async gc))
-  (core func $ws_new (canon gc.waitable-set.new))
-  (core func $ws_wait (canon gc.waitable-set.wait))
-  (core func $ws_drop (canon gc.waitable-set.drop))
-  (core func $w_join (canon gc.waitable.join))
-  (core func $subtask_drop (canon gc.subtask.drop))
-  (core func $u8_new (canon gc.stream.new $u8_stream))
+  (core func $ws_new (canon waitable-set.new))
+  (core func $ws_wait (canon waitable-set.wait gc))
+  (core func $ws_drop (canon waitable-set.drop))
+  (core func $w_join (canon waitable.join))
+  (core func $subtask_drop (canon subtask.drop))
+  (core func $u8_new (canon stream.new $u8_stream))
   (core func $u8_write (canon stream.write $u8_stream async gc))
-  (core func $u8_drop_w (canon gc.stream.drop-writable $u8_stream))
-  (core func $str_new (canon gc.stream.new $str_stream))
+  (core func $u8_drop_w (canon stream.drop-writable $u8_stream))
+  (core func $str_new (canon stream.new $str_stream))
   (core func $str_write (canon stream.write $str_stream async gc))
-  (core func $str_drop_w (canon gc.stream.drop-writable $str_stream))
+  (core func $str_drop_w (canon stream.drop-writable $str_stream))
 
   (core module $m
     (type $bytes (array i8))
     (type $str_arr (array (ref $bytes)))
     (type $out_u32 (struct (field (mut i32))))
 
-    (import "" "consume-u8" (func $host_u8 (param (ref extern)) (result i32 (ref null extern))))
-    (import "" "consume-str" (func $host_str (param (ref extern)) (result i32 (ref null extern))))
-    (import "" "relay-u8" (func $relay_u8 (param (ref extern) (ref $out_u32)) (result i32 (ref null extern))))
-    (import "" "ws-new" (func $ws_new (result (ref extern))))
-    (import "" "ws-wait" (func $ws_wait (param (ref extern)) (result i32 i32 (ref null extern))))
-    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
-    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
-    (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
-    (import "" "u8-new" (func $u8_new (result (ref extern) (ref extern))))
-    (import "" "u8-write" (func $u8_write (param (ref extern) (ref $bytes) i32 i32) (result i32)))
-    (import "" "u8-drop-w" (func $u8_drop_w (param (ref extern))))
-    (import "" "str-new" (func $str_new (result (ref extern) (ref extern))))
-    (import "" "str-write" (func $str_write (param (ref extern) (ref $str_arr) i32 i32) (result i32)))
-    (import "" "str-drop-w" (func $str_drop_w (param (ref extern))))
+    (import "" "consume-u8" (func $host_u8 (param i32) (result i32)))
+    (import "" "consume-str" (func $host_str (param i32) (result i32)))
+    (import "" "relay-u8" (func $relay_u8 (param i32 (ref $out_u32)) (result i32)))
+    (import "" "ws-new" (func $ws_new (result i32)))
+    (import "" "ws-wait" (func $ws_wait (param i32) (result i32 i32 i32)))
+    (import "" "ws-drop" (func $ws_drop (param i32)))
+    (import "" "w-join" (func $w_join (param i32 i32)))
+    (import "" "subtask-drop" (func $subtask_drop (param i32)))
+    (import "" "u8-new" (func $u8_new (result i64)))
+    (import "" "u8-write" (func $u8_write (param i32 (ref $bytes) i32 i32) (result i32)))
+    (import "" "u8-drop-w" (func $u8_drop_w (param i32)))
+    (import "" "str-new" (func $str_new (result i64)))
+    (import "" "str-write" (func $str_write (param i32 (ref $str_arr) i32 i32) (result i32)))
+    (import "" "str-drop-w" (func $str_drop_w (param i32)))
 
-    (func $wait_two (param $ws (ref extern)) (param $w1 (ref extern)) (param $w2 (ref extern))
+    (func $wait_two (param $ws i32) (param $w1 i32) (param $w2 i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local $done i32)
       (call $w_join (local.get $w1) (local.get $ws))
       (call $w_join (local.get $w2) (local.get $ws))
       (loop $lp
         (call $ws_wait (local.get $ws))
-        (local.set $ev_w)
         (local.set $ev_p1)
+        (local.set $ev_w)
         (local.set $ev_code)
         (if (i32.eq (local.get $ev_code) (i32.const 3))
           (then
-            (call $w_join (local.get $w1) (ref.null extern))
+            (call $w_join (local.get $w1) (i32.const 0))
             (call $u8_drop_w (local.get $w1))
             (local.set $done (i32.or (local.get $done) (i32.const 1)))))
         (if (i32.eq (local.get $ev_code) (i32.const 1))
           (then
-            (call $w_join (local.get $w2) (ref.null extern))
+            (call $w_join (local.get $w2) (i32.const 0))
             (call $subtask_drop (local.get $w2))
             (local.set $done (i32.or (local.get $done) (i32.const 2)))))
         (if (i32.ne (local.get $done) (i32.const 3))
@@ -2180,22 +2082,22 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
       (array.new $bytes (i32.const 77) (local.get $n)))
 
     (func (export "send-host-u8") (param $n i32)
-      (local $sr (ref extern))
-      (local $sw (ref extern))
-      (local $ws (ref extern))
-      (local $sub (ref extern))
+      (local $pair i64)
+      (local $sr i32)
+      (local $sw i32)
+      (local $ws i32)
+      (local $sub i32)
       (local $status i32)
-      (local $sub_opt (ref null extern))
+      (local $sub_opt i32)
       (local $rc i32)
-      (call $u8_new)
-      (local.set $sw)
-      (local.set $sr)
+      (local.set $pair (call $u8_new))
+      (local.set $sr (i32.wrap_i64 (local.get $pair)))
+      (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
       (local.get $sr)
       (call $host_u8)
-      (local.set $sub_opt)
       (local.set $status)
-      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
       (local.set $rc (call $u8_write (local.get $sw) (call $make_bytes (local.get $n)) (i32.const 0) (local.get $n)))
       (if (i32.eq (local.get $rc) (i32.const -1))
         (then (call $wait_two (local.get $ws) (local.get $sw) (local.get $sub)))
@@ -2205,30 +2107,30 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
           (drop (call $ws_wait (local.get $ws)))
           (drop)
           (drop)
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
       (call $ws_drop (local.get $ws)))
 
     (func (export "send-relay-u8") (param $n i32) (result i32)
-      (local $sr (ref extern))
-      (local $sw (ref extern))
-      (local $ws (ref extern))
+      (local $pair i64)
+      (local $sr i32)
+      (local $sw i32)
+      (local $ws i32)
       (local $out (ref $out_u32))
-      (local $sub (ref extern))
-      (local $sub_opt (ref null extern))
+      (local $sub i32)
+      (local $sub_opt i32)
       (local $status i32)
       (local $rc i32)
-      (call $u8_new)
-      (local.set $sw)
-      (local.set $sr)
+      (local.set $pair (call $u8_new))
+      (local.set $sr (i32.wrap_i64 (local.get $pair)))
+      (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
       (local.set $out (struct.new $out_u32 (i32.const 0)))
       (local.get $sr)
       (local.get $out)
       (call $relay_u8)
-      (local.set $sub_opt)
       (local.set $status)
-      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
       (local.set $rc (call $u8_write (local.get $sw) (call $make_bytes (local.get $n)) (i32.const 0) (local.get $n)))
       (if (i32.eq (local.get $rc) (i32.const -1))
         (then (call $wait_two (local.get $ws) (local.get $sw) (local.get $sub)))
@@ -2238,36 +2140,36 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
           (drop (call $ws_wait (local.get $ws)))
           (drop)
           (drop)
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
       (call $ws_drop (local.get $ws))
       (struct.get $out_u32 0 (local.get $out)))
 
     (func (export "send-host-str") (param $n i32)
-      (local $sr (ref extern))
-      (local $sw (ref extern))
-      (local $ws (ref extern))
+      (local $pair i64)
+      (local $sr i32)
+      (local $sw i32)
+      (local $ws i32)
       (local $arr (ref $str_arr))
       (local $s (ref $bytes))
-      (local $sub (ref extern))
-      (local $sub_opt (ref null extern))
+      (local $sub i32)
+      (local $sub_opt i32)
       (local $status i32)
       (local $rc i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local $done i32)
-      (call $str_new)
-      (local.set $sw)
-      (local.set $sr)
+      (local.set $pair (call $str_new))
+      (local.set $sr (i32.wrap_i64 (local.get $pair)))
+      (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
       (local.set $s (array.new_fixed $bytes 2 (i32.const 111) (i32.const 107)))
       (local.set $arr (array.new $str_arr (local.get $s) (local.get $n)))
       (local.get $sr)
       (call $host_str)
-      (local.set $sub_opt)
       (local.set $status)
-      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
       (local.set $rc (call $str_write (local.get $sw) (local.get $arr) (i32.const 0) (local.get $n)))
       (if (i32.eq (local.get $rc) (i32.const -1))
         (then
@@ -2275,17 +2177,17 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
           (call $w_join (local.get $sub) (local.get $ws))
           (loop $lp
             (call $ws_wait (local.get $ws))
-            (local.set $ev_w)
             (local.set $ev_p1)
+            (local.set $ev_w)
             (local.set $ev_code)
             (if (i32.eq (local.get $ev_code) (i32.const 3))
               (then
-                (call $w_join (local.get $sw) (ref.null extern))
+                (call $w_join (local.get $sw) (i32.const 0))
                 (call $str_drop_w (local.get $sw))
                 (local.set $done (i32.or (local.get $done) (i32.const 1)))))
             (if (i32.eq (local.get $ev_code) (i32.const 1))
               (then
-                (call $w_join (local.get $sub) (ref.null extern))
+                (call $w_join (local.get $sub) (i32.const 0))
                 (call $subtask_drop (local.get $sub))
                 (local.set $done (i32.or (local.get $done) (i32.const 2)))))
             (if (i32.ne (local.get $done) (i32.const 3))
@@ -2296,7 +2198,7 @@ async fn host_gc_stream_fuel_enforced_before_alloc() -> Result<()> {
           (drop (call $ws_wait (local.get $ws)))
           (drop)
           (drop)
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
       (call $ws_drop (local.get $ws)))
   )
@@ -2725,10 +2627,10 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
   (import "roundtrip-packet" (func $host_pkt (param "p" $packet) (result $packet)))
 
   (type $guest_res (resource (rep i32)))
-  (core func $host_res_drop (canon gc.resource.drop $host_res))
-  (core func $res_new (canon gc.resource.new $guest_res))
-  (core func $res_rep (canon gc.resource.rep $guest_res))
-  (core func $res_drop (canon gc.resource.drop $guest_res))
+  (core func $host_res_drop (canon resource.drop $host_res gc))
+  (core func $res_new (canon resource.new $guest_res gc))
+  (core func $res_rep (canon resource.rep $guest_res gc))
+  (core func $res_drop (canon resource.drop $guest_res gc))
   (core func $lower_pkt (canon lower (func $host_pkt) gc))
 
   (core module $m
@@ -2922,17 +2824,17 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
   (import "consume-stream" (func $cstream async (param "s" $s_u8)))
   (import "consume-future" (func $cfuture async (param "f" $f_pkt)))
 
-  (core func $s_new (canon gc.stream.new $s_u8))
+  (core func $s_new (canon stream.new $s_u8))
   (core func $s_write (canon stream.write $s_u8 async gc))
-  (core func $s_drop_w (canon gc.stream.drop-writable $s_u8))
-  (core func $f_new (canon gc.future.new $f_pkt))
+  (core func $s_drop_w (canon stream.drop-writable $s_u8))
+  (core func $f_new (canon future.new $f_pkt))
   (core func $f_write (canon future.write $f_pkt async gc))
-  (core func $f_drop_w (canon gc.future.drop-writable $f_pkt))
-  (core func $ws_new (canon gc.waitable-set.new))
-  (core func $ws_wait (canon gc.waitable-set.wait))
-  (core func $ws_drop (canon gc.waitable-set.drop))
-  (core func $w_join (canon gc.waitable.join))
-  (core func $subtask_drop (canon gc.subtask.drop))
+  (core func $f_drop_w (canon future.drop-writable $f_pkt))
+  (core func $ws_new (canon waitable-set.new))
+  (core func $ws_wait (canon waitable-set.wait gc))
+  (core func $ws_drop (canon waitable-set.drop))
+  (core func $w_join (canon waitable.join))
+  (core func $subtask_drop (canon subtask.drop))
   (core func $lower_step (canon lower (func $step) gc))
   (core func $lower_cstream (canon lower (func $cstream) async gc))
   (core func $lower_cfuture (canon lower (func $cfuture) async gc))
@@ -2941,21 +2843,21 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
     (type $bytes (array i8))
     (type $pkt_box (struct (field i32) (field (ref $bytes)) (field (ref $bytes))))
     (import "" "async-step" (func $astep (param i32 (ref $bytes) (ref $bytes)) (result i32 (ref $bytes) (ref $bytes))))
-    (import "" "consume-stream" (func $lcstream (param (ref extern)) (result i32 (ref null extern))))
-    (import "" "consume-future" (func $lcfuture (param (ref extern)) (result i32 (ref null extern))))
+    (import "" "consume-stream" (func $lcstream (param i32) (result i32)))
+    (import "" "consume-future" (func $lcfuture (param i32) (result i32)))
     (import "" "task-return" (func $tret (param i32 (ref $bytes) (ref $bytes))))
     (import "" "task-return-empty" (func $tret_empty))
-    (import "" "s-new" (func $snew (result (ref extern) (ref extern))))
-    (import "" "s-write" (func $swrite (param (ref extern) (ref $bytes) i32 i32) (result i32)))
-    (import "" "s-drop-w" (func $sdropw (param (ref extern))))
-    (import "" "f-new" (func $fnew (result (ref extern) (ref extern))))
-    (import "" "f-write" (func $fwrite (param (ref extern) (ref $pkt_box)) (result i32)))
-    (import "" "f-drop-w" (func $fdropw (param (ref extern))))
-    (import "" "ws-new" (func $ws_new (result (ref extern))))
-    (import "" "ws-wait" (func $ws_wait (param (ref extern)) (result i32 i32 (ref null extern))))
-    (import "" "ws-drop" (func $ws_drop (param (ref extern))))
-    (import "" "w-join" (func $w_join (param (ref extern) (ref null extern))))
-    (import "" "subtask-drop" (func $subtask_drop (param (ref extern))))
+    (import "" "s-new" (func $snew (result i64)))
+    (import "" "s-write" (func $swrite (param i32 (ref $bytes) i32 i32) (result i32)))
+    (import "" "s-drop-w" (func $sdropw (param i32)))
+    (import "" "f-new" (func $fnew (result i64)))
+    (import "" "f-write" (func $fwrite (param i32 (ref $pkt_box)) (result i32)))
+    (import "" "f-drop-w" (func $fdropw (param i32)))
+    (import "" "ws-new" (func $ws_new (result i32)))
+    (import "" "ws-wait" (func $ws_wait (param i32) (result i32 i32 i32)))
+    (import "" "ws-drop" (func $ws_drop (param i32)))
+    (import "" "w-join" (func $w_join (param i32 i32)))
+    (import "" "subtask-drop" (func $subtask_drop (param i32)))
 
     (func (export "run-async") (param i32 (ref $bytes) (ref $bytes))
       (local $live_payload (ref $bytes))
@@ -2974,26 +2876,26 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
       call $tret)
 
     (func (export "send-stream") (param $data (ref $bytes))
-      (local $sr (ref extern))
-      (local $sw (ref extern))
-      (local $ws (ref extern))
-      (local $sub (ref extern))
+      (local $pair i64)
+      (local $sr i32)
+      (local $sw i32)
+      (local $ws i32)
+      (local $sub i32)
       (local $status i32)
-      (local $sub_opt (ref null extern))
+      (local $sub_opt i32)
       (local $rc i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local $done i32)
-      (call $snew)
-      (local.set $sw)
-      (local.set $sr)
+      (local.set $pair (call $snew))
+      (local.set $sr (i32.wrap_i64 (local.get $pair)))
+      (local.set $sw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
       (local.get $sr)
       (call $lcstream)
-      (local.set $sub_opt)
       (local.set $status)
-      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
       (local.set $rc (call $swrite (local.get $sw) (local.get $data) (i32.const 0) (array.len (local.get $data))))
       (if (i32.eq (local.get $rc) (i32.const -1))
         (then
@@ -3001,17 +2903,17 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
           (call $w_join (local.get $sub) (local.get $ws))
           (loop $lp
             (call $ws_wait (local.get $ws))
-            (local.set $ev_w)
             (local.set $ev_p1)
+            (local.set $ev_w)
             (local.set $ev_code)
             (if (i32.eq (local.get $ev_code) (i32.const 3))
               (then
-                (call $w_join (local.get $sw) (ref.null extern))
+                (call $w_join (local.get $sw) (i32.const 0))
                 (call $sdropw (local.get $sw))
                 (local.set $done (i32.or (local.get $done) (i32.const 1)))))
             (if (i32.eq (local.get $ev_code) (i32.const 1))
               (then
-                (call $w_join (local.get $sub) (ref.null extern))
+                (call $w_join (local.get $sub) (i32.const 0))
                 (call $subtask_drop (local.get $sub))
                 (local.set $done (i32.or (local.get $done) (i32.const 2)))))
             (if (i32.ne (local.get $done) (i32.const 3))
@@ -3022,32 +2924,32 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
           (drop (call $ws_wait (local.get $ws)))
           (drop)
           (drop)
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
       (call $ws_drop (local.get $ws))
       (call $tret_empty))
 
     (func (export "send-future") (param i32 (ref $bytes) (ref $bytes))
-      (local $fr (ref extern))
-      (local $fw (ref extern))
-      (local $ws (ref extern))
-      (local $sub (ref extern))
+      (local $pair i64)
+      (local $fr i32)
+      (local $fw i32)
+      (local $ws i32)
+      (local $sub i32)
       (local $status i32)
-      (local $sub_opt (ref null extern))
+      (local $sub_opt i32)
       (local $rc i32)
       (local $ev_code i32)
       (local $ev_p1 i32)
-      (local $ev_w (ref null extern))
+      (local $ev_w i32)
       (local $done i32)
-      (call $fnew)
-      (local.set $fw)
-      (local.set $fr)
+      (local.set $pair (call $fnew))
+      (local.set $fr (i32.wrap_i64 (local.get $pair)))
+      (local.set $fw (i32.wrap_i64 (i64.shr_u (local.get $pair) (i64.const 32))))
       (local.set $ws (call $ws_new))
       (local.get $fr)
       (call $lcfuture)
-      (local.set $sub_opt)
       (local.set $status)
-      (local.set $sub (ref.as_non_null (local.get $sub_opt)))
+      (local.set $sub (i32.shr_u (local.get $status) (i32.const 4)))
       (local.set $rc (call $fwrite (local.get $fw) (struct.new $pkt_box (local.get 0) (local.get 1) (local.get 2))))
       (if (i32.eq (local.get $rc) (i32.const -1))
         (then
@@ -3055,17 +2957,17 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
           (call $w_join (local.get $sub) (local.get $ws))
           (loop $lp
             (call $ws_wait (local.get $ws))
-            (local.set $ev_w)
             (local.set $ev_p1)
+            (local.set $ev_w)
             (local.set $ev_code)
             (if (i32.eq (local.get $ev_code) (i32.const 5))
               (then
-                (call $w_join (local.get $fw) (ref.null extern))
+                (call $w_join (local.get $fw) (i32.const 0))
                 (call $fdropw (local.get $fw))
                 (local.set $done (i32.or (local.get $done) (i32.const 1)))))
             (if (i32.eq (local.get $ev_code) (i32.const 1))
               (then
-                (call $w_join (local.get $sub) (ref.null extern))
+                (call $w_join (local.get $sub) (i32.const 0))
                 (call $subtask_drop (local.get $sub))
                 (local.set $done (i32.or (local.get $done) (i32.const 2)))))
             (if (i32.ne (local.get $done) (i32.const 3))
@@ -3076,7 +2978,7 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
           (drop (call $ws_wait (local.get $ws)))
           (drop)
           (drop)
-          (call $w_join (local.get $sub) (ref.null extern))
+          (call $w_join (local.get $sub) (i32.const 0))
           (call $subtask_drop (local.get $sub))))
       (call $ws_drop (local.get $ws))
       (call $tret_empty))
@@ -3188,5 +3090,90 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
         assert_eq!(*got_stream.lock().unwrap(), stream_bytes);
         assert_eq!(*got_future.lock().unwrap(), Some(fut_in));
     }
+    Ok(())
+}
+
+#[test]
+fn gc_heap_bool_and_flags_validate_values() -> Result<()> {
+    wasmtime::component::flags! {
+        TestFlags {
+            #[component(name = "a")]
+            const A;
+            #[component(name = "b")]
+            const B;
+        }
+    }
+    #[derive(ComponentType, Lift, Lower)]
+    #[component(record)]
+    struct Fields {
+        flag: bool,
+        bits: TestFlags,
+    }
+    let wat = r#"
+(component
+  (type $flags-def (flags "a" "b"))
+  (export $flags "flags" (type $flags-def))
+  (type $fields-def (record (field "flag" bool) (field "bits" $flags)))
+  (export $fields "fields" (type $fields-def))
+  (core module $m
+    (type $a (array i8))
+    (type $s (struct (field i8) (field i8)))
+    (type $sa (array (ref $s)))
+    (func (export "fields") (param i32 i32) (result (ref $sa))
+      local.get 0 local.get 1 struct.new $s array.new_fixed $sa 1)
+    (func (export "one") (param i32) (result (ref $a))
+      local.get 0
+      array.new_fixed $a 1)
+    (func (export "flat") (param i32) (result i32) local.get 0))
+  (core instance $i (instantiate $m))
+  (func (export "bools") (param "v" u32) (result (list bool))
+    (canon lift (core func $i "one") gc))
+  (func (export "flags-list") (param "v" u32) (result (list $flags))
+    (canon lift (core func $i "one") gc))
+  (func (export "fields-list") (param "b" u32) (param "f" u32) (result (list $fields))
+    (canon lift (core func $i "fields") gc))
+  (func (export "flat-bool") (param "v" u32) (result bool)
+    (canon lift (core func $i "flat") gc))
+  (func (export "flat-flags") (param "v" u32) (result $flags)
+    (canon lift (core func $i "flat") gc)))
+"#;
+    let engine = gc_engine()?;
+    let component = Component::new(&engine, wat)?;
+    let linker = Linker::new(&engine);
+    // Each call gets an instance so an intentional trap cannot poison another case.
+    for (name, value, valid) in [("bools", 0, true), ("bools", 1, true),
+        ("bools", 2, false), ("flags-list", 3, true), ("flags-list", 4, false)] {
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &component)?;
+        let func = instance.get_func(&mut store, name).unwrap();
+        let mut out = [Val::Bool(false)];
+        assert_eq!(func.call(&mut store, &[Val::U32(value)], &mut out).is_ok(), valid);
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &component)?;
+        if name == "bools" {
+            let func = instance.get_typed_func::<(u32,), (Vec<bool>,)>(&mut store, name)?;
+            assert_eq!(func.call(&mut store, (value,)).is_ok(), valid);
+        } else {
+            let func = instance.get_typed_func::<(u32,), (Vec<TestFlags>,)>(&mut store, name)?;
+            assert_eq!(func.call(&mut store, (value,)).is_ok(), valid);
+        }
+    }
+    for (b, f, valid) in [(1, 3, true), (2, 3, false), (1, 4, false)] {
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &component)?;
+        let func = instance.get_func(&mut store, "fields-list").unwrap();
+        let mut out = [Val::Bool(false)];
+        assert_eq!(func.call(&mut store, &[Val::U32(b), Val::U32(f)], &mut out).is_ok(), valid);
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &component)?;
+        let func = instance.get_typed_func::<(u32, u32), (Vec<Fields>,)>(&mut store, "fields-list")?;
+        assert_eq!(func.call(&mut store, (b, f)).is_ok(), valid);
+    }
+    let mut store = Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &component)?;
+    let flat_bool = instance.get_typed_func::<(u32,), (bool,)>(&mut store, "flat-bool")?;
+    assert_eq!(flat_bool.call(&mut store, (2,))?, (true,));
+    let flat_flags = instance.get_typed_func::<(u32,), (TestFlags,)>(&mut store, "flat-flags")?;
+    assert_eq!(flat_flags.call(&mut store, (5,))?, (TestFlags::A,));
     Ok(())
 }

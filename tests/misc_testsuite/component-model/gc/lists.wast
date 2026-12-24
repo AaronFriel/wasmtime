@@ -141,7 +141,7 @@
       (local.set $out
         (call $items
           (array.new_fixed $item_list 2
-            (struct.new $item (i32.const 1000) (i32.const 5))
+            (struct.new $item (i32.const 1000) (i32.const 1))
             (struct.new $item (i32.const 234) (i32.const 0)))))
       (i32.add
         (struct.get_u $item 0 (array.get $item_list (local.get $out) (i32.const 0)))
@@ -379,7 +379,7 @@
   )
   "do not match")
 
-;; 6. `list<bool>` canonicalization (`255 -> 1`), `list<char>` invalid-char trap, and `list<flags20>`.
+;; 6. Canonical GC heap booleans and flags, plus an invalid-char trap.
 (component
   (type $f20' (flags
     "f0" "f1" "f2" "f3" "f4" "f5" "f6" "f7" "f8" "f9"
@@ -433,11 +433,11 @@
     (func (export "test-bools-and-flags") (result i32)
       (local $bs (ref $b_arr))
       (local $fs (ref $f_arr))
-      (local.set $bs (call $bools (array.new_fixed $b_arr 2 (i32.const 0) (i32.const 255))))
+      (local.set $bs (call $bools (array.new_fixed $b_arr 2 (i32.const 0) (i32.const 1))))
       (if (i32.ne (array.get_u $b_arr (local.get $bs) (i32.const 1)) (i32.const 1))
         (then (unreachable)))
-      (local.set $fs (call $flags20 (array.new_fixed $f_arr 1 (i32.const -1))))
-      ;; upper 12 bits must be masked to (1 << 20) - 1 = 0xfffff
+      (local.set $fs (call $flags20 (array.new_fixed $f_arr 1 (i32.const 0xfffff))))
+      ;; All 20 declared bits remain set.
       (array.get $f_arr (local.get $fs) (i32.const 0)))
 
     (func (export "bad-char") (result i32)
