@@ -217,9 +217,12 @@ impl HandleTable {
         next: u32,
         slots: crate::prelude::Vec<VMHandleTableSlot>,
     ) -> Result<()> {
-        if !self.slots.is_empty() {
+        // Instantiating may have used and freed a slot.
+        if !self.is_empty() {
             bail!("the handle table of a fresh instance is not empty");
         }
+        counter.used -= self.slots.len();
+        self.slots.clear();
         if !counter.has_room(slots.len()) {
             bail!("cannot allocate another handle: store handle limit exceeded");
         }
