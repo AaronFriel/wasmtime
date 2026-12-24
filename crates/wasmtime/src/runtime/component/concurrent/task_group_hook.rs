@@ -7,8 +7,8 @@ use crate::{AsContextMut as _, Store, StoreContextMut};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-struct TaskGroup {
-    ref_count: usize,
+pub(super) struct TaskGroup {
+    pub(super) ref_count: usize,
 }
 
 impl TableDebug for TaskGroup {
@@ -22,7 +22,7 @@ impl TableDebug for TaskGroup {
 ///
 /// See [TaskGroupHook] for details.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct TaskGroupId(TableId<TaskGroup>);
+pub struct TaskGroupId(pub(super) TableId<TaskGroup>);
 
 /// Trait for being notified by the runtime of activity concerning a "task group".
 ///

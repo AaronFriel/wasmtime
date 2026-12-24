@@ -124,7 +124,11 @@ mod error_contexts;
 mod func;
 mod future_stream_any;
 mod futures_and_streams;
+#[cfg(feature = "task-group-hook")]
+mod snapshot;
 pub(crate) mod table;
+#[cfg(feature = "task-group-hook")]
+pub use snapshot::{RestoreHooks, RestoredCall, ResumedCall, Snapshot, SnapshotMemory};
 #[cfg(feature = "task-group-hook")]
 mod task_group_hook;
 #[cfg(not(feature = "task-group-hook"))]
@@ -4068,78 +4072,7 @@ impl Instance {
         // `ConcurrentState::futures` so it will be polled by the event
         // loop and allocate a waitable handle to return to the guest.
 
-        // Wrap the future in a closure responsible for lowering the result into
-        // the guest's stack and memory, as well as notifying any waiters that
-        // the task returned.
-        let future = Box::pin(async move {
-            let result = match run_with_host_task_set(task, future).await? {
-                Some(result) => Some(result?),
-                None => None,
-            };
-            let result_is_some = result.is_some();
-            let on_complete = move |store: &mut dyn VMStore| {
-                // Restore the `current_thread` to be the host so `lower` knows
-                // how to manipulate borrows and knows which scope of borrows
-                // to check.
-                let mut store = token.as_context_mut(store);
-                let old = store.0.set_thread(task)?;
-
-                let status = if result.is_some() {
-                    Status::Returned
-                } else {
-                    Status::ReturnCancelled
-                };
-
-                lower(store.as_context_mut(), result, false, Some(task))?;
-                let state = store.0.concurrent_state_mut()?;
-                let resume_item = match &mut state.get_mut(task)?.state {
-                    // Cancellation is only complete once lowering has finished
-                    // and the terminal event can be published.
-                    pending @ HostTaskState::CalleeCancelling(_) => {
-                        let HostTaskState::CalleeCancelling(resume_item) =
-                            mem::replace(pending, HostTaskState::CalleeDone { cancelled: true })
-                        else {
-                            unreachable!()
-                        };
-                        resume_item
-                    }
-
-                    // Otherwise transition this task to the done state.
-                    other => {
-                        *other = HostTaskState::CalleeDone { cancelled: false };
-                        None
-                    }
-                };
-
-                if let Some(resume_item) = resume_item {
-                    state.set_switch_item(resume_item)?;
-                }
-
-                Waitable::Host(task).set_event(state, Some(Event::Subtask { status }))?;
-
-                store.0.set_thread(old)?;
-                Ok(())
-            };
-
-            tls::get(move |store| {
-                if result_is_some && result_may_require_realloc {
-                    // Lowering may call the guest's realloc function, so run
-                    // it on a worker fiber. This is required because the guest
-                    // might try to suspend the fiber which is unsound when it's
-                    // not actually on a fiber.
-                    store
-                        .concurrent_state_mut()?
-                        .push_high_priority(WorkItem::WorkerFunction(AlwaysMut::new(Box::new(
-                            on_complete,
-                        ))));
-                    Ok(())
-                } else {
-                    // No guest code can be called while lowering this result,
-                    // so avoid scheduling a worker fiber.
-                    on_complete(store)
-                }
-            })
-        });
+        let future = publish_host_task(token, task, future, result_may_require_realloc, lower);
 
         // Make this task visible to the guest and then record what it
         // was made visible as.
@@ -5397,6 +5330,46 @@ pub trait VMComponentAsyncStore {
 }
 
 /// SAFETY: See trait docs.
+impl<T> StoreContextMut<'_, T> {
+    /// Names the host call now being made, for [`Instance::snapshot`] and
+    /// [`Instance::restore`](crate::component::Instance::restore). Call it from
+    /// inside the future of an `async func` import. `tag` is not zero.
+    pub fn set_host_call_tag(&mut self, tag: u64) -> Result<()> {
+        let Some(task) = self.0.materialize_host_task_id()? else {
+            bail!("no host call is being made");
+        };
+        self.0.concurrent_state_mut()?.get_mut(task)?.tag = tag;
+        Ok(())
+    }
+}
+
+/// Notes where the result of a call just made with an async-lowered import
+/// goes, if it did not finish at once.
+pub(crate) fn note_pending(
+    store: &mut StoreOpaque,
+    instance: Instance,
+    status: u32,
+    resume: HostResume,
+) -> Result<()> {
+    let handle = status >> 4;
+    if handle == 0 {
+        return Ok(());
+    }
+    let ci = instance.id().get(store).component().env_component().options[resume.options].instance;
+    let (rep, host) = store
+        .instance_state(instance.runtime_instance(ci))
+        .handle_table()
+        .subtask_rep(handle)?;
+    if !host {
+        bail_bug!("a pending host call has a guest subtask's handle");
+    }
+    store
+        .concurrent_state_mut()?
+        .get_mut(TableId::<HostTask>::new(rep))?
+        .resume = Some(resume);
+    Ok(())
+}
+
 impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
     unsafe fn prepare_call(
         &mut self,
@@ -5827,6 +5800,100 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
     }
 }
 
+/// Where an async-lowered host call's result goes, kept while it is open so
+/// that a snapshot can ask for it again.
+#[derive(Copy, Clone)]
+pub(crate) struct HostResume {
+    pub(crate) ty: wasmtime_environ::component::TypeFuncIndex,
+    pub(crate) options: OptionsIndex,
+    pub(crate) retptr: usize,
+}
+
+/// Wraps the future of a host call which did not finish at once, so that its
+/// result is lowered into the guest and whoever waits for it hears of it.
+fn publish_host_task<T: 'static, R: Send + 'static>(
+    token: StoreToken<T>,
+    task: TableId<HostTask>,
+    future: Pin<Box<dyn Future<Output = Option<Result<R>>> + Send + 'static>>,
+    result_may_require_realloc: bool,
+    lower: impl FnOnce(StoreContextMut<T>, Option<R>, bool, Option<TableId<HostTask>>) -> Result<()>
+    + Send
+    + 'static,
+) -> HostTaskFuture {
+    // Wrap the future in a closure responsible for lowering the result into
+    // the guest's stack and memory, as well as notifying any waiters that
+    // the task returned.
+    Box::pin(async move {
+        let result = match run_with_host_task_set(task, future).await? {
+            Some(result) => Some(result?),
+            None => None,
+        };
+        let result_is_some = result.is_some();
+        let on_complete = move |store: &mut dyn VMStore| {
+            // Restore the `current_thread` to be the host so `lower` knows
+            // how to manipulate borrows and knows which scope of borrows
+            // to check.
+            let mut store = token.as_context_mut(store);
+            let old = store.0.set_thread(task)?;
+
+            let status = if result.is_some() {
+                Status::Returned
+            } else {
+                Status::ReturnCancelled
+            };
+
+            lower(store.as_context_mut(), result, false, Some(task))?;
+            let state = store.0.concurrent_state_mut()?;
+            let resume_item = match &mut state.get_mut(task)?.state {
+                // Cancellation is only complete once lowering has finished
+                // and the terminal event can be published.
+                pending @ HostTaskState::CalleeCancelling(_) => {
+                    let HostTaskState::CalleeCancelling(resume_item) =
+                        mem::replace(pending, HostTaskState::CalleeDone { cancelled: true })
+                    else {
+                        unreachable!()
+                    };
+                    resume_item
+                }
+
+                // Otherwise transition this task to the done state.
+                other => {
+                    *other = HostTaskState::CalleeDone { cancelled: false };
+                    None
+                }
+            };
+
+            if let Some(resume_item) = resume_item {
+                state.set_switch_item(resume_item)?;
+            }
+
+            Waitable::Host(task).set_event(state, Some(Event::Subtask { status }))?;
+
+            store.0.set_thread(old)?;
+            Ok(())
+        };
+
+        tls::get(move |store| {
+            if result_is_some && result_may_require_realloc {
+                // Lowering may call the guest's realloc function, so run
+                // it on a worker fiber. This is required because the guest
+                // might try to suspend the fiber which is unsound when it's
+                // not actually on a fiber.
+                store
+                    .concurrent_state_mut()?
+                    .push_high_priority(WorkItem::WorkerFunction(AlwaysMut::new(Box::new(
+                        on_complete,
+                    ))));
+                Ok(())
+            } else {
+                // No guest code can be called while lowering this result,
+                // so avoid scheduling a worker fiber.
+                on_complete(store)
+            }
+        })
+    })
+}
+
 type HostTaskFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
 /// Runs the given future with the current thread set to `task` each time it is
@@ -5863,6 +5930,12 @@ pub(crate) struct HostTask {
     state: HostTaskState,
 
     group: TaskGroupId,
+
+    /// The embedder's name for this call, for [`Instance::snapshot`].
+    tag: u64,
+
+    /// Where an async-lowered call's result goes.
+    resume: Option<HostResume>,
 }
 
 enum HostTaskState {
@@ -5915,6 +5988,14 @@ impl HostTask {
         caller: QualifiedThreadId,
     ) -> Result<Self> {
         let group = concurrent_state.get_mut(caller.task)?.group;
+        Self::in_group(concurrent_state, state, group)
+    }
+
+    fn in_group(
+        concurrent_state: &mut ConcurrentState,
+        state: HostTaskState,
+        group: TaskGroupId,
+    ) -> Result<Self> {
         concurrent_state.increment_group_ref_count(group)?;
 
         Ok(Self {
@@ -5922,6 +6003,8 @@ impl HostTask {
             call_context: CallContext::default(),
             state,
             group,
+            tag: 0,
+            resume: None,
         })
     }
 }
@@ -7466,6 +7549,22 @@ pub(crate) struct PreparedCall<R> {
 }
 
 impl<R> PreparedCall<R> {
+    #[cfg(feature = "task-group-hook")]
+    fn into_parts(
+        self,
+        store: &mut StoreOpaque,
+    ) -> Result<(
+        QualifiedThreadId,
+        oneshot::Receiver<LiftedResult>,
+        TaskGroupId,
+    )> {
+        let group = store
+            .concurrent_state_mut()?
+            .get_mut(self.thread.task)?
+            .group;
+        Ok((self.thread, self.rx, group))
+    }
+
     /// Acquire a reference to the `TaskId` for this `PreparedCall`.
     ///
     /// Note that this increments the reference count for the task, and
@@ -7673,6 +7772,19 @@ impl<R> StagedCall<R> {
     }
 }
 
+#[cfg(feature = "task-group-hook")]
+impl<R> StagedCall<R> {
+    /// The result of a call restored from a snapshot.
+    fn restored(store: StoreId, rx: oneshot::Receiver<LiftedResult>, group: TaskGroupId) -> Self {
+        StagedCall {
+            store,
+            rx,
+            _marker: PhantomData,
+            group,
+        }
+    }
+}
+
 impl<R> Future for StagedCall<R>
 where
     R: 'static,
@@ -7771,6 +7883,8 @@ mod tests {
             call_context: CallContext::default(),
             state,
             group,
+            tag: 0,
+            resume: None,
         })?;
         let handle = store_opaque
             .handle_table_insertion(

@@ -598,6 +598,21 @@ where
             },
         )?;
 
+        // A garbage collected guest's result goes into a struct, which is not
+        // carried by snapshots.
+        if !is_gc {
+            concurrent::note_pending(
+                store.0,
+                instance,
+                rc,
+                concurrent::HostResume {
+                    ty,
+                    options,
+                    retptr,
+                },
+            )?;
+        }
+
         storage[0].write(ValRaw::u32(rc));
 
         Ok(())

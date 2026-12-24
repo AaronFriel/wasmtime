@@ -6585,3 +6585,103 @@ mod tests {
         assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }
+
+#[cfg(feature = "task-group-hook")]
+/// A pending read of a stream with no payload.
+#[derive(Copy, Clone, Debug, serde_derive::Serialize, serde_derive::Deserialize)]
+pub(super) struct UnitRead {
+    pub(super) options: u32,
+    pub(super) align: u32,
+    pub(super) address: u64,
+    pub(super) count: u32,
+    pub(super) handle: u32,
+}
+
+#[cfg(feature = "task-group-hook")]
+/// One end of a stream with no payload, both of whose ends a guest holds.
+pub(super) struct UnitStreamEnd {
+    pub(super) state: u32,
+    pub(super) other: u32,
+    pub(super) is_read: bool,
+    pub(super) set: Option<u32>,
+    pub(super) read: Option<UnitRead>,
+}
+
+#[cfg(feature = "task-group-hook")]
+pub(super) fn unit_stream_end(state: &mut ConcurrentState, rep: u32) -> Result<UnitStreamEnd> {
+    let handle = TableId::<TransmitHandle>::new(rep);
+    let h = state.get_mut(handle)?;
+    let (id, set) = (h.state, h.common.set.map(|s| s.rep()));
+    if h.common.event.is_some() {
+        bail!("not now: a stream event waits to be delivered");
+    }
+    let t = state.get_mut(id)?;
+    let is_read = t.read_handle == handle;
+    let other = if is_read {
+        t.write_handle
+    } else {
+        t.read_handle
+    }
+    .rep();
+    if t.done || !matches!(t.write, WriteState::Open) {
+        bail!("not now: it holds a stream that is written, done or the host's");
+    }
+    let read = match &t.read {
+        ReadState::Open => None,
+        ReadState::GuestReady {
+            ty: TransmitIndex::Stream(_),
+            flat_abi: Some(FlatAbi { size: 0, align }),
+            options,
+            buffer: GuestTransmitBuffer::Linear { address },
+            count,
+            handle,
+            ..
+        } => Some(UnitRead {
+            options: options.as_u32(),
+            align: *align,
+            address: *address as u64,
+            count: count.as_u32(),
+            handle: *handle,
+        }),
+        _ => bail!("not now: it reads a stream or future which carries values"),
+    };
+    Ok(UnitStreamEnd {
+        state: id.rep(),
+        other,
+        is_read,
+        set,
+        read,
+    })
+}
+
+#[cfg(feature = "task-group-hook")]
+/// The stream again; returns (write end, read end).
+pub(super) fn restore_unit_stream(
+    state: &mut ConcurrentState,
+    instance: Instance,
+    caller_instance: RuntimeComponentInstanceIndex,
+    ty: TypeStreamTableIndex,
+    read: Option<UnitRead>,
+) -> Result<(u32, u32)> {
+    let index = TransmitIndex::Stream(ty);
+    let (w, r) = state.new_transmit(TransmitOrigin::guest(instance.id().instance(), index))?;
+    if let Some(x) = read {
+        let id = state.get_mut(r)?.state;
+        state.get_mut(id)?.read = ReadState::GuestReady {
+            ty: index,
+            caller_instance,
+            flat_abi: Some(FlatAbi {
+                size: 0,
+                align: x.align,
+            }),
+            instance,
+            options: OptionsIndex::from_u32(x.options),
+            buffer: GuestTransmitBuffer::Linear {
+                address: usize::try_from(x.address)?,
+            },
+            count: ItemCount::new(x.count)?,
+            handle: x.handle,
+        };
+    }
+    Ok((w.rep(), r.rep()))
+}

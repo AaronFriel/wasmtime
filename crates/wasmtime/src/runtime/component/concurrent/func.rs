@@ -179,6 +179,22 @@ impl Func {
         Ok(())
     }
 
+    #[cfg(feature = "task-group-hook")]
+    /// The task of a call of this export, as [`Self::start_call_concurrent`]
+    /// makes it but never queued, for a restored instance.
+    pub(super) fn prepare_waiting<T: Send + 'static>(
+        self,
+        store: StoreContextMut<'_, T>,
+    ) -> Result<(
+        concurrent::QualifiedThreadId,
+        futures::channel::oneshot::Receiver<concurrent::LiftedResult>,
+        TaskGroupId,
+    )> {
+        let mut store = store;
+        let prepared = self.prepare_call_dynamic(store.as_context_mut(), Vec::new())?;
+        prepared.into_parts(store.0)
+    }
+
     /// Calls `concurrent::prepare_call` with monomorphized functions for
     /// lowering the parameters and lifting the result.
     fn prepare_call_dynamic<'a, T: Send + 'static>(

@@ -128,6 +128,8 @@ pub use self::concurrent::{
     StreamConsumer, StreamProducer, StreamReader, StreamResult, TypedFuncCallConcurrent,
     VMComponentAsyncStore, VecBuffer, WriteBuffer,
 };
+#[cfg(all(feature = "component-model-async", feature = "task-group-hook"))]
+pub use self::concurrent::{RestoreHooks, RestoredCall, ResumedCall, Snapshot, SnapshotMemory};
 pub use self::func::{
     ComponentNamedList, ComponentType, Func, Lift, Lower, TypedFunc, WasmList, WasmStr,
 };
