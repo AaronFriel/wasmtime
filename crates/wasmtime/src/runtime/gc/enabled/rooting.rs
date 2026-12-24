@@ -1905,6 +1905,11 @@ where
         self.to_unrooted_(store.as_context().0)
     }
 
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn vm_gc_ref<'a>(&self, store: &'a StoreOpaque) -> Result<&'a VMGcRef> {
+        self.try_gc_ref(store)
+    }
+
     pub(crate) fn to_unrooted_(&self, store: &StoreOpaque) -> Result<crate::Unrooted<T>> {
         let gc_ref = self.try_gc_ref(store)?;
         Ok(crate::Unrooted::new(store, gc_ref))

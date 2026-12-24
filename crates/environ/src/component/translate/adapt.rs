@@ -212,7 +212,7 @@ impl<'data> Translator<'_, 'data> {
             let mut names = Vec::with_capacity(adapter_module.adapters.len());
             for adapter in adapter_module.adapters.iter() {
                 let name = format!("adapter{}", adapter.as_u32());
-                module.adapt(&name, *adapter);
+                module.adapt(&name, *adapter)?;
                 names.push(name);
             }
             let wasm = module.encode();
@@ -355,6 +355,33 @@ fn fact_import_to_core_def(
         fact::Import::StreamTransfer => simple_intrinsic(dfg::Trampoline::StreamTransfer),
         fact::Import::ErrorContextTransfer => {
             simple_intrinsic(dfg::Trampoline::ErrorContextTransfer)
+        }
+        fact::Import::GcArrayCopy { dst_ty } => {
+            simple_intrinsic(dfg::Trampoline::GcArrayCopy { dst_ty: *dst_ty })
+        }
+        fact::Import::GcStringFromGc => simple_intrinsic(dfg::Trampoline::GcStringFromGc),
+        fact::Import::GcStringFromLinear { memory, memory64 } => {
+            let memory = dfg.memories.push(unwrap_memory(memory));
+            simple_intrinsic(dfg::Trampoline::GcStringFromLinear {
+                memory,
+                memory64: *memory64,
+            })
+        }
+        fact::Import::GcStringPrepareToLinear => {
+            simple_intrinsic(dfg::Trampoline::GcStringPrepareToLinear)
+        }
+        fact::Import::GcStringWriteToLinear { memory, memory64 } => {
+            let memory = dfg.memories.push(unwrap_memory(memory));
+            simple_intrinsic(dfg::Trampoline::GcStringWriteToLinear {
+                memory,
+                memory64: *memory64,
+            })
+        }
+        fact::Import::GcResourceTransfer { src_gc, dst_gc } => {
+            simple_intrinsic(dfg::Trampoline::GcResourceTransfer {
+                src_gc: *src_gc,
+                dst_gc: *dst_gc,
+            })
         }
         fact::Import::Trap(trap) => simple_intrinsic(dfg::Trampoline::Trap(*trap)),
         fact::Import::HostcallFuel => simple_intrinsic(dfg::Trampoline::HostcallFuel),

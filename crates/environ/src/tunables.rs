@@ -124,6 +124,10 @@ define_tunables! {
         /// assertions baked into them.
         pub debug_adapter_modules: bool,
 
+        /// Whether FACT trampolines may pass identical validated immutable GC
+        /// aggregates zero-copy between GC components.
+        pub cm_gc_zero_copy: bool,
+
         /// Whether or not lowerings for relaxed simd instructions are forced to
         /// be deterministic.
         pub relaxed_simd_deterministic: bool,
@@ -285,6 +289,7 @@ impl Tunables {
             table_lazy_init: true,
             generate_address_map: true,
             debug_adapter_modules: false,
+            cm_gc_zero_copy: false,
             relaxed_simd_deterministic: false,
             winch_callable: false,
             signals_based_traps: false,

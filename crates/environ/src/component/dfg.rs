@@ -352,6 +352,18 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeResourceTableIndex,
     },
+    GcResourceNew {
+        instance: RuntimeComponentInstanceIndex,
+        ty: TypeResourceTableIndex,
+    },
+    GcResourceRep {
+        instance: RuntimeComponentInstanceIndex,
+        ty: TypeResourceTableIndex,
+    },
+    GcResourceDrop {
+        instance: RuntimeComponentInstanceIndex,
+        ty: TypeResourceTableIndex,
+    },
     BackpressureInc {
         instance: RuntimeComponentInstanceIndex,
     },
@@ -368,6 +380,7 @@ pub enum Trampoline {
     },
     WaitableSetNew {
         instance: RuntimeComponentInstanceIndex,
+        is_gc: bool,
     },
     WaitableSetWait {
         instance: RuntimeComponentInstanceIndex,
@@ -379,20 +392,25 @@ pub enum Trampoline {
     },
     WaitableSetDrop {
         instance: RuntimeComponentInstanceIndex,
+        is_gc: bool,
     },
     WaitableJoin {
         instance: RuntimeComponentInstanceIndex,
+        is_gc: bool,
     },
     SubtaskDrop {
         instance: RuntimeComponentInstanceIndex,
+        is_gc: bool,
     },
     SubtaskCancel {
         instance: RuntimeComponentInstanceIndex,
         async_: bool,
+        is_gc: bool,
     },
     StreamNew {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeStreamTableIndex,
+        is_gc: bool,
     },
     StreamRead {
         instance: RuntimeComponentInstanceIndex,
@@ -408,23 +426,28 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeStreamTableIndex,
         async_: bool,
+        is_gc: bool,
     },
     StreamCancelWrite {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeStreamTableIndex,
         async_: bool,
+        is_gc: bool,
     },
     StreamDropReadable {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeStreamTableIndex,
+        is_gc: bool,
     },
     StreamDropWritable {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeStreamTableIndex,
+        is_gc: bool,
     },
     FutureNew {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeFutureTableIndex,
+        is_gc: bool,
     },
     FutureRead {
         instance: RuntimeComponentInstanceIndex,
@@ -440,19 +463,23 @@ pub enum Trampoline {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeFutureTableIndex,
         async_: bool,
+        is_gc: bool,
     },
     FutureCancelWrite {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeFutureTableIndex,
         async_: bool,
+        is_gc: bool,
     },
     FutureDropReadable {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeFutureTableIndex,
+        is_gc: bool,
     },
     FutureDropWritable {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeFutureTableIndex,
+        is_gc: bool,
     },
     ErrorContextNew {
         instance: RuntimeComponentInstanceIndex,
@@ -467,6 +494,16 @@ pub enum Trampoline {
     ErrorContextDrop {
         instance: RuntimeComponentInstanceIndex,
         ty: TypeComponentLocalErrorContextTableIndex,
+        is_gc: bool,
+    },
+    GcHandleRefIndex {
+        instance: RuntimeComponentInstanceIndex,
+    },
+    GcHandleRefNew {
+        instance: RuntimeComponentInstanceIndex,
+    },
+    GcHandleRefGet {
+        instance: RuntimeComponentInstanceIndex,
     },
     ResourceTransferOwn,
     ResourceTransferBorrow,
@@ -483,6 +520,23 @@ pub enum Trampoline {
     FutureTransfer,
     StreamTransfer,
     ErrorContextTransfer,
+    GcArrayCopy {
+        dst_ty: ModuleInternedTypeIndex,
+    },
+    GcStringFromGc,
+    GcStringFromLinear {
+        memory: MemoryId,
+        memory64: bool,
+    },
+    GcStringPrepareToLinear,
+    GcStringWriteToLinear {
+        memory: MemoryId,
+        memory64: bool,
+    },
+    GcResourceTransfer {
+        src_gc: bool,
+        dst_gc: bool,
+    },
     Trap(Trap),
     HostcallFuel,
     EnterSyncCall,
@@ -1016,6 +1070,18 @@ impl LinearizeDfg<'_> {
                 instance: *instance,
                 ty: *ty,
             },
+            Trampoline::GcResourceNew { instance, ty } => info::Trampoline::GcResourceNew {
+                instance: *instance,
+                ty: *ty,
+            },
+            Trampoline::GcResourceDrop { instance, ty } => info::Trampoline::GcResourceDrop {
+                instance: *instance,
+                ty: *ty,
+            },
+            Trampoline::GcResourceRep { instance, ty } => info::Trampoline::GcResourceRep {
+                instance: *instance,
+                ty: *ty,
+            },
             Trampoline::BackpressureInc { instance } => info::Trampoline::BackpressureInc {
                 instance: *instance,
             },
@@ -1034,8 +1100,9 @@ impl LinearizeDfg<'_> {
             Trampoline::TaskCancel { instance } => info::Trampoline::TaskCancel {
                 instance: *instance,
             },
-            Trampoline::WaitableSetNew { instance } => info::Trampoline::WaitableSetNew {
+            Trampoline::WaitableSetNew { instance, is_gc } => info::Trampoline::WaitableSetNew {
                 instance: *instance,
+                is_gc: *is_gc,
             },
             Trampoline::WaitableSetWait { instance, options } => {
                 info::Trampoline::WaitableSetWait {
@@ -1049,22 +1116,35 @@ impl LinearizeDfg<'_> {
                     options: self.options(*options),
                 }
             }
-            Trampoline::WaitableSetDrop { instance } => info::Trampoline::WaitableSetDrop {
+            Trampoline::WaitableSetDrop { instance, is_gc } => info::Trampoline::WaitableSetDrop {
                 instance: *instance,
+                is_gc: *is_gc,
             },
-            Trampoline::WaitableJoin { instance } => info::Trampoline::WaitableJoin {
+            Trampoline::WaitableJoin { instance, is_gc } => info::Trampoline::WaitableJoin {
                 instance: *instance,
+                is_gc: *is_gc,
             },
-            Trampoline::SubtaskDrop { instance } => info::Trampoline::SubtaskDrop {
+            Trampoline::SubtaskDrop { instance, is_gc } => info::Trampoline::SubtaskDrop {
                 instance: *instance,
+                is_gc: *is_gc,
             },
-            Trampoline::SubtaskCancel { instance, async_ } => info::Trampoline::SubtaskCancel {
+            Trampoline::SubtaskCancel {
+                instance,
+                async_,
+                is_gc,
+            } => info::Trampoline::SubtaskCancel {
                 instance: *instance,
                 async_: *async_,
+                is_gc: *is_gc,
             },
-            Trampoline::StreamNew { instance, ty } => info::Trampoline::StreamNew {
+            Trampoline::StreamNew {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::StreamNew {
                 instance: *instance,
                 ty: *ty,
+                is_gc: *is_gc,
             },
             Trampoline::StreamRead {
                 instance,
@@ -1088,35 +1168,50 @@ impl LinearizeDfg<'_> {
                 instance,
                 ty,
                 async_,
+                is_gc,
             } => info::Trampoline::StreamCancelRead {
                 instance: *instance,
                 ty: *ty,
                 async_: *async_,
+                is_gc: *is_gc,
             },
             Trampoline::StreamCancelWrite {
                 instance,
                 ty,
                 async_,
+                is_gc,
             } => info::Trampoline::StreamCancelWrite {
                 instance: *instance,
                 ty: *ty,
                 async_: *async_,
+                is_gc: *is_gc,
             },
-            Trampoline::StreamDropReadable { instance, ty } => {
-                info::Trampoline::StreamDropReadable {
-                    instance: *instance,
-                    ty: *ty,
-                }
-            }
-            Trampoline::StreamDropWritable { instance, ty } => {
-                info::Trampoline::StreamDropWritable {
-                    instance: *instance,
-                    ty: *ty,
-                }
-            }
-            Trampoline::FutureNew { instance, ty } => info::Trampoline::FutureNew {
+            Trampoline::StreamDropReadable {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::StreamDropReadable {
                 instance: *instance,
                 ty: *ty,
+                is_gc: *is_gc,
+            },
+            Trampoline::StreamDropWritable {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::StreamDropWritable {
+                instance: *instance,
+                ty: *ty,
+                is_gc: *is_gc,
+            },
+            Trampoline::FutureNew {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::FutureNew {
+                instance: *instance,
+                ty: *ty,
+                is_gc: *is_gc,
             },
             Trampoline::FutureRead {
                 instance,
@@ -1140,32 +1235,42 @@ impl LinearizeDfg<'_> {
                 instance,
                 ty,
                 async_,
+                is_gc,
             } => info::Trampoline::FutureCancelRead {
                 instance: *instance,
                 ty: *ty,
                 async_: *async_,
+                is_gc: *is_gc,
             },
             Trampoline::FutureCancelWrite {
                 instance,
                 ty,
                 async_,
+                is_gc,
             } => info::Trampoline::FutureCancelWrite {
                 instance: *instance,
                 ty: *ty,
                 async_: *async_,
+                is_gc: *is_gc,
             },
-            Trampoline::FutureDropReadable { instance, ty } => {
-                info::Trampoline::FutureDropReadable {
-                    instance: *instance,
-                    ty: *ty,
-                }
-            }
-            Trampoline::FutureDropWritable { instance, ty } => {
-                info::Trampoline::FutureDropWritable {
-                    instance: *instance,
-                    ty: *ty,
-                }
-            }
+            Trampoline::FutureDropReadable {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::FutureDropReadable {
+                instance: *instance,
+                ty: *ty,
+                is_gc: *is_gc,
+            },
+            Trampoline::FutureDropWritable {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::FutureDropWritable {
+                instance: *instance,
+                ty: *ty,
+                is_gc: *is_gc,
+            },
             Trampoline::ErrorContextNew {
                 instance,
                 ty,
@@ -1184,9 +1289,23 @@ impl LinearizeDfg<'_> {
                 ty: *ty,
                 options: self.options(*options),
             },
-            Trampoline::ErrorContextDrop { instance, ty } => info::Trampoline::ErrorContextDrop {
+            Trampoline::ErrorContextDrop {
+                instance,
+                ty,
+                is_gc,
+            } => info::Trampoline::ErrorContextDrop {
                 instance: *instance,
                 ty: *ty,
+                is_gc: *is_gc,
+            },
+            Trampoline::GcHandleRefIndex { instance } => info::Trampoline::GcHandleRefIndex {
+                instance: *instance,
+            },
+            Trampoline::GcHandleRefNew { instance } => info::Trampoline::GcHandleRefNew {
+                instance: *instance,
+            },
+            Trampoline::GcHandleRefGet { instance } => info::Trampoline::GcHandleRefGet {
+                instance: *instance,
             },
             Trampoline::ResourceTransferOwn => info::Trampoline::ResourceTransferOwn,
             Trampoline::ResourceTransferBorrow => info::Trampoline::ResourceTransferBorrow,
@@ -1206,6 +1325,25 @@ impl LinearizeDfg<'_> {
             Trampoline::FutureTransfer => info::Trampoline::FutureTransfer,
             Trampoline::StreamTransfer => info::Trampoline::StreamTransfer,
             Trampoline::ErrorContextTransfer => info::Trampoline::ErrorContextTransfer,
+            Trampoline::GcArrayCopy { dst_ty } => info::Trampoline::GcArrayCopy { dst_ty: *dst_ty },
+            Trampoline::GcStringFromGc => info::Trampoline::GcStringFromGc,
+            Trampoline::GcStringFromLinear { memory, memory64 } => info::Trampoline::GcStringFromLinear {
+                memory: self.runtime_memory(*memory),
+                memory64: *memory64,
+            },
+            Trampoline::GcStringPrepareToLinear => info::Trampoline::GcStringPrepareToLinear,
+            Trampoline::GcStringWriteToLinear { memory, memory64 } => {
+                info::Trampoline::GcStringWriteToLinear {
+                    memory: self.runtime_memory(*memory),
+                    memory64: *memory64,
+                }
+            }
+            Trampoline::GcResourceTransfer { src_gc, dst_gc } => {
+                info::Trampoline::GcResourceTransfer {
+                    src_gc: *src_gc,
+                    dst_gc: *dst_gc,
+                }
+            }
             Trampoline::Trap(trap) => info::Trampoline::Trap(*trap),
             Trampoline::HostcallFuel => info::Trampoline::HostcallFuel,
             Trampoline::EnterSyncCall => info::Trampoline::EnterSyncCall,

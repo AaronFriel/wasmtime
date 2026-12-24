@@ -702,6 +702,39 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
             }
+            GcResourceNew(id, ty) => {
+                let id = types.resource_id(id.resource());
+                let index = self.result.trampolines.push((
+                    *ty,
+                    dfg::Trampoline::GcResourceNew {
+                        instance: frame.instance,
+                        ty: id,
+                    },
+                ));
+                frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
+            }
+            GcResourceRep(id, ty) => {
+                let id = types.resource_id(id.resource());
+                let index = self.result.trampolines.push((
+                    *ty,
+                    dfg::Trampoline::GcResourceRep {
+                        instance: frame.instance,
+                        ty: id,
+                    },
+                ));
+                frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
+            }
+            GcResourceDrop(id, ty) => {
+                let id = types.resource_id(id.resource());
+                let index = self.result.trampolines.push((
+                    *ty,
+                    dfg::Trampoline::GcResourceDrop {
+                        instance: frame.instance,
+                        ty: id,
+                    },
+                ));
+                frame.funcs.push((*ty, dfg::CoreDef::Trampoline(index)));
+            }
             BackpressureInc { func } => {
                 let index = self.result.trampolines.push((
                     *func,
@@ -749,11 +782,12 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            WaitableSetNew { func } => {
+            WaitableSetNew { func, is_gc } => {
                 let index = self.result.trampolines.push((
                     *func,
                     dfg::Trampoline::WaitableSetNew {
                         instance: frame.instance,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
@@ -786,44 +820,52 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((func, dfg::CoreDef::Trampoline(index)));
             }
-            WaitableSetDrop { func } => {
+            WaitableSetDrop { func, is_gc } => {
                 let index = self.result.trampolines.push((
                     *func,
                     dfg::Trampoline::WaitableSetDrop {
                         instance: frame.instance,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            WaitableJoin { func } => {
+            WaitableJoin { func, is_gc } => {
                 let index = self.result.trampolines.push((
                     *func,
                     dfg::Trampoline::WaitableJoin {
                         instance: frame.instance,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            SubtaskDrop { func } => {
+            SubtaskDrop { func, is_gc } => {
                 let index = self.result.trampolines.push((
                     *func,
                     dfg::Trampoline::SubtaskDrop {
                         instance: frame.instance,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            SubtaskCancel { func, async_ } => {
+            SubtaskCancel {
+                func,
+                async_,
+                is_gc,
+            } => {
                 let index = self.result.trampolines.push((
                     *func,
                     dfg::Trampoline::SubtaskCancel {
                         instance: frame.instance,
                         async_: *async_,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            StreamNew { ty, func } => {
+            StreamNew { ty, func, is_gc } => {
                 let InterfaceType::Stream(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -834,6 +876,7 @@ impl<'a> Inliner<'a> {
                     dfg::Trampoline::StreamNew {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
@@ -878,7 +921,12 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((func, dfg::CoreDef::Trampoline(index)));
             }
-            StreamCancelRead { ty, func, async_ } => {
+            StreamCancelRead {
+                ty,
+                func,
+                async_,
+                is_gc,
+            } => {
                 let InterfaceType::Stream(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -890,11 +938,17 @@ impl<'a> Inliner<'a> {
                         instance: frame.instance,
                         ty,
                         async_: *async_,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            StreamCancelWrite { ty, func, async_ } => {
+            StreamCancelWrite {
+                ty,
+                func,
+                async_,
+                is_gc,
+            } => {
                 let InterfaceType::Stream(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -906,11 +960,12 @@ impl<'a> Inliner<'a> {
                         instance: frame.instance,
                         ty,
                         async_: *async_,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            StreamDropReadable { ty, func } => {
+            StreamDropReadable { ty, func, is_gc } => {
                 let InterfaceType::Stream(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -921,11 +976,12 @@ impl<'a> Inliner<'a> {
                     dfg::Trampoline::StreamDropReadable {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            StreamDropWritable { ty, func } => {
+            StreamDropWritable { ty, func, is_gc } => {
                 let InterfaceType::Stream(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -936,11 +992,12 @@ impl<'a> Inliner<'a> {
                     dfg::Trampoline::StreamDropWritable {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            FutureNew { ty, func } => {
+            FutureNew { ty, func, is_gc } => {
                 let InterfaceType::Future(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -951,6 +1008,7 @@ impl<'a> Inliner<'a> {
                     dfg::Trampoline::FutureNew {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
@@ -995,7 +1053,12 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((func, dfg::CoreDef::Trampoline(index)));
             }
-            FutureCancelRead { ty, func, async_ } => {
+            FutureCancelRead {
+                ty,
+                func,
+                async_,
+                is_gc,
+            } => {
                 let InterfaceType::Future(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -1007,11 +1070,17 @@ impl<'a> Inliner<'a> {
                         instance: frame.instance,
                         ty,
                         async_: *async_,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            FutureCancelWrite { ty, func, async_ } => {
+            FutureCancelWrite {
+                ty,
+                func,
+                async_,
+                is_gc,
+            } => {
                 let InterfaceType::Future(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -1023,11 +1092,12 @@ impl<'a> Inliner<'a> {
                         instance: frame.instance,
                         ty,
                         async_: *async_,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            FutureDropReadable { ty, func } => {
+            FutureDropReadable { ty, func, is_gc } => {
                 let InterfaceType::Future(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -1038,11 +1108,12 @@ impl<'a> Inliner<'a> {
                     dfg::Trampoline::FutureDropReadable {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
-            FutureDropWritable { ty, func } => {
+            FutureDropWritable { ty, func, is_gc } => {
                 let InterfaceType::Future(ty) =
                     types.defined_type(frame.translation.types_ref(), *ty)?
                 else {
@@ -1053,6 +1124,7 @@ impl<'a> Inliner<'a> {
                     dfg::Trampoline::FutureDropWritable {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
@@ -1089,13 +1161,41 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((func, dfg::CoreDef::Trampoline(index)));
             }
-            ErrorContextDrop { func } => {
+            ErrorContextDrop { func, is_gc } => {
                 let ty = types.error_context_table_type()?;
                 let index = self.result.trampolines.push((
                     *func,
                     dfg::Trampoline::ErrorContextDrop {
                         instance: frame.instance,
                         ty,
+                        is_gc: *is_gc,
+                    },
+                ));
+                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
+            }
+            GcHandleRefIndex { func } => {
+                let index = self.result.trampolines.push((
+                    *func,
+                    dfg::Trampoline::GcHandleRefIndex {
+                        instance: frame.instance,
+                    },
+                ));
+                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
+            }
+            GcHandleRefNew { func } => {
+                let index = self.result.trampolines.push((
+                    *func,
+                    dfg::Trampoline::GcHandleRefNew {
+                        instance: frame.instance,
+                    },
+                ));
+                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
+            }
+            GcHandleRefGet { func } => {
+                let index = self.result.trampolines.push((
+                    *func,
+                    dfg::Trampoline::GcHandleRefGet {
+                        instance: frame.instance,
                     },
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));

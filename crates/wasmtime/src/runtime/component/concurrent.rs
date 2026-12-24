@@ -1136,7 +1136,7 @@ fn invoke_callback(
     task: TableId<GuestTask>,
     event: Event,
     handle: u32,
-) -> Result<u32> {
+) -> Result<(u32, u32)> {
     let Some(callback) = store.concurrent_state_mut()?.get_mut(task)?.callback.take() else {
         bail_bug!("guest task callback field not present")
     };
@@ -2217,7 +2217,7 @@ impl StoreOpaque {
             state,
             Box::new(move |_, _| bail_bug!("cannot lower params in sync call")),
             LiftResult {
-                lift: Box::new(move |_, _| bail_bug!("cannot lift result in sync call")),
+                lift: Box::new(move |_, _, _| bail_bug!("cannot lift result in sync call")),
                 ty: TypeTupleIndex::reserved_value(),
                 memory: None,
                 string_encoding: StringEncoding::Utf8,
@@ -2226,6 +2226,7 @@ impl StoreOpaque {
             None,
             callee,
             callee_async_typed,
+            false,
             false,
         )?;
 
@@ -3109,7 +3110,7 @@ impl Instance {
         store: &mut dyn VMStore,
         guest_thread: QualifiedThreadId,
         runtime_instance: RuntimeInstance,
-        call: impl FnOnce(&mut dyn VMStore) -> Result<u32>,
+        call: impl FnOnce(&mut dyn VMStore) -> Result<(u32, u32)>,
     ) -> Result<()> {
         let old_thread = store.set_thread(guest_thread)?;
         log::trace!(
@@ -3118,24 +3119,21 @@ impl Instance {
 
         store.enter_instance(runtime_instance);
 
-        let mut code = call(store)?;
+        let (mut code, mut set) = call(store)?;
 
         // Implement the spec behavior here of effectively ignoring the return
         // code if there's a pending cancellation for this task available.
         //
         // TODO: the spec doesn't validate anything here, but seems like the
         // waitable set may want to be validated?
-        if matches!(
-            unpack_callback_code(code).0,
-            callback_code::YIELD | callback_code::WAIT
-        ) && let Some((event, _)) = self.get_event(store, guest_thread.task, None, true)?
+        if matches!(code, callback_code::YIELD | callback_code::WAIT)
+            && let Some((event, _)) = self.get_event(store, guest_thread.task, None, true)?
         {
-            let (unpacked, set) = unpack_callback_code(code);
             log::trace!(
-                "{guest_thread:?} returned callback code {unpacked} (set: {set}) with a pending \
+                "{guest_thread:?} returned callback code {code} (set: {set}) with a pending \
                  cancellation; delivering it via callback"
             );
-            code = invoke_callback(store, guest_thread.task, event, 0)?;
+            (code, set) = invoke_callback(store, guest_thread.task, event, 0)?;
         }
 
         store.exit_instance(runtime_instance)?;
@@ -3144,7 +3142,6 @@ impl Instance {
         log::trace!("callback-lifted call: restored {old_thread:?} as current thread");
 
         let store = &mut **store;
-        let (code, set) = unpack_callback_code(code);
 
         log::trace!("received callback code from {guest_thread:?}: {code} (set: {set})");
 
@@ -3377,11 +3374,10 @@ impl Instance {
             )
         };
 
-        let callee_instance = store
-            .0
-            .concurrent_state_mut()?
-            .get_mut(guest_thread.task)?
-            .instance;
+        let (callee_instance, callee_is_gc) = {
+            let task = store.0.concurrent_state_mut()?.get_mut(guest_thread.task)?;
+            (task.instance, task.is_gc)
+        };
 
         let fun = if callback.is_some() {
             assert!(async_);
@@ -3395,9 +3391,32 @@ impl Instance {
                 self.handle_callback_code(store, guest_thread, callee_instance, |store| {
                     let storage = call(store)?;
 
-                    // SAFETY: `wasmparser` will have validated that the
-                    // callback function returns a `i32` result.
-                    Ok(unsafe { storage[0].assume_init() }.get_i32() as u32)
+                    // SAFETY: `wasmparser` validated the lifted export return
+                    // signature: `i32` (linear) or `(i32, externref)` (GC).
+                    let raw0 = unsafe { storage[0].assume_init() }.get_i32() as u32;
+                    if callee_is_gc {
+                        #[cfg(feature = "gc")]
+                        {
+                            let set = if raw0 == callback_code::WAIT {
+                                let raw_set = unsafe { storage[1].assume_init() }.get_externref();
+                                crate::runtime::vm::component::gc_handles::unbox_async_handle_ref(
+                                    store,
+                                    self,
+                                    callee_instance.index,
+                                    raw_set,
+                                )?
+                            } else {
+                                0
+                            };
+                            Ok((raw0, set))
+                        }
+                        #[cfg(not(feature = "gc"))]
+                        {
+                            bail!("GC canonical ABI requires the `gc` crate feature")
+                        }
+                    } else {
+                        Ok(unpack_callback_code(raw0))
+                    }
                 })
             }) as Box<dyn FnOnce(&mut dyn VMStore) -> Result<()> + Send + Sync>
         } else {
@@ -3466,25 +3485,21 @@ impl Instance {
 
                     // SAFETY: `result_count` represents the number of core Wasm
                     // results returned, per `wasmparser`.
-                    let result = (lift.lift)(store, unsafe {
+                    let result = (lift.lift)(store, None, unsafe {
                         mem::transmute::<&[MaybeUninit<ValRaw>], &[ValRaw]>(
                             &storage[..result_count],
                         )
                     })?;
 
-                    let post_return_arg = match result_count {
-                        0 => ValRaw::i32(0),
-                        // SAFETY: `result_count` represents the number of
-                        // core Wasm results returned, per `wasmparser`.
-                        1 => unsafe { storage[0].assume_init() },
-                        _ => unreachable!(),
+                    let post_return_args = unsafe {
+                        mem::transmute::<&[MaybeUninit<ValRaw>], &[ValRaw]>(&storage[..result_count])
                     };
 
                     unsafe {
                         call_post_return(
                             token.as_context_mut(store),
                             post_return.map(|v| v.as_non_null()),
-                            post_return_arg,
+                            post_return_args,
                             flags,
                         )?;
                     }
@@ -3675,7 +3690,7 @@ impl Instance {
                 Ok(())
             }),
             LiftResult {
-                lift: Box::new(move |store, src| {
+                lift: Box::new(move |store, _task_return_options, src| {
                     // SAFETY: See comment in closure passed as `lower_params`
                     // parameter above.
                     let mut store = token.as_context_mut(store);
@@ -3704,13 +3719,10 @@ impl Instance {
                     if sync_caller {
                         state.get_mut(thread.task)?.sync_result = SyncResult::Produced(
                             if let ResultInfo::Stack { result_count } = &result_info {
-                                match result_count {
-                                    0 => None,
-                                    1 => Some(my_src[0]),
-                                    _ => unreachable!(),
-                                }
+                                let count = usize::try_from(*result_count)?;
+                                my_src[..count].into()
                             } else {
-                                None
+                                SmallVec::new()
                             },
                         );
                     }
@@ -3726,6 +3738,7 @@ impl Instance {
             callee_async_typed,
             // We don't know whether the callee export was lifted sync or async
             // yet, but we'll update this in `start_call`:
+            false,
             false,
         )?;
 
@@ -3747,8 +3760,58 @@ impl Instance {
         function: SendSyncPtr<VMFuncRef>,
         event: Event,
         handle: u32,
-    ) -> Result<u32> {
+        is_gc: bool,
+        runtime_instance: RuntimeComponentInstanceIndex,
+    ) -> Result<(u32, u32)> {
         let (ordinal, result) = event.parts();
+        if is_gc {
+            #[cfg(feature = "gc")]
+            {
+                let handle_ref = if handle == 0 {
+                    0
+                } else {
+                    crate::runtime::vm::component::gc_handles::box_async_handle_ref(
+                        store.0,
+                        self,
+                        runtime_instance,
+                        handle,
+                    )?
+                };
+                let params = &mut [
+                    ValRaw::u32(ordinal),
+                    ValRaw::u32(result),
+                    ValRaw::externref(handle_ref),
+                ];
+                // SAFETY: `wasmparser` validated the GC callback signature is
+                // `(i32, i32, externref) -> (i32, externref)`.
+                unsafe {
+                    crate::Func::call_unchecked_raw(
+                        &mut store,
+                        function.as_non_null(),
+                        params.as_mut_slice().into(),
+                        CallKind::Component,
+                    )?;
+                }
+                let code = params[0].get_u32();
+                let set = if code == callback_code::WAIT {
+                    crate::runtime::vm::component::gc_handles::unbox_async_handle_ref(
+                        store.0,
+                        self,
+                        runtime_instance,
+                        params[1].get_externref(),
+                    )?
+                } else {
+                    0
+                };
+                return Ok((code, set));
+            }
+            #[cfg(not(feature = "gc"))]
+            {
+                let _ = runtime_instance;
+                bail!("GC canonical ABI requires the `gc` crate feature")
+            }
+        }
+        let _ = runtime_instance;
         let params = &mut [
             ValRaw::u32(ordinal),
             ValRaw::u32(handle),
@@ -3766,7 +3829,7 @@ impl Instance {
                 CallKind::Component,
             )?;
         }
-        Ok(params[0].get_u32())
+        Ok(unpack_callback_code(params[0].get_u32()))
     }
 
     /// Start a guest->guest call previously prepared using
@@ -3817,7 +3880,7 @@ impl Instance {
         let param_count = usize::try_from(param_count)?;
         assert!(param_count <= MAX_FLAT_PARAMS);
         let result_count = usize::try_from(result_count)?;
-        assert!(result_count <= MAX_FLAT_RESULTS);
+        assert!(result_count <= crate::component::func::MAX_FLAT_GC_RESULTS);
 
         let task = state.get_mut(guest_thread.task)?;
         let callee_async_typed = task.async_typed;
@@ -3830,9 +3893,19 @@ impl Instance {
             // the callback and related context as part of the task so we can
             // call it later when needed.
             let callback = SendSyncPtr::new(callback);
+            let callee_is_gc = task.is_gc;
             task.callback = Some(Box::new(move |store, event, handle| {
                 let store = token.as_context_mut(store);
-                unsafe { self.call_callback::<T>(store, callback, event, handle) }
+                unsafe {
+                    self.call_callback::<T>(
+                        store,
+                        callback,
+                        event,
+                        handle,
+                        callee_is_gc,
+                        callee_instance.index,
+                    )
+                }
             }));
         }
 
@@ -3978,8 +4051,10 @@ impl Instance {
             // if any, has been stashed in `GuestTask::sync_result`.
             let state = store.0.concurrent_state_mut()?;
             let task = state.get_mut(guest_thread.task)?;
-            if let Some(Some(result)) = task.sync_result.take()? {
-                storage[0] = MaybeUninit::new(result);
+            if let Some(results) = task.sync_result.take()? {
+                for (slot, val) in storage.iter_mut().zip(results) {
+                    *slot = MaybeUninit::new(val);
+                }
             }
         }
 
@@ -4204,8 +4279,9 @@ impl Instance {
                     // specified per validation, so not invalid.
                     None => false,
                 },
-                // Always invalid as this isn't supported.
-                CanonicalOptionsDataModel::Gc { .. } => true,
+                // GC components validate memory absence and flat/overflow result
+                // layout statically; lifting handles `0..=16` flat or boxed GC results.
+                CanonicalOptionsDataModel::Gc { .. } => false,
             };
 
         if invalid {
@@ -4214,7 +4290,7 @@ impl Instance {
 
         log::trace!("task.return for {guest_thread:?}");
 
-        let result = (lift.lift)(store, storage)?;
+        let result = (lift.lift)(store, Some(options), storage)?;
         self.task_complete(store, guest_thread.task, result, Status::Returned)
     }
 
@@ -4442,6 +4518,36 @@ impl Instance {
         )
     }
 
+    /// Implements the `gc.waitable-set.wait` intrinsic, returning `(ordinal, handle, result)`.
+    #[cfg(feature = "gc")]
+    pub(crate) fn gc_waitable_set_wait(
+        self,
+        store: &mut StoreOpaque,
+        options: OptionsIndex,
+        set: u32,
+    ) -> Result<(u32, u32, u32)> {
+        let &CanonicalOptions {
+            instance: caller_instance,
+            ..
+        } = &self.id().get(store).component().env_component().options[options];
+        let caller = self.runtime_instance(caller_instance);
+        let rep = store
+            .instance_state(caller)
+            .handle_table()
+            .waitable_set_rep(set)?;
+
+        self.waitable_check_parts(
+            store,
+            caller,
+            WaitableCheck::Wait,
+            WaitableCheckParams {
+                set: TableId::new(rep),
+                options,
+                payload: 0,
+            },
+        )
+    }
+
     /// Implements the `waitable-set.poll` intrinsic.
     pub(crate) fn waitable_set_poll(
         self,
@@ -4468,6 +4574,36 @@ impl Instance {
                 set: TableId::new(rep),
                 options,
                 payload,
+            },
+        )
+    }
+
+    /// Implements the `gc.waitable-set.poll` intrinsic, returning `(ordinal, handle, result)`.
+    #[cfg(feature = "gc")]
+    pub(crate) fn gc_waitable_set_poll(
+        self,
+        store: &mut StoreOpaque,
+        options: OptionsIndex,
+        set: u32,
+    ) -> Result<(u32, u32, u32)> {
+        let &CanonicalOptions {
+            instance: caller_instance,
+            ..
+        } = &self.id().get(store).component().env_component().options[options];
+        let caller = self.runtime_instance(caller_instance);
+        let rep = store
+            .instance_state(caller)
+            .handle_table()
+            .waitable_set_rep(set)?;
+
+        self.waitable_check_parts(
+            store,
+            caller,
+            WaitableCheck::Poll,
+            WaitableCheckParams {
+                set: TableId::new(rep),
+                options,
+                payload: 0,
             },
         )
     }
@@ -4746,6 +4882,27 @@ impl Instance {
         check: WaitableCheck,
         params: WaitableCheckParams,
     ) -> Result<u32> {
+        let (ordinal, handle, result) = self.waitable_check_parts(store, caller, check, params)?;
+        let ptr = crate::component::func::validate_inbounds_dynamic(
+            &CanonicalAbiInfo::POINTER_PAIR,
+            self.options_memory(store, params.options),
+            &ValRaw::u32(params.payload),
+        )?;
+        let memory = self
+            .options_memory_range_mut(store, params.options, ptr, 8)
+            .unwrap();
+        memory[0..4].copy_from_slice(&handle.to_le_bytes());
+        memory[4..8].copy_from_slice(&result.to_le_bytes());
+        Ok(ordinal)
+    }
+
+    fn waitable_check_parts(
+        self,
+        store: &mut StoreOpaque,
+        caller: RuntimeInstance,
+        check: WaitableCheck,
+        params: WaitableCheckParams,
+    ) -> Result<(u32, u32, u32)> {
         let guest_thread = store.current_guest_thread()?;
 
         log::trace!("waitable check for {guest_thread:?}; set {:?}", params.set);
@@ -4814,17 +4971,7 @@ impl Instance {
                 }
             }
         };
-        let ptr = crate::component::func::validate_inbounds_dynamic(
-            &CanonicalAbiInfo::POINTER_PAIR,
-            self.options_memory(store, params.options),
-            &ValRaw::u32(params.payload),
-        )?;
-        let memory = self
-            .options_memory_range_mut(store, params.options, ptr, 8)
-            .unwrap();
-        memory[0..4].copy_from_slice(&handle.to_le_bytes());
-        memory[4..8].copy_from_slice(&result.to_le_bytes());
-        Ok(ordinal)
+        Ok((ordinal, handle, result))
     }
 
     /// Implements the `subtask.cancel` intrinsic.
@@ -5253,6 +5400,63 @@ pub trait VMComponentAsyncStore {
         debug_msg_address: u32,
     ) -> Result<()>;
 
+    /// The GC `future.write` intrinsic.
+    fn gc_future_write(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeFutureTableIndex,
+        options: OptionsIndex,
+        future: u32,
+        val: Option<ValRaw>,
+    ) -> Result<u32>;
+
+    /// The GC `future.read` intrinsic.
+    fn gc_future_read(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeFutureTableIndex,
+        options: OptionsIndex,
+        future: u32,
+        out_struct: Option<u32>,
+    ) -> Result<u32>;
+
+    /// The GC `stream.write` intrinsic.
+    fn gc_stream_write(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeStreamTableIndex,
+        options: OptionsIndex,
+        stream: u32,
+        array_raw: Option<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Result<u32>;
+
+    /// The GC `stream.read` intrinsic.
+    fn gc_stream_read(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeStreamTableIndex,
+        options: OptionsIndex,
+        stream: u32,
+        array_raw: Option<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Result<u32>;
+
+    /// The GC `error-context.debug-message` intrinsic.
+    fn gc_error_context_debug_message(
+        &mut self,
+        instance: Instance,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        options: OptionsIndex,
+        err_ctx_handle: u32,
+    ) -> Result<u32>;
+
     /// The `thread.new-indirect` intrinsic
     fn thread_new_indirect(
         &mut self,
@@ -5532,6 +5736,150 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
         )
     }
 
+    fn gc_future_write(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeFutureTableIndex,
+        options: OptionsIndex,
+        future: u32,
+        val: Option<ValRaw>,
+    ) -> Result<u32> {
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_future_write(StoreContextMut(self), caller, ty, options, future, val)
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (instance, caller, ty, options, future, val);
+            bail!("GC canonical ABI future write requires the `gc` crate feature")
+        }
+    }
+
+    fn gc_future_read(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeFutureTableIndex,
+        options: OptionsIndex,
+        future: u32,
+        out_struct: Option<u32>,
+    ) -> Result<u32> {
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_future_read(
+                    StoreContextMut(self),
+                    caller,
+                    ty,
+                    options,
+                    future,
+                    out_struct,
+                )
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (instance, caller, ty, options, future, out_struct);
+            bail!("GC canonical ABI future read requires the `gc` crate feature")
+        }
+    }
+
+    fn gc_stream_write(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeStreamTableIndex,
+        options: OptionsIndex,
+        stream: u32,
+        array_raw: Option<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Result<u32> {
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_stream_write(
+                    StoreContextMut(self),
+                    caller,
+                    ty,
+                    options,
+                    stream,
+                    array_raw,
+                    offset,
+                    count,
+                )
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (
+                instance, caller, ty, options, stream, array_raw, offset, count,
+            );
+            bail!("GC canonical ABI stream write requires the `gc` crate feature")
+        }
+    }
+
+    fn gc_stream_read(
+        &mut self,
+        instance: Instance,
+        caller: RuntimeComponentInstanceIndex,
+        ty: TypeStreamTableIndex,
+        options: OptionsIndex,
+        stream: u32,
+        array_raw: Option<u32>,
+        offset: u32,
+        count: u32,
+    ) -> Result<u32> {
+        #[cfg(feature = "gc")]
+        {
+            instance
+                .gc_guest_stream_read(
+                    StoreContextMut(self),
+                    caller,
+                    ty,
+                    options,
+                    stream,
+                    array_raw,
+                    offset,
+                    count,
+                )
+                .map(|r| r.encode())
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (
+                instance, caller, ty, options, stream, array_raw, offset, count,
+            );
+            bail!("GC canonical ABI stream read requires the `gc` crate feature")
+        }
+    }
+
+    fn gc_error_context_debug_message(
+        &mut self,
+        instance: Instance,
+        ty: TypeComponentLocalErrorContextTableIndex,
+        options: OptionsIndex,
+        err_ctx_handle: u32,
+    ) -> Result<u32> {
+        #[cfg(feature = "gc")]
+        {
+            instance.gc_error_context_debug_message(
+                StoreContextMut(self),
+                ty,
+                options,
+                err_ctx_handle,
+            )
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            let _ = (instance, ty, options, err_ctx_handle);
+            bail!("GC canonical ABI error-context requires the `gc` crate feature")
+        }
+    }
+
     fn thread_new_indirect(
         &mut self,
         instance: Instance,
@@ -5657,7 +6005,8 @@ impl TableDebug for HostTask {
     }
 }
 
-type CallbackFn = Box<dyn Fn(&mut dyn VMStore, Event, u32) -> Result<u32> + Send + Sync + 'static>;
+type CallbackFn =
+    Box<dyn Fn(&mut dyn VMStore, Event, u32) -> Result<(u32, u32)> + Send + Sync + 'static>;
 
 /// Represents the caller of a given guest task.
 enum Caller {
@@ -5861,12 +6210,12 @@ impl TableDebug for GuestThread {
 
 enum SyncResult {
     NotProduced,
-    Produced(Option<ValRaw>),
+    Produced(SmallVec<[ValRaw; 2]>),
     Taken,
 }
 
 impl SyncResult {
-    fn take(&mut self) -> Result<Option<Option<ValRaw>>> {
+    fn take(&mut self) -> Result<Option<SmallVec<[ValRaw; 2]>>> {
         Ok(match mem::replace(self, SyncResult::Taken) {
             SyncResult::NotProduced => None,
             SyncResult::Produced(val) => Some(val),
@@ -5937,6 +6286,8 @@ pub(crate) struct GuestTask {
     decremented_interesting_task_count: bool,
     /// The `TaskGroup` to which this task belongs.
     group: TaskGroupId,
+    /// Whether this guest task uses the `gc` canonical ABI data model.
+    is_gc: bool,
     /// The number of outstanding references to this task.
     ///
     /// When this goes to zero, the task will be removed from
@@ -5964,6 +6315,7 @@ impl GuestTask {
         instance: RuntimeInstance,
         async_typed: bool,
         async_lifted: bool,
+        is_gc: bool,
     ) -> Result<QualifiedThreadId> {
         let group = match caller {
             Caller::Guest { thread } => {
@@ -5992,6 +6344,7 @@ impl GuestTask {
             threads: HashSet::new(),
             async_typed,
             async_lifted,
+            is_gc,
             decremented_interesting_task_count: false,
             group,
             // One for the caller and one for the implicit guest thread we're
@@ -6224,7 +6577,9 @@ type RawLower =
 
 /// Type-erased closure to lift the result for a guest task.
 type RawLift = Box<
-    dyn FnOnce(&mut dyn VMStore, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>> + Send + Sync,
+    dyn FnOnce(&mut dyn VMStore, Option<OptionsIndex>, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>>
+        + Send
+        + Sync,
 >;
 
 /// Type erased result of a guest task which may be downcast to the expected
@@ -6609,9 +6964,10 @@ impl ConcurrentState {
             low_priority,
             saved_next_switch_items,
 
-            // TODO(cm-gc): This field contains `ValRaw`s, but they are never GC
-            // references because the component model doesn't support GC yet. We
-            // will need to trace these somehow when it does.
+            // Host futures stored here do not hold raw `ValRaw` GC pointers across
+            // yield points: guest stream/future buffers (`GuestTransmitBuffer`) and
+            // async result out-structs (`OwnedRooted<StructRef>`) use `OwnedRooted`
+            // traced automatically via `Store::gc_roots`.
             futures: _,
 
             // These fields do not contain GC references.
@@ -6668,8 +7024,8 @@ impl ConcurrentState {
                     fiber.trace_gc_roots(modules, unwind, gc_roots_list)?;
                 }
                 WorkItem::PushFuture { .. } => {
-                    // TODO(cm-gc): once futures can contain GC roots, we will
-                    // need to trace them.
+                    // Host futures hold lifted Rust values or OwnedRooted handles
+                    // traced by Store::gc_roots.
                 }
                 WorkItem::ResumeThread { .. }
                 | WorkItem::GuestCall { .. }
@@ -7119,7 +7475,9 @@ fn for_any_lower<
 
 /// Provide a type hint to compiler about the shape of a result lift closure.
 fn for_any_lift<
-    F: FnOnce(&mut dyn VMStore, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>> + Send + Sync,
+    F: FnOnce(&mut dyn VMStore, Option<OptionsIndex>, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>>
+        + Send
+        + Sync,
 >(
     fun: F,
 ) -> F {
@@ -7152,6 +7510,7 @@ fn unpack_callback_code(code: u32) -> (u32, u32) {
 /// Helper struct for packaging parameters to be passed to
 /// `ComponentInstance::waitable_check` for calls to `waitable-set.wait` or
 /// `waitable-set.poll`.
+#[derive(Clone, Copy)]
 struct WaitableCheckParams {
     set: TableId<WaitableSet>,
     options: OptionsIndex,
@@ -7252,7 +7611,11 @@ pub(crate) fn prepare_call<T, R>(
     + Send
     + Sync
     + 'static,
-    lift_result: impl FnOnce(&mut StoreOpaque, &[ValRaw]) -> Result<Box<dyn Any + Send + Sync>>
+    lift_result: impl FnOnce(
+        &mut StoreOpaque,
+        Option<OptionsIndex>,
+        &[ValRaw],
+    ) -> Result<Box<dyn Any + Send + Sync>>
     + Send
     + Sync
     + 'static,
@@ -7271,6 +7634,7 @@ pub(crate) fn prepare_call<T, R>(
         .memory()
         .map(|i| instance.runtime_memory(i))
         .map(SendSyncPtr::new);
+    let is_gc = matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {});
     let string_encoding = options.string_encoding;
     let token = StoreToken::new(store.as_context_mut());
     let caller = store.0.materialize_host_task_id()?;
@@ -7285,8 +7649,8 @@ pub(crate) fn prepare_call<T, R>(
             lower_params(token.as_context_mut(store), params)
         })),
         LiftResult {
-            lift: Box::new(for_any_lift(move |store, result| {
-                lift_result(store, result)
+            lift: Box::new(for_any_lift(move |store, task_return_options, result| {
+                lift_result(store, task_return_options, result)
             })),
             ty: task_return_type,
             memory,
@@ -7303,12 +7667,22 @@ pub(crate) fn prepare_call<T, R>(
                 let store = token.as_context_mut(store);
                 // SAFETY: Per the contract of `prepare_call`, the callback
                 // will remain valid at least as long is this task exists.
-                unsafe { instance.call_callback(store, callback, event, handle) }
+                unsafe {
+                    instance.call_callback(
+                        store,
+                        callback,
+                        event,
+                        handle,
+                        is_gc,
+                        component_instance,
+                    )
+                }
             }) as CallbackFn
         }),
         instance,
         async_typed,
         async_lifted,
+        is_gc,
     )?;
 
     Ok(PreparedCall {
@@ -7411,6 +7785,18 @@ fn stage_call0<T: 'static>(
         SendSyncPtr::new(instance.runtime_callback(i))
     });
 
+    let result_count = if matches!(raw_options.data_model, CanonicalOptionsDataModel::Gc {}) {
+        let component = instance.id().get(store.0).component();
+        component.types().module_types()[raw_options.core_type]
+            .composite_type
+            .inner
+            .unwrap_func()
+            .results()
+            .len()
+    } else {
+        1
+    };
+
     log::trace!("queueing call {guest_thread:?}");
 
     // SAFETY: `callee`, `callback`, and `post_return` are valid pointers
@@ -7422,7 +7808,7 @@ fn stage_call0<T: 'static>(
             guest_thread,
             SendSyncPtr::new(callee),
             param_count,
-            1,
+            result_count,
             is_concurrent,
             callback,
             post_return.map(SendSyncPtr::new),

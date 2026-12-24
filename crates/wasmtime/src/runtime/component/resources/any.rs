@@ -372,7 +372,11 @@ impl ResourceAny {
         unsafe { call_destructor(store, dtor.as_non_null(), rep, slot.instance) }
     }
 
-    fn lower_to_index<U>(&self, cx: &mut LowerContext<'_, U>, ty: InterfaceType) -> Result<u32> {
+    pub(crate) fn lower_to_index<U>(
+        &self,
+        cx: &mut LowerContext<'_, U>,
+        ty: InterfaceType,
+    ) -> Result<u32> {
         match ty {
             InterfaceType::Own(t) => {
                 if cx.resource_type(t) != self.ty {
@@ -453,6 +457,42 @@ unsafe impl Lower for ResourceAny {
         self.lower_to_index(cx, ty)?
             .linear_lower_to_memory(cx, InterfaceType::U32, offset)
     }
+
+    fn gc_lower_storage<T: 'static>(
+        &self,
+        cx: &mut crate::component::func::GcLowerContext<'_, '_, T>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<crate::component::func::GcLowered> {
+        match target {
+            wasmtime_environ::WasmStorageType::Val(wasmtime_environ::WasmValType::I32) => {
+                #[cfg(feature = "gc")]
+                {
+                    let idx = cx.lower_with_temp_context(|lower| self.lower_to_index(lower, ty))?;
+                    Ok(crate::component::func::GcLowered::raw(crate::ValRaw::u32(idx)))
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, ty);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
+            wasmtime_environ::WasmStorageType::Val(wasmtime_environ::WasmValType::Ref(_)) => {
+                #[cfg(feature = "gc")]
+                {
+                    let table_ty = crate::component::func::gc_resource_table_index(ty)?;
+                    let idx = cx.lower_with_temp_context(|lower| self.lower_to_index(lower, ty))?;
+                    cx.box_resource_handle(table_ty, idx)
+                }
+                #[cfg(not(feature = "gc"))]
+                {
+                    let _ = (cx, ty);
+                    bail!("GC canonical ABI requires the `gc` crate feature")
+                }
+            }
+            other => bail!("unexpected target `{other}` for resource"),
+        }
+    }
 }
 
 unsafe impl Lift for ResourceAny {
@@ -471,6 +511,27 @@ unsafe impl Lift for ResourceAny {
         bytes: &[u8],
     ) -> Result<Self> {
         let index = u32::linear_lift_from_memory(cx, InterfaceType::U32, bytes)?;
+        ResourceAny::lift_from_index(cx, ty, index)
+    }
+
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: crate::component::func::GcLiftStorage,
+    ) -> Result<Self> {
+        #[cfg(feature = "gc")]
+        {
+            if storage.is_ref() {
+                let table_ty = crate::component::func::gc_resource_table_index(ty)?;
+                let gc_ref = storage
+                    .into_opt_gc_ref()?
+                    .ok_or_else(|| crate::Error::from(crate::Trap::NullReference))?;
+                let index =
+                    crate::component::func::gc_unbox_resource_handle(cx, table_ty, &gc_ref)?;
+                return ResourceAny::lift_from_index(cx, ty, index);
+            }
+        }
+        let index = storage.as_u32()?;
         ResourceAny::lift_from_index(cx, ty, index)
     }
 }

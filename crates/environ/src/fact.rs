@@ -24,6 +24,7 @@ use crate::component::{
     InterfaceType, RuntimeComponentInstanceIndex, StringEncoding, Transcode, TypeFuncIndex,
     TypeResourceTableIndex, UnsafeIntrinsic,
 };
+use crate::error::Result;
 use crate::fact::transcode::Transcoder;
 use crate::prelude::*;
 use crate::{
@@ -84,10 +85,23 @@ pub struct Module<'a> {
     /// Intern'd transcoders and what index they were assigned.
     imported_transcoders: HashMap<Transcoder, FuncIndex>,
 
+    /// Intern'd GC array copy builtins indexed by `(src_ty, dst_module_ty)`.
+    imported_gc_array_copies: HashMap<(u32, ModuleInternedTypeIndex), FuncIndex>,
+
+    /// Intern'd GC-to-GC string transcode builtins indexed by destination ref type.
+    imported_gc_string_from_gc: HashMap<RefType, FuncIndex>,
+    /// Intern'd Linear-to-GC string transcode builtins indexed by `(memory, dst_ref_ty)`.
+    imported_gc_string_from_linear: HashMap<(MemoryIndex, RefType), FuncIndex>,
+    /// Cached GC-to-Linear string measure/validate builtin.
+    imported_gc_string_prepare_to_linear: Option<FuncIndex>,
+    /// Intern'd GC-to-Linear string write builtins indexed by destination memory.
+    imported_gc_string_write_to_linear: HashMap<MemoryIndex, FuncIndex>,
+
     /// Cached versions of imported trampolines for working with resources.
     imported_resource_transfer_own: Option<FuncIndex>,
     imported_resource_transfer_borrow: Option<FuncIndex>,
     imported_resource_transfer_borrow_to_owner: HashMap<TypeResourceTableIndex, FuncIndex>,
+    imported_gc_resource_transfers: HashMap<(bool, bool), FuncIndex>,
 
     // Cached versions of imported trampolines for working with the async ABI.
     imported_start_calls: HashMap<(Option<FuncIndex>, Option<FuncIndex>, Vec<ValType>), FuncIndex>,
@@ -216,6 +230,11 @@ impl DataModel {
             DataModel::LinearMemory(opts) => opts,
         }
     }
+
+    #[must_use]
+    fn is_gc(&self) -> bool {
+        matches!(self, Self::Gc { .. })
+    }
 }
 
 /// This type is split out of `AdapterOptions` and is specifically used to
@@ -239,7 +258,7 @@ struct Options {
 /// entirety would make a function excessively large. This is currently done via
 /// a simple fuel/cost heuristic based on the type being translated but may get
 /// fancier over time.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Helper {
     /// Metadata about the source type of what's being translated.
     src: HelperType,
@@ -249,7 +268,7 @@ struct Helper {
 
 /// Information about a source or destination type in a `Helper` which is
 /// generated.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct HelperType {
     /// The concrete type being translated.
     ty: InterfaceType,
@@ -261,18 +280,15 @@ struct HelperType {
 
 /// Where a `HelperType` is located, dictating the signature of the helper
 /// function.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum HelperLocation {
-    /// Located on the stack in wasm locals.
-    Stack,
+    /// Located on the stack in wasm locals of these core value types.
+    Stack(Vec<ValType>),
     /// Located in linear memory as configured by `opts`.
     Memory,
-    /// Located in a GC struct field.
-    #[expect(dead_code, reason = "CM+GC is still WIP")]
-    StructField,
-    /// Located in a GC array element.
-    #[expect(dead_code, reason = "CM+GC is still WIP")]
-    ArrayElement,
+    /// Passed as a single GC reference of this type, which is how GC-lowered
+    /// aggregates travel.
+    GcRef(RefType),
 }
 
 impl<'a> Module<'a> {
@@ -293,6 +309,12 @@ impl<'a> Module<'a> {
             imported: Default::default(),
             imports: Default::default(),
             imported_transcoders: Default::default(),
+            imported_gc_array_copies: Default::default(),
+            imported_gc_string_from_gc: Default::default(),
+            imported_gc_string_from_linear: Default::default(),
+            imported_gc_string_prepare_to_linear: Default::default(),
+            imported_gc_string_write_to_linear: Default::default(),
+            imported_gc_resource_transfers: Default::default(),
             imported_funcs: PrimaryMap::new(),
             imported_memories: PrimaryMap::new(),
             imported_globals: PrimaryMap::new(),
@@ -321,7 +343,7 @@ impl<'a> Module<'a> {
     /// The `name` provided is the export name of the adapter from the final
     /// module, and `adapter` indexes into this module's component for all the
     /// metadata necessary for compilation.
-    pub fn adapt(&mut self, name: &str, adapter: AdapterId) {
+    pub fn adapt(&mut self, name: &str, adapter: AdapterId) -> Result<()> {
         let thread_transparent = self.component.transparent_adapters.contains(adapter);
         let adapter = &self.component.adapters[adapter];
 
@@ -337,7 +359,7 @@ impl<'a> Module<'a> {
         // Import the core wasm function which was lifted using its appropriate
         // signature since the exported function this adapter generates will
         // call the lifted function.
-        let signature = self.types.signature(&lift);
+        let signature = self.types.signature(&mut self.core_types, &lift.options);
         let ty = self
             .core_types
             .function(&signature.params, &signature.results);
@@ -361,11 +383,12 @@ impl<'a> Module<'a> {
                 callee,
                 thread_transparent,
             },
-        );
+        )?;
 
         while let Some((result, helper)) = self.helper_worklist.pop() {
-            trampoline::compile_helper(self, result, helper);
+            trampoline::compile_helper(self, result, helper)?;
         }
+        Ok(())
     }
 
     fn import_options(&mut self, ty: TypeFuncIndex, options: &AdapterOptionsDfg) -> AdapterOptions {
@@ -530,6 +553,140 @@ impl<'a> Module<'a> {
 
                 self.imported_funcs.push(None)
             })
+    }
+
+    fn import_gc_array_copy(
+        &mut self,
+        src_ty: u32,
+        dst_ty: u32,
+        dst_module_ty: ModuleInternedTypeIndex,
+    ) -> FuncIndex {
+        *self
+            .imported_gc_array_copies
+            .entry((src_ty, dst_module_ty))
+            .or_insert_with(|| {
+                let param = ValType::Ref(wasm_encoder::RefType {
+                    nullable: false,
+                    heap_type: wasm_encoder::HeapType::Concrete(src_ty),
+                });
+                let result = ValType::Ref(wasm_encoder::RefType {
+                    nullable: false,
+                    heap_type: wasm_encoder::HeapType::Concrete(dst_ty),
+                });
+                let func_ty = self.core_types.function(&[param], &[result]);
+                let name = format!("array-copy-{src_ty}-{}", dst_module_ty.as_u32());
+                self.core_imports.import("gc", &name, EntityType::Function(func_ty));
+                self.imports.push(Import::GcArrayCopy {
+                    dst_ty: dst_module_ty,
+                });
+                self.imported_funcs.push(None)
+            })
+    }
+
+    fn import_gc_string_from_gc(&mut self, dst_ref_ty: RefType) -> FuncIndex {
+        if let Some(&idx) = self.imported_gc_string_from_gc.get(&dst_ref_ty) {
+            return idx;
+        }
+        let src_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Array,
+            },
+        });
+        let func_ty = self.core_types.function(
+            &[ValType::I32, ValType::I32, src_ty],
+            &[ValType::Ref(dst_ref_ty)],
+        );
+        let name = format!("string-from-gc-{}", self.imported_gc_string_from_gc.len());
+        self.core_imports.import("gc", &name, EntityType::Function(func_ty));
+        self.imports.push(Import::GcStringFromGc);
+        let idx = self.imported_funcs.push(None);
+        self.imported_gc_string_from_gc.insert(dst_ref_ty, idx);
+        idx
+    }
+
+    fn import_gc_string_from_linear(
+        &mut self,
+        memory: MemoryIndex,
+        memory64: bool,
+        dst_ref_ty: RefType,
+    ) -> FuncIndex {
+        let key = (memory, dst_ref_ty);
+        if let Some(&idx) = self.imported_gc_string_from_linear.get(&key) {
+            return idx;
+        }
+        let ptr_ty = if memory64 { ValType::I64 } else { ValType::I32 };
+        let func_ty = self.core_types.function(
+            &[ValType::I32, ValType::I32, ptr_ty, ptr_ty],
+            &[ValType::Ref(dst_ref_ty)],
+        );
+        let name = format!(
+            "string-from-linear-{}",
+            self.imported_gc_string_from_linear.len()
+        );
+        self.core_imports.import("gc", &name, EntityType::Function(func_ty));
+        let mem_def = self.imported_memories[memory].clone();
+        self.imports.push(Import::GcStringFromLinear {
+            memory: mem_def,
+            memory64,
+        });
+        let idx = self.imported_funcs.push(None);
+        self.imported_gc_string_from_linear.insert(key, idx);
+        idx
+    }
+
+    fn import_gc_string_prepare_to_linear(&mut self) -> FuncIndex {
+        let src_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Array,
+            },
+        });
+        self.import_simple(
+            "gc",
+            "string-prepare-to-linear",
+            &[ValType::I32, ValType::I32, src_ty],
+            &[ValType::I32],
+            Import::GcStringPrepareToLinear,
+            |me| &mut me.imported_gc_string_prepare_to_linear,
+        )
+    }
+
+    fn import_gc_string_write_to_linear(
+        &mut self,
+        memory: MemoryIndex,
+        memory64: bool,
+    ) -> FuncIndex {
+        if let Some(&idx) = self.imported_gc_string_write_to_linear.get(&memory) {
+            return idx;
+        }
+        let src_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Array,
+            },
+        });
+        let ptr_ty = if memory64 { ValType::I64 } else { ValType::I32 };
+        let func_ty = self.core_types.function(
+            &[ValType::I32, ValType::I32, src_ty, ptr_ty, ptr_ty],
+            &[],
+        );
+        let name = format!(
+            "string-write-to-linear-{}",
+            self.imported_gc_string_write_to_linear.len()
+        );
+        self.core_imports.import("gc", &name, EntityType::Function(func_ty));
+        let mem_def = self.imported_memories[memory].clone();
+        self.imports.push(Import::GcStringWriteToLinear {
+            memory: mem_def,
+            memory64,
+        });
+        let idx = self.imported_funcs.push(None);
+        self.imported_gc_string_write_to_linear.insert(memory, idx);
+        idx
     }
 
     fn import_simple(
@@ -703,6 +860,33 @@ impl<'a> Module<'a> {
         )
     }
 
+    fn import_gc_resource_transfer(&mut self, src_gc: bool, dst_gc: bool) -> FuncIndex {
+        if let Some(&idx) = self.imported_gc_resource_transfers.get(&(src_gc, dst_gc)) {
+            return idx;
+        }
+        let extern_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Extern,
+            },
+        });
+        let src_ty = if src_gc { extern_ty } else { ValType::I32 };
+        let dst_ty = if dst_gc { extern_ty } else { ValType::I32 };
+        let func_ty = self
+            .core_types
+            .function(&[ValType::I32, src_ty, ValType::I32, ValType::I32], &[dst_ty]);
+        let name = format!("gc-transfer-{src_gc}-{dst_gc}");
+        self.core_imports
+            .import("resource", &name, EntityType::Function(func_ty));
+        self.imports
+            .push(Import::GcResourceTransfer { src_gc, dst_gc });
+        let idx = self.imported_funcs.push(None);
+        self.imported_gc_resource_transfers
+            .insert((src_gc, dst_gc), idx);
+        idx
+    }
+
     /// Returns whether a borrow lowered into the resource table `ty` has its
     /// resource owned by `ty`'s own instance.
     fn resource_owned_by_own_instance(&self, ty: TypeResourceTableIndex) -> bool {
@@ -829,7 +1013,7 @@ impl<'a> Module<'a> {
     }
 
     fn translate_helper(&mut self, helper: Helper) -> FunctionId {
-        *self.helper_funcs.entry(helper).or_insert_with(|| {
+        *self.helper_funcs.entry(helper.clone()).or_insert_with(|| {
             // Generate a fresh `Function` with a unique id for what we're about to
             // generate.
             let ty = helper.core_type(self.types, &mut self.core_types);
@@ -986,6 +1170,38 @@ pub enum Import {
     /// An intrinisic used by FACT-generated modules to (partially or entirely) transfer
     /// ownership of an `error-context`.
     ErrorContextTransfer,
+    /// An intrinsic used by FACT-generated adapters to allocate an immutable
+    /// destination GC array of type `dst_ty` and copy elements from a mutable
+    /// scratch array.
+    GcArrayCopy {
+        /// Destination array module-interned GC type index.
+        dst_ty: ModuleInternedTypeIndex,
+    },
+    /// Transcodes a GC string array to a destination GC string array.
+    GcStringFromGc,
+    /// Lifts and validates a linear-memory string into a GC string array.
+    GcStringFromLinear {
+        /// The source linear memory.
+        memory: CoreDef,
+        /// Whether the source memory is 64-bit.
+        memory64: bool,
+    },
+    /// Validates a GC string and returns its encoded byte length + UTF-16 flag.
+    GcStringPrepareToLinear,
+    /// Writes a validated GC string into destination linear memory.
+    GcStringWriteToLinear {
+        /// The destination linear memory.
+        memory: CoreDef,
+        /// Whether the destination memory is 64-bit.
+        memory64: bool,
+    },
+    /// Transfers a resource handle between GC `(ref extern)` and/or linear tables.
+    GcResourceTransfer {
+        /// Whether the source handle is a GC `(ref extern)`.
+        src_gc: bool,
+        /// Whether the destination handle is a GC `(ref extern)`.
+        dst_gc: bool,
+    },
     /// An intrinsic for trapping the instance with a specific trap code.
     Trap(Trap),
     /// An intrinsic returning the store's hostcall fuel.
@@ -1001,18 +1217,40 @@ pub enum Import {
     UnsafeIntrinsic(UnsafeIntrinsic),
 }
 
+/// How a component type is passed under a given set of canonical options.
+pub(super) enum Lowering<'a> {
+    /// As this list of scalar core values.
+    Scalars(&'a [FlatType]),
+
+    /// As a single reference to a GC object.
+    ///
+    /// Which reference type comes from the declared `core-type` rather than
+    /// from the component type, so it is not recorded here.
+    GcRef,
+
+    /// Spilled to linear memory and passed as a pointer to it.
+    Memory,
+}
+
 impl Options {
-    fn flat_types<'a>(
+    /// How `ty` is passed under these options.
+    pub(super) fn lowering<'a>(
         &self,
         ty: &InterfaceType,
         types: &'a ComponentTypesBuilder,
-    ) -> Option<&'a [FlatType]> {
-        let flat = types.flat_types(ty)?;
+    ) -> Lowering<'a> {
+        let Some(flat) = types.flat_types(ty) else {
+            // Too many core values to pass individually. Under GC nothing
+            // spills, and every type that gets this far lowers to a reference.
+            return match self.data_model {
+                DataModel::Gc {} => Lowering::GcRef,
+                DataModel::LinearMemory(_) => Lowering::Memory,
+            };
+        };
         match self.data_model {
-            // These types lower to a scalar core value type under the GC data
-            // model, which is the same flattening that the linear memory data
-            // model uses, and which does not depend on the width of memory.
-            // Therefore the `memory32` list is reused here.
+            // Scalars lower the same under GC as under linear memory, and that
+            // flattening does not depend on the width of memory, so the
+            // `memory32` list is reused here.
             //
             // See https://github.com/WebAssembly/component-model/issues/525.
             DataModel::Gc {} => match ty {
@@ -1029,30 +1267,95 @@ impl Options {
                 | InterfaceType::Float64
                 | InterfaceType::Char
                 | InterfaceType::Enum(_)
-                | InterfaceType::Flags(_) => Some(flat.memory32),
+                | InterfaceType::Flags(_) => Lowering::Scalars(flat.memory32),
 
-                // These lower to a GC `struct`/`array` reference or to
-                // `externref`, neither of which FACT can translate yet.
-                InterfaceType::String
+                InterfaceType::Tuple(_)
                 | InterfaceType::Record(_)
-                | InterfaceType::Variant(_)
                 | InterfaceType::List(_)
-                | InterfaceType::Map(_)
-                | InterfaceType::Tuple(_)
+                | InterfaceType::FixedLengthList(_)
+                | InterfaceType::String
                 | InterfaceType::Option(_)
-                | InterfaceType::Result(_)
                 | InterfaceType::Own(_)
-                | InterfaceType::Borrow(_)
+                | InterfaceType::Borrow(_) => Lowering::GcRef,
+
+                InterfaceType::Variant(v) => {
+                    if types[*v].cases.iter().any(|(_, c)| c.is_some()) {
+                        Lowering::GcRef
+                    } else {
+                        Lowering::Scalars(flat.memory32)
+                    }
+                }
+                InterfaceType::Result(r) => {
+                    let r = &types[*r];
+                    if r.ok.is_some() || r.err.is_some() {
+                        Lowering::GcRef
+                    } else {
+                        Lowering::Scalars(flat.memory32)
+                    }
+                }
+
+                // These also lower to a reference, but FACT cannot translate
+                // them yet.
+                InterfaceType::Map(_)
                 | InterfaceType::Future(_)
                 | InterfaceType::Stream(_)
-                | InterfaceType::ErrorContext(_)
-                | InterfaceType::FixedLengthList(_) => todo!("CM+GC"),
+                | InterfaceType::ErrorContext(_) => todo!("CM+GC"),
             },
-            DataModel::LinearMemory(mem_opts) => Some(if mem_opts.memory64() {
+            DataModel::LinearMemory(mem_opts) => Lowering::Scalars(if mem_opts.memory64() {
                 flat.memory64
             } else {
                 flat.memory32
             }),
+        }
+    }
+
+    /// The number of core values that `ty` flattens to under this data model.
+    ///
+    /// Panics under the linear memory data model if `ty` is spilled to memory
+    /// rather than passed as core values.
+    pub(super) fn flat_count(&self, ty: &InterfaceType, types: &ComponentTypesBuilder) -> usize {
+        match self.data_model {
+            DataModel::Gc {} => self.gc_flat_count(ty, types),
+            DataModel::LinearMemory(_) => match self.lowering(ty, types) {
+                Lowering::Scalars(flat) => flat.len(),
+                Lowering::GcRef => 1,
+                Lowering::Memory => {
+                    panic!("`{ty:?}` is spilled to memory, not passed as core values")
+                }
+            },
+        }
+    }
+
+    /// The unboxed flat core value count for `ty` under the `#773` GC ABI.
+    ///
+    /// `record` and `tuple` flatten field-by-field; every other type
+    /// (`list`, `string`, `variant` with payload, `enum`, `flags`, scalars,
+    /// handles) occupies 1 slot (`flags` > 32 occupies `ceil(n / 32)` slots).
+    pub(super) fn gc_flat_count(
+        &self,
+        ty: &InterfaceType,
+        types: &ComponentTypesBuilder,
+    ) -> usize {
+        match ty {
+            InterfaceType::Tuple(t) => types[*t]
+                .types
+                .iter()
+                .map(|f| self.gc_flat_count(f, types))
+                .sum(),
+            InterfaceType::Record(r) => types[*r]
+                .fields
+                .iter()
+                .map(|f| self.gc_flat_count(&f.ty, types))
+                .sum(),
+            InterfaceType::Flags(f) => {
+                match wasmtime_component_util::FlagsSize::from_count(types[*f].names.len()) {
+                    wasmtime_component_util::FlagsSize::Size0 => 0,
+                    wasmtime_component_util::FlagsSize::Size1
+                    | wasmtime_component_util::FlagsSize::Size2 => 1,
+                    wasmtime_component_util::FlagsSize::Size4Plus(n) => usize::from(n),
+                }
+            }
+            _ => 1,
         }
     }
 }
@@ -1149,10 +1452,11 @@ impl Helper {
         // The destination type goes into the parameter list if it's from
         // memory or otherwise is the result of the function itself for a
         // stack-based representation.
-        match self.dst.loc {
-            HelperLocation::Stack => self.dst.push_flat(&mut results, types),
+        match &self.dst.loc {
+            HelperLocation::Stack(_) | HelperLocation::GcRef(_) => {
+                self.dst.push_flat(&mut results, types)
+            }
             HelperLocation::Memory => params.push(self.dst.opts.data_model.unwrap_memory().ptr()),
-            HelperLocation::StructField | HelperLocation::ArrayElement => todo!("CM+GC"),
         }
 
         core_types.function(&params, &results)
@@ -1160,17 +1464,15 @@ impl Helper {
 }
 
 impl HelperType {
-    fn push_flat(&self, dst: &mut Vec<ValType>, types: &ComponentTypesBuilder) {
-        match self.loc {
-            HelperLocation::Stack => {
-                for ty in self.opts.flat_types(&self.ty, types).unwrap() {
-                    dst.push((*ty).into());
-                }
-            }
+    fn push_flat(&self, dst: &mut Vec<ValType>, _types: &ComponentTypesBuilder) {
+        match &self.loc {
+            HelperLocation::Stack(tys) => dst.extend(tys.iter().copied()),
             HelperLocation::Memory => {
                 dst.push(self.opts.data_model.unwrap_memory().ptr());
             }
-            HelperLocation::StructField | HelperLocation::ArrayElement => todo!("CM+GC"),
+            HelperLocation::GcRef(ty) => {
+                dst.push(ValType::Ref(*ty));
+            }
         }
     }
 }

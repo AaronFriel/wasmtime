@@ -1478,6 +1478,15 @@ impl Config {
         self
     }
 
+    /// Configures whether zero-copy GC pass-through is enabled for identical
+    /// validated immutable GC aggregates across component boundaries.
+    #[doc(hidden)]
+    #[cfg(feature = "component-model")]
+    pub fn wasm_component_model_gc_zero_copy(&mut self, enable: bool) -> &mut Self {
+        self.tunables.cm_gc_zero_copy = Some(enable);
+        self
+    }
+
     /// Configures whether the component model map type is enabled or not.
     ///
     /// This corresponds to the 🗺️ emoji in the component model specification

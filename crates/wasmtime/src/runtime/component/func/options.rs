@@ -1,19 +1,20 @@
-use crate::StoreContextMut;
-#[cfg(feature = "component-model-async")]
-use crate::component::concurrent::ConcurrentState;
 use crate::component::matching::InstanceType;
 use crate::component::resources::{HostResourceData, HostResourceIndex, HostResourceTables};
 use crate::component::store::ComponentTaskState;
 use crate::component::{Instance, ResourceType, RuntimeInstance};
+#[cfg(feature = "component-model-async")]
+use crate::component::concurrent::ConcurrentState;
 use crate::prelude::*;
 use crate::runtime::vm::component::{
     ComponentInstance, CurrentScope, HandleCounter, HandleTable, ResourceTables,
 };
-use crate::runtime::vm::{CallKind, VMFuncRef};
+use crate::runtime::vm::{CallKind, GcStore, VMFuncRef};
 use crate::store::{StoreId, StoreOpaque};
+use crate::{Engine, StoreContextMut};
 use alloc::sync::Arc;
 use core::pin::Pin;
 use core::ptr::NonNull;
+use wasmtime_environ::WasmFuncType;
 use wasmtime_environ::component::{
     CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, OptionsIndex,
     TypeResourceTableIndex,
@@ -51,6 +52,8 @@ pub struct LowerContext<'a, T: 'static> {
 
     /// Whether to allow `options.realloc` to be used when lowering.
     allow_realloc: bool,
+
+    canonical_options: &'a CanonicalOptions,
 }
 
 #[doc(hidden)]
@@ -74,6 +77,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             types: component.types(),
             instance,
             allow_realloc: true,
+            canonical_options: &component.env_component().options[options],
         }
     }
 
@@ -85,7 +89,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// require no allocations) into already-allocated memory or into stack
     /// slots, in which case the lowering may safely be done outside of a fiber
     /// since there is no need to make any guest calls.
-    #[cfg(feature = "component-model-async")]
+    #[cfg(any(feature = "component-model-async", feature = "gc"))]
     pub(crate) fn new_without_realloc(
         store: StoreContextMut<'a, T>,
         options: OptionsIndex,
@@ -98,6 +102,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             types: component.types(),
             instance,
             allow_realloc: false,
+            canonical_options: &component.env_component().options[options],
         }
     }
 
@@ -116,9 +121,53 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         self.instance.id().get_mut(self.store.0)
     }
 
-    /// Returns the canonical options that are being used during lifting.
-    pub fn options(&self) -> &CanonicalOptions {
-        &self.instance().component().env_component().options[self.options]
+    /// Returns the canonical options that are being used during lowering.
+    pub fn options(&self) -> &'a CanonicalOptions {
+        self.canonical_options
+    }
+
+    /// Returns the `OptionsIndex` being used during lowering.
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn options_index(&self) -> OptionsIndex {
+        self.options
+    }
+
+    /// Returns whether these canonical options use the GC data model.
+    #[inline]
+    pub(crate) fn is_gc(&self) -> bool {
+        matches!(self.options().data_model, CanonicalOptionsDataModel::Gc {})
+    }
+
+    /// Returns the [`Engine`] associated with the store being lowered into.
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn engine(&self) -> &Engine {
+        self.instance().component().engine()
+    }
+
+    /// Returns the core Wasm function type for the current canonical options.
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn core_func_type(&self) -> &'a WasmFuncType {
+        self.types.module_types()[self.options().core_type]
+            .composite_type
+            .inner
+            .unwrap_func()
+    }
+
+    /// Ensures that the store's `GcStore` is allocated before host GC allocations.
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn ensure_gc_store(&mut self) -> Result<()> {
+        if self.store.0.optional_gc_store_mut().is_some() {
+            return Ok(());
+        }
+        let (mut limiter, store) = self
+            .store
+            .0
+            .validate_sync_resource_limiter_and_store_opaque()?;
+        crate::runtime::vm::assert_ready(store.ensure_gc_store(limiter.as_mut()))?;
+        Ok(())
     }
 
     /// Returns a view into memory as a slice of bytes.
@@ -379,6 +428,11 @@ pub struct LiftContext<'a> {
 
     instance: Pin<&'a mut ComponentInstance>,
     instance_handle: Instance,
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    gc_store: Option<&'a GcStore>,
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    engine: &'a Engine,
+    use_params_as_gc_results: bool,
 
     host_table: &'a mut HandleTable,
     handle_counter: &'a mut HandleCounter,
@@ -391,6 +445,8 @@ pub struct LiftContext<'a> {
     /// This is decremented for strings/lists, for example, to cap the size of
     /// data the host allocates on behalf of the guest.
     hostcall_fuel: usize,
+
+    canonical_options: &'a CanonicalOptions,
 }
 
 #[doc(hidden)]
@@ -423,9 +479,11 @@ impl<'a> LiftContext<'a> {
         // at this time.
         let memory =
             instance_handle.options_memory(unsafe { &*(store as *const StoreOpaque) }, options);
-        let (task_state, host_table, handle_counter, host_resource_data, instance) =
+        let (task_state, host_table, handle_counter, host_resource_data, instance, gc_store) =
             store.lift_context_parts(instance_handle);
         let (component, instance) = instance.component_and_self();
+        let engine = component.engine();
+        let canonical_options = &component.env_component().options[options];
 
         Ok(LiftContext {
             store_id,
@@ -435,22 +493,77 @@ impl<'a> LiftContext<'a> {
             types: component.types(),
             instance,
             instance_handle,
+            gc_store,
+            engine,
+            use_params_as_gc_results: false,
             task_state,
             host_table,
             handle_counter,
             host_resource_data,
             hostcall_fuel,
+            canonical_options,
         })
     }
 
     /// Returns the canonical options that are being used during lifting.
-    pub fn options(&self) -> &CanonicalOptions {
-        &self.instance.component().env_component().options[self.options]
+    pub fn options(&self) -> &'a CanonicalOptions {
+        self.canonical_options
     }
 
     /// Returns the `OptionsIndex` being used during lifting.
     pub fn options_index(&self) -> OptionsIndex {
         self.options
+    }
+
+    /// Returns whether these canonical options use the GC data model.
+    #[inline]
+    pub(crate) fn is_gc(&self) -> bool {
+        matches!(self.options().data_model, CanonicalOptionsDataModel::Gc {})
+    }
+
+    /// Returns the store's `GcStore`, if allocated.
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn gc_store(&self) -> Result<&'a GcStore> {
+        self.gc_store
+            .ok_or_else(|| format_err!("GC store not initialized"))
+    }
+
+    /// Returns the [`Engine`] associated with this lifting context.
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn engine(&self) -> &'a Engine {
+        self.engine
+    }
+
+    /// Returns the core Wasm function type for the current canonical options.
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn core_func_type(&self) -> &'a WasmFuncType {
+        self.types.module_types()[self.options().core_type]
+            .composite_type
+            .inner
+            .unwrap_func()
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(all(feature = "gc", feature = "component-model-async")),
+        allow(dead_code)
+    )]
+    pub(crate) fn set_use_params_as_gc_results(&mut self, value: bool) {
+        self.use_params_as_gc_results = value;
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "gc"), allow(dead_code))]
+    pub(crate) fn core_gc_result_types(&self) -> &'a [wasmtime_environ::WasmValType] {
+        let ft = self.core_func_type();
+        if self.use_params_as_gc_results {
+            ft.params()
+        } else {
+            ft.results()
+        }
     }
 
     /// Returns the entire contents of linear memory for this set of lifting
@@ -477,6 +590,31 @@ impl<'a> LiftContext<'a> {
     /// Returns the component instance that is being lifted from.
     pub fn instance_handle(&self) -> Instance {
         self.instance_handle
+    }
+
+    /// Returns the live generation for a component resource handle slot.
+    #[cfg(feature = "gc")]
+    pub(crate) fn component_handle_generation(
+        &mut self,
+        ty: wasmtime_environ::component::TypeResourceTableIndex,
+        index: u32,
+    ) -> Result<u64> {
+        self.resource_tables().component_handle_generation(ty, index)
+    }
+
+    /// Returns the live generation for a component instance's handle table slot.
+    #[cfg(all(feature = "gc", feature = "component-model-async"))]
+    pub(crate) fn async_handle_generation(
+        &mut self,
+        runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
+        index: u32,
+    ) -> Result<u64> {
+        self.instance
+            .as_mut()
+            .instance_states()
+            .0[runtime_instance]
+            .handle_table()
+            .get_handle_ref(index)
     }
 
     #[cfg(feature = "component-model-async")]
@@ -559,6 +697,26 @@ impl<'a> LiftContext<'a> {
     #[inline]
     pub fn validate_scope_exit(&mut self) -> Result<()> {
         self.resource_tables().validate_scope_exit()
+    }
+
+    /// Returns remaining hostcall fuel for this context.
+    #[inline]
+    #[cfg_attr(
+        not(all(feature = "gc", feature = "component-model-async")),
+        allow(dead_code)
+    )]
+    pub(crate) fn remaining_hostcall_fuel(&self) -> usize {
+        self.hostcall_fuel
+    }
+
+    /// Sets remaining hostcall fuel for this context across chunked operations.
+    #[inline]
+    #[cfg_attr(
+        not(all(feature = "gc", feature = "component-model-async")),
+        allow(dead_code)
+    )]
+    pub(crate) fn set_remaining_hostcall_fuel(&mut self, fuel: usize) {
+        self.hostcall_fuel = fuel;
     }
 
     /// Consumes `amt` units of fuel, typically a number of bytes, from this

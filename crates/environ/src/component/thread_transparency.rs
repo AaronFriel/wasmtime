@@ -260,16 +260,22 @@ fn trampoline_callable(
         ResourceNew { instance, .. }
         | ResourceRep { instance, .. }
         | ResourceDrop { instance, .. }
+        | GcResourceNew { instance, .. }
+        | GcResourceRep { instance, .. }
+        | GcResourceDrop { instance, .. }
+        | GcHandleRefIndex { instance }
+        | GcHandleRefNew { instance }
+        | GcHandleRefGet { instance }
         | BackpressureInc { instance }
         | BackpressureDec { instance }
         | TaskReturn { instance, .. }
         | TaskCancel { instance }
-        | WaitableSetNew { instance }
+        | WaitableSetNew { instance, .. }
         | WaitableSetWait { instance, .. }
         | WaitableSetPoll { instance, .. }
-        | WaitableSetDrop { instance }
-        | WaitableJoin { instance }
-        | SubtaskDrop { instance }
+        | WaitableSetDrop { instance, .. }
+        | WaitableJoin { instance, .. }
+        | SubtaskDrop { instance, .. }
         | SubtaskCancel { instance, .. }
         | StreamNew { instance, .. }
         | StreamRead { instance, .. }
@@ -310,6 +316,12 @@ fn trampoline_callable(
         | FutureTransfer
         | StreamTransfer
         | ErrorContextTransfer
+        | GcArrayCopy { .. }
+        | GcStringFromGc
+        | GcStringFromLinear { .. }
+        | GcStringPrepareToLinear
+        | GcStringWriteToLinear { .. }
+        | GcResourceTransfer { .. }
         | Trap(_)
         | HostcallFuel
         | EnterSyncCall

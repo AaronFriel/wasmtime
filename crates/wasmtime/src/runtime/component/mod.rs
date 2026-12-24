@@ -160,8 +160,9 @@ pub use wit_parser;
 #[doc(hidden)]
 pub mod __internal {
     pub use super::func::{
-        ComponentVariant, LiftContext, LowerContext, bad_type_info, format_flags, lower_payload,
-        typecheck_enum, typecheck_flags, typecheck_record, typecheck_variant,
+        ComponentVariant, GcLiftStorage, GcLowerContext, GcLowered, LiftContext, LowerContext,
+        bad_type_info, format_flags, gc_next_core_ty, lower_payload, typecheck_enum,
+        typecheck_flags, typecheck_record, typecheck_variant,
     };
     pub use super::matching::InstanceType;
     pub use crate::MaybeUninitExt;
@@ -176,6 +177,7 @@ pub mod __internal {
     pub use core::mem::transmute;
     pub use wasmtime_environ;
     pub use wasmtime_environ::component::{CanonicalAbiInfo, ComponentTypes, InterfaceType};
+    pub use wasmtime_environ::{WasmStorageType, WasmValType};
 }
 
 pub(crate) use self::store::ComponentStoreData;

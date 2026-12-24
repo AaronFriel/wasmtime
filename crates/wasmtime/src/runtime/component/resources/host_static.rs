@@ -245,6 +245,15 @@ unsafe impl<T: 'static> Lower for Resource<T> {
     ) -> Result<()> {
         self.0.linear_lower_to_memory(cx, ty, offset)
     }
+
+    fn gc_lower_storage<U: 'static>(
+        &self,
+        cx: &mut crate::component::func::GcLowerContext<'_, '_, U>,
+        ty: InterfaceType,
+        target: &wasmtime_environ::WasmStorageType,
+    ) -> Result<crate::component::func::GcLowered> {
+        self.0.gc_lower_storage(cx, ty, target)
+    }
 }
 
 unsafe impl<T: 'static> Lift for Resource<T> {
@@ -263,6 +272,15 @@ unsafe impl<T: 'static> Lift for Resource<T> {
         bytes: &[u8],
     ) -> Result<Self> {
         let host_resource = HostResource::linear_lift_from_memory(cx, ty, bytes)?;
+        Ok(Resource(host_resource))
+    }
+
+    fn gc_lift_storage(
+        cx: &mut LiftContext<'_>,
+        ty: InterfaceType,
+        storage: crate::component::func::GcLiftStorage,
+    ) -> Result<Self> {
+        let host_resource = HostResource::gc_lift_storage(cx, ty, storage)?;
         Ok(Resource(host_resource))
     }
 }

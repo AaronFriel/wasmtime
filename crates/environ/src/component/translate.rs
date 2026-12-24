@@ -194,6 +194,9 @@ enum LocalInitializer<'data> {
     ResourceNew(AliasableResourceId, ModuleInternedTypeIndex),
     ResourceRep(AliasableResourceId, ModuleInternedTypeIndex),
     ResourceDrop(AliasableResourceId, ModuleInternedTypeIndex),
+    GcResourceNew(AliasableResourceId, ModuleInternedTypeIndex),
+    GcResourceRep(AliasableResourceId, ModuleInternedTypeIndex),
+    GcResourceDrop(AliasableResourceId, ModuleInternedTypeIndex),
 
     BackpressureInc {
         func: ModuleInternedTypeIndex,
@@ -210,6 +213,7 @@ enum LocalInitializer<'data> {
     },
     WaitableSetNew {
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     WaitableSetWait {
         options: LocalCanonicalOptions,
@@ -219,20 +223,25 @@ enum LocalInitializer<'data> {
     },
     WaitableSetDrop {
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     WaitableJoin {
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     SubtaskDrop {
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     SubtaskCancel {
         func: ModuleInternedTypeIndex,
         async_: bool,
+        is_gc: bool,
     },
     StreamNew {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     StreamRead {
         ty: ComponentDefinedTypeId,
@@ -246,23 +255,28 @@ enum LocalInitializer<'data> {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
         async_: bool,
+        is_gc: bool,
     },
     StreamCancelWrite {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
         async_: bool,
+        is_gc: bool,
     },
     StreamDropReadable {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     StreamDropWritable {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     FutureNew {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     FutureRead {
         ty: ComponentDefinedTypeId,
@@ -276,19 +290,23 @@ enum LocalInitializer<'data> {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
         async_: bool,
+        is_gc: bool,
     },
     FutureCancelWrite {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
         async_: bool,
+        is_gc: bool,
     },
     FutureDropReadable {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     FutureDropWritable {
         ty: ComponentDefinedTypeId,
         func: ModuleInternedTypeIndex,
+        is_gc: bool,
     },
     ErrorContextNew {
         options: LocalCanonicalOptions,
@@ -297,6 +315,16 @@ enum LocalInitializer<'data> {
         options: LocalCanonicalOptions,
     },
     ErrorContextDrop {
+        func: ModuleInternedTypeIndex,
+        is_gc: bool,
+    },
+    GcHandleRefIndex {
+        func: ModuleInternedTypeIndex,
+    },
+    GcHandleRefNew {
+        func: ModuleInternedTypeIndex,
+    },
+    GcHandleRefGet {
         func: ModuleInternedTypeIndex,
     },
     ContextGet {
@@ -1077,9 +1105,48 @@ impl<'a, 'data> Translator<'a, 'data> {
                             core_func_index += 1;
                             LocalInitializer::ResourceRep(resource, ty)
                         }
+                        wasmparser::CanonicalFunction::GcResourceNew { resource } => {
+                            let resource = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_any_type_at(resource)
+                                .unwrap_resource();
+                            let ty = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcResourceNew(resource, ty)
+                        }
+                        wasmparser::CanonicalFunction::GcResourceDrop { resource } => {
+                            let resource = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_any_type_at(resource)
+                                .unwrap_resource();
+                            let ty = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            // Host resource destructors use the `(i32) -> ()`
+                            // `ResourceDropTrampoline`; ensure it is interned
+                            // even when only `gc.resource.drop` appears.
+                            self.types
+                                .module_types_builder()
+                                .ensure_resource_drop_signature();
+                            LocalInitializer::GcResourceDrop(resource, ty)
+                        }
+                        wasmparser::CanonicalFunction::GcResourceRep { resource } => {
+                            let resource = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_any_type_at(resource)
+                                .unwrap_resource();
+                            let ty = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcResourceRep(resource, ty)
+                        }
                         wasmparser::CanonicalFunction::ThreadSpawnRef { .. }
                         | wasmparser::CanonicalFunction::ThreadSpawnIndirect { .. }
-                        | wasmparser::CanonicalFunction::ThreadAvailableParallelism => {
+                        | wasmparser::CanonicalFunction::ThreadAvailableParallelism { .. } => {
                             bail!("unsupported intrinsic")
                         }
                         wasmparser::CanonicalFunction::BackpressureInc => {
@@ -1117,7 +1184,7 @@ impl<'a, 'data> Translator<'a, 'data> {
                         wasmparser::CanonicalFunction::WaitableSetNew => {
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::WaitableSetNew { func }
+                            LocalInitializer::WaitableSetNew { func, is_gc: false }
                         }
                         wasmparser::CanonicalFunction::WaitableSetWait { memory } => {
                             let core_type = self.core_func_signature(core_func_index)?;
@@ -1156,22 +1223,26 @@ impl<'a, 'data> Translator<'a, 'data> {
                         wasmparser::CanonicalFunction::WaitableSetDrop => {
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::WaitableSetDrop { func }
+                            LocalInitializer::WaitableSetDrop { func, is_gc: false }
                         }
                         wasmparser::CanonicalFunction::WaitableJoin => {
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::WaitableJoin { func }
+                            LocalInitializer::WaitableJoin { func, is_gc: false }
                         }
                         wasmparser::CanonicalFunction::SubtaskDrop => {
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::SubtaskDrop { func }
+                            LocalInitializer::SubtaskDrop { func, is_gc: false }
                         }
                         wasmparser::CanonicalFunction::SubtaskCancel { async_ } => {
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::SubtaskCancel { func, async_ }
+                            LocalInitializer::SubtaskCancel {
+                                func,
+                                async_,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::StreamNew { ty } => {
                             let ty = self
@@ -1181,7 +1252,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::StreamNew { ty, func }
+                            LocalInitializer::StreamNew {
+                                ty,
+                                func,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::StreamRead { ty, options } => {
                             let ty = self
@@ -1211,7 +1286,12 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::StreamCancelRead { ty, func, async_ }
+                            LocalInitializer::StreamCancelRead {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::StreamCancelWrite { ty, async_ } => {
                             let ty = self
@@ -1221,7 +1301,12 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::StreamCancelWrite { ty, func, async_ }
+                            LocalInitializer::StreamCancelWrite {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::StreamDropReadable { ty } => {
                             let ty = self
@@ -1231,7 +1316,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::StreamDropReadable { ty, func }
+                            LocalInitializer::StreamDropReadable {
+                                ty,
+                                func,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::StreamDropWritable { ty } => {
                             let ty = self
@@ -1241,7 +1330,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::StreamDropWritable { ty, func }
+                            LocalInitializer::StreamDropWritable {
+                                ty,
+                                func,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::FutureNew { ty } => {
                             let ty = self
@@ -1251,7 +1344,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::FutureNew { ty, func }
+                            LocalInitializer::FutureNew {
+                                ty,
+                                func,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::FutureRead { ty, options } => {
                             let ty = self
@@ -1281,7 +1378,12 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::FutureCancelRead { ty, func, async_ }
+                            LocalInitializer::FutureCancelRead {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::FutureCancelWrite { ty, async_ } => {
                             let ty = self
@@ -1291,7 +1393,12 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::FutureCancelWrite { ty, func, async_ }
+                            LocalInitializer::FutureCancelWrite {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::FutureDropReadable { ty } => {
                             let ty = self
@@ -1301,7 +1408,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::FutureDropReadable { ty, func }
+                            LocalInitializer::FutureDropReadable {
+                                ty,
+                                func,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::FutureDropWritable { ty } => {
                             let ty = self
@@ -1311,7 +1422,11 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 .component_defined_type_at(ty);
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::FutureDropWritable { ty, func }
+                            LocalInitializer::FutureDropWritable {
+                                ty,
+                                func,
+                                is_gc: false,
+                            }
                         }
                         wasmparser::CanonicalFunction::ErrorContextNew { options } => {
                             let options = self.canonical_options(&options, core_func_index)?;
@@ -1326,7 +1441,7 @@ impl<'a, 'data> Translator<'a, 'data> {
                         wasmparser::CanonicalFunction::ErrorContextDrop => {
                             let func = self.core_func_signature(core_func_index)?;
                             core_func_index += 1;
-                            LocalInitializer::ErrorContextDrop { func }
+                            LocalInitializer::ErrorContextDrop { func, is_gc: false }
                         }
                         wasmparser::CanonicalFunction::ContextGet { slot, ty } => {
                             if ty != wasmparser::ValType::I32 {
@@ -1407,7 +1522,235 @@ impl<'a, 'data> Translator<'a, 'data> {
                             bail!("unimplemented stream.forward")
                         }
                         wasmparser::CanonicalFunction::FutureForward { .. } => {
-                            bail!("unimplemented stream.forward")
+                            bail!("unimplemented future.forward")
+                        }
+                        wasmparser::CanonicalFunction::GcStreamNew { ty } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::StreamNew {
+                                ty,
+                                func,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcStreamCancelRead { ty, async_ } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::StreamCancelRead {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcStreamCancelWrite { ty, async_ } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::StreamCancelWrite {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcStreamDropReadable { ty } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::StreamDropReadable {
+                                ty,
+                                func,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcStreamDropWritable { ty } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::StreamDropWritable {
+                                ty,
+                                func,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcFutureNew { ty } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::FutureNew {
+                                ty,
+                                func,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcFutureCancelRead { ty, async_ } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::FutureCancelRead {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcFutureCancelWrite { ty, async_ } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::FutureCancelWrite {
+                                ty,
+                                func,
+                                async_,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcFutureDropReadable { ty } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::FutureDropReadable {
+                                ty,
+                                func,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcFutureDropWritable { ty } => {
+                            let ty = self
+                                .validator
+                                .types(0)
+                                .unwrap()
+                                .component_defined_type_at(ty);
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::FutureDropWritable {
+                                ty,
+                                func,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcErrorContextDrop => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::ErrorContextDrop { func, is_gc: true }
+                        }
+                        wasmparser::CanonicalFunction::GcWaitableSetNew => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::WaitableSetNew { func, is_gc: true }
+                        }
+                        wasmparser::CanonicalFunction::GcWaitableSetWait => {
+                            let core_type = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::WaitableSetWait {
+                                options: LocalCanonicalOptions {
+                                    core_type,
+                                    async_: false,
+                                    data_model: LocalDataModel::Gc {},
+                                    post_return: None,
+                                    callback: None,
+                                    string_encoding: StringEncoding::Utf8,
+                                },
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcWaitableSetPoll => {
+                            let core_type = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::WaitableSetPoll {
+                                options: LocalCanonicalOptions {
+                                    core_type,
+                                    async_: false,
+                                    data_model: LocalDataModel::Gc {},
+                                    post_return: None,
+                                    callback: None,
+                                    string_encoding: StringEncoding::Utf8,
+                                },
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcWaitableSetDrop => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::WaitableSetDrop { func, is_gc: true }
+                        }
+                        wasmparser::CanonicalFunction::GcWaitableJoin => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::WaitableJoin { func, is_gc: true }
+                        }
+                        wasmparser::CanonicalFunction::GcSubtaskCancel { async_ } => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::SubtaskCancel {
+                                func,
+                                async_,
+                                is_gc: true,
+                            }
+                        }
+                        wasmparser::CanonicalFunction::GcSubtaskDrop => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::SubtaskDrop { func, is_gc: true }
+                        }
+                        wasmparser::CanonicalFunction::GcHandleRefIndex => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcHandleRefIndex { func }
+                        }
+                        wasmparser::CanonicalFunction::GcHandleRefNew => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcHandleRefNew { func }
+                        }
+                        wasmparser::CanonicalFunction::GcHandleRefGet => {
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::GcHandleRefGet { func }
+                        }
+                        wasmparser::CanonicalFunction::ArrayNewArray { .. }
+                        | wasmparser::CanonicalFunction::ArrayNewMemory { .. }
+                        | wasmparser::CanonicalFunction::ArrayNewTable { .. }
+                        | wasmparser::CanonicalFunction::GcStreamForward { .. }
+                        | wasmparser::CanonicalFunction::GcFutureForward { .. } => {
+                            bail!("unimplemented CM+GC canonical builtin")
                         }
                     };
                     self.result.initializers.push(init);
