@@ -263,6 +263,7 @@ macro_rules! foreach_builtin_component_function {
             utf8_to_compact_utf16(vmctx: vmctx, from: u32, src: size, src_len: size, to: u32, dst: size, dst_len: size, bytes_so_far: size) -> size;
             utf16_to_compact_utf16(vmctx: vmctx, from: u32, src: size, src_len: size, to: u32, dst: size, dst_len: size, bytes_so_far: size) -> size;
             gc_array_copy(vmctx: vmctx, dst_ty: u32, src: u32) -> u64;
+            gc_array_new_array(vmctx: vmctx, dst_ty: u32, src: u32, start: u32, len: u32) -> u64;
             gc_string_from_gc(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32) -> u64;
             gc_string_from_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, memory: u32, src: size, src_len: size) -> u64;
             gc_string_prepare_to_linear(vmctx: vmctx, src_encoding: u32, dst_encoding: u32, src: u32) -> u64;

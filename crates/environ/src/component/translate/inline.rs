@@ -782,6 +782,16 @@ impl<'a> Inliner<'a> {
                 ));
                 frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
             }
+            ArrayNewArray { func, dst_ty } => {
+                let index = self.result.trampolines.push((
+                    *func,
+                    dfg::Trampoline::GcArrayNewArray {
+                        instance: frame.instance,
+                        dst_ty: *dst_ty,
+                    },
+                ));
+                frame.funcs.push((*func, dfg::CoreDef::Trampoline(index)));
+            }
             WaitableSetNew { func } => {
                 let index = self.result.trampolines.push((
                     *func,

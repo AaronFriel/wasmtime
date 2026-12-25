@@ -499,6 +499,10 @@ pub enum Trampoline {
     GcArrayCopy {
         dst_ty: ModuleInternedTypeIndex,
     },
+    GcArrayNewArray {
+        instance: RuntimeComponentInstanceIndex,
+        dst_ty: ModuleInternedTypeIndex,
+    },
     GcStringFromGc,
     GcStringFromLinear {
         memory: MemoryId,
@@ -1254,6 +1258,9 @@ impl LinearizeDfg<'_> {
             Trampoline::StreamTransfer => info::Trampoline::StreamTransfer,
             Trampoline::ErrorContextTransfer => info::Trampoline::ErrorContextTransfer,
             Trampoline::GcArrayCopy { dst_ty } => info::Trampoline::GcArrayCopy { dst_ty: *dst_ty },
+            Trampoline::GcArrayNewArray { dst_ty, .. } => {
+                info::Trampoline::GcArrayNewArray { dst_ty: *dst_ty }
+            }
             Trampoline::GcStringFromGc => info::Trampoline::GcStringFromGc,
             Trampoline::GcStringFromLinear { memory, memory64 } => {
                 info::Trampoline::GcStringFromLinear {

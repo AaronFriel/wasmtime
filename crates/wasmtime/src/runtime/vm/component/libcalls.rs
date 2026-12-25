@@ -1850,9 +1850,32 @@ fn gc_array_copy(
     dst_ty: u32,
     scratch_raw: u32,
 ) -> Result<u32> {
+    gc_array_copy_range(store, instance, dst_ty, scratch_raw, None)
+}
+
+/// `canon array.new-array`: `len` elements from `start` of the guest's array. O(len).
+fn gc_array_new_array(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    dst_ty: u32,
+    src_raw: u32,
+    start: u32,
+    len: u32,
+) -> Result<u32> {
+    gc_array_copy_range(store, instance, dst_ty, src_raw, Some((start, len)))
+}
+
+/// A new array of type `dst_ty` with all of `scratch_raw`, or the `(start, len)` of it.
+fn gc_array_copy_range(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    dst_ty: u32,
+    scratch_raw: u32,
+    range: Option<(u32, u32)>,
+) -> Result<u32> {
     #[cfg(not(feature = "gc"))]
     {
-        let _ = (store, instance, dst_ty, scratch_raw);
+        let _ = (store, instance, dst_ty, scratch_raw, range);
         bail!("GC support is disabled");
     }
     #[cfg(feature = "gc")]
@@ -1896,7 +1919,11 @@ fn gc_array_copy(
             else {
                 bail!("expected GC array reference in `gc_array_copy`");
             };
-            let len = gc_store.array_len(&src_arr)?;
+            let all = gc_store.array_len(&src_arr)?;
+            let (start, len) = range.unwrap_or((0, all));
+            if start.checked_add(len).is_none_or(|end| end > all) {
+                return Err(crate::Trap::ArrayOutOfBounds.into());
+            }
             let dst_arr = match gc_store.alloc_uninit_array(dst_shared_ty, len, &array_layout)? {
                 Ok(arr) => arr,
                 Err(bytes_needed) => {
@@ -1912,7 +1939,8 @@ fn gc_array_copy(
                 if total_bytes > 0 {
                     if let Err(e) = gc_store.copy_object_bytes(
                         &src_gc_ref,
-                        array_layout.base_size,
+                        // Within the source array, which was checked above.
+                        array_layout.base_size + start * array_layout.elem_size,
                         dst_arr.as_gc_ref(),
                         array_layout.base_size,
                         total_bytes,
@@ -1927,7 +1955,10 @@ fn gc_array_copy(
                         let offset = array_layout
                             .elem_offset(i)
                             .ok_or_else(|| format_err!("GC array element offset overflow"))?;
-                        let raw = gc_store.gc_object_data(&src_gc_ref)?.read_u32(offset)?;
+                        let from = array_layout
+                            .elem_offset(start + i)
+                            .ok_or_else(|| format_err!("GC array element offset overflow"))?;
+                        let raw = gc_store.gc_object_data(&src_gc_ref)?.read_u32(from)?;
                         let cloned_raw = match VMGcRef::from_raw_u32(raw) {
                             Some(elem_ref) => gc_store.clone_gc_ref(&elem_ref).as_raw_u32(),
                             None => 0,

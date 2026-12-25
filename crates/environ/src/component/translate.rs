@@ -197,6 +197,10 @@ enum LocalInitializer<'data> {
     GcResourceNew(AliasableResourceId, ModuleInternedTypeIndex),
     GcResourceRep(AliasableResourceId, ModuleInternedTypeIndex),
     GcResourceDrop(AliasableResourceId, ModuleInternedTypeIndex),
+    ArrayNewArray {
+        func: ModuleInternedTypeIndex,
+        dst_ty: ModuleInternedTypeIndex,
+    },
 
     BackpressureInc {
         func: ModuleInternedTypeIndex,
@@ -1485,8 +1489,16 @@ impl<'a, 'data> Translator<'a, 'data> {
                                 },
                             }
                         }
-                        wasmparser::CanonicalFunction::ArrayNewArray { .. }
-                        | wasmparser::CanonicalFunction::ArrayNewMemory { .. }
+                        wasmparser::CanonicalFunction::ArrayNewArray { dst, .. } => {
+                            let types = self.validator.types(0).unwrap();
+                            let dst = types.core_type_at_in_component(dst).unwrap_sub();
+                            let dst_ty =
+                                self.types.module_types_builder().intern_type(types, dst)?;
+                            let func = self.core_func_signature(core_func_index)?;
+                            core_func_index += 1;
+                            LocalInitializer::ArrayNewArray { func, dst_ty }
+                        }
+                        wasmparser::CanonicalFunction::ArrayNewMemory { .. }
                         | wasmparser::CanonicalFunction::ArrayNewTable { .. } => {
                             bail!("unimplemented CM+GC canonical builtin")
                         }

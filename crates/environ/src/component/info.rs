@@ -1172,6 +1172,13 @@ pub enum Trampoline {
         dst_ty: ModuleInternedTypeIndex,
     },
 
+    /// `canon array.new-array`: a new array of type `dst_ty` holding a range of a
+    /// guest's array, so that a guest can build an immutable array from a mutable one.
+    GcArrayNewArray {
+        /// The destination array's module-interned GC type index.
+        dst_ty: ModuleInternedTypeIndex,
+    },
+
     /// Transcodes a GC string array to a destination GC string array.
     GcStringFromGc,
 
@@ -1349,6 +1356,7 @@ impl Trampoline {
             StreamTransfer => format!("stream-transfer"),
             ErrorContextTransfer => format!("error-context-transfer"),
             GcArrayCopy { dst_ty } => format!("gc-array-copy[{}]", dst_ty.as_u32()),
+            GcArrayNewArray { dst_ty } => format!("gc-array-new-array[{}]", dst_ty.as_u32()),
             GcStringFromGc => format!("gc-string-from-gc"),
             GcStringFromLinear { .. } => format!("gc-string-from-linear"),
             GcStringPrepareToLinear => format!("gc-string-prepare-to-linear"),

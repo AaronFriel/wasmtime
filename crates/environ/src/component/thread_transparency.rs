@@ -261,6 +261,7 @@ fn trampoline_callable(
         | ResourceRep { instance, .. }
         | ResourceDrop { instance, .. }
         | GcResourceNew { instance, .. }
+        | GcArrayNewArray { instance, .. }
         | GcResourceRep { instance, .. }
         | GcResourceDrop { instance, .. }
         | BackpressureInc { instance }

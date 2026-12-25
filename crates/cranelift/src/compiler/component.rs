@@ -893,6 +893,21 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
+            Trampoline::GcArrayNewArray { dst_ty } => {
+                let dst_ty = *dst_ty;
+                self.translate_libcall(
+                    host::gc_array_new_array,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, args| {
+                        let ty = me
+                            .builder
+                            .ins()
+                            .iconst(ir::types::I32, i64::from(dst_ty.as_u32()));
+                        args.push(ty);
+                    },
+                );
+            }
             Trampoline::GcStringFromGc => {
                 self.translate_libcall(
                     host::gc_string_from_gc,
@@ -1557,6 +1572,7 @@ impl<'a> TrampolineCompiler<'a> {
             | Trampoline::StreamTransfer
             | Trampoline::ErrorContextTransfer
             | Trampoline::GcArrayCopy { .. }
+            | Trampoline::GcArrayNewArray { .. }
             | Trampoline::GcStringFromGc
             | Trampoline::GcStringFromLinear { .. }
             | Trampoline::GcStringPrepareToLinear

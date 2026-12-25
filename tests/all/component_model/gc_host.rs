@@ -3190,3 +3190,112 @@ async fn host_copying_gc_and_gc_zeal_stress() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn array_new_array_under_each_collector() -> Result<()> {
+    let wast = include_str!("../../misc_testsuite/component-model/gc/array-new-array.wast");
+    for collector in [
+        wasmtime::Collector::DeferredReferenceCounting,
+        wasmtime::Collector::Copying,
+        wasmtime::Collector::Null,
+    ] {
+        let engine = gc_engine_for_collector(collector)?;
+        wasmtime_wast::WastContext::new(&engine, wasmtime_wast::Async::No, |_| {})
+            .run_wast("array-new-array.wast", wast.as_bytes())
+            .map_err(|e| e.context(format!("under {collector:?}")))?;
+    }
+    Ok(())
+}
+
+/// A heap too small for what is made in all, so that the builtin's own
+/// allocation has to collect first, and references it copied have to survive
+/// that and a collection the host asks for.
+#[test]
+fn array_new_array_collects_in_a_small_heap() -> Result<()> {
+    let component = r#"
+(component
+  (core type $box (struct (field i32)))
+  (core type $mref (array (mut (ref null $box))))
+  (core type $iref (array (ref null $box)))
+  (core type $m8 (array (mut i8)))
+  (core type $i8 (array i8))
+  (core func $fref (canon array.new-array $iref $mref))
+  (core func $f8 (canon array.new-array $i8 $m8))
+
+  (core module $m
+    (type $box (struct (field i32)))
+    (type $mref (array (mut (ref null $box))))
+    (type $iref (array (ref null $box)))
+    (type $m8 (array (mut i8)))
+    (type $i8 (array i8))
+    (import "" "fref" (func $fref (param (ref null $mref) i32 i32) (result (ref $iref))))
+    (import "" "f8" (func $f8 (param (ref null $m8) i32 i32) (result (ref $i8))))
+    (global $kept (mut (ref null $iref)) (ref.null $iref))
+
+    (func (export "keep")
+      (local $src (ref null $mref))
+      (local.set $src (array.new_default $mref (i32.const 2)))
+      (array.set $mref (local.get $src) (i32.const 0) (struct.new $box (i32.const 40)))
+      (array.set $mref (local.get $src) (i32.const 1) (struct.new $box (i32.const 2)))
+      (global.set $kept (call $fref (local.get $src) (i32.const 0) (i32.const 2))))
+
+    ;; Only the builtin allocates in this loop.
+    (func (export "churn") (param $times i32) (result i32)
+      (local $src (ref null $m8))
+      (local $sum i32)
+      (local.set $src (array.new $m8 (i32.const 1) (i32.const 4096)))
+      (loop $next
+        (local.set $sum (i32.add (local.get $sum)
+          (array.get_u $i8 (call $f8 (local.get $src) (i32.const 0) (i32.const 4096)) (i32.const 4095))))
+        (local.set $times (i32.sub (local.get $times) (i32.const 1)))
+        (br_if $next (local.get $times)))
+      (local.get $sum))
+
+    (func (export "past-the-end")
+      (drop (call $f8 (array.new $m8 (i32.const 0) (i32.const 4)) (i32.const 1) (i32.const 4))))
+
+    (func (export "sum") (result i32)
+      (i32.add
+        (struct.get $box 0 (array.get $iref (global.get $kept) (i32.const 0)))
+        (struct.get $box 0 (array.get $iref (global.get $kept) (i32.const 1))))))
+
+  (core instance $i (instantiate $m
+    (with "" (instance (export "fref" (func $fref)) (export "f8" (func $f8))))))
+  (func (export "keep") (canon lift (core func $i "keep") gc))
+  (func (export "past-the-end") (canon lift (core func $i "past-the-end") gc))
+  (func (export "churn") (param "times" u32) (result u32)
+    (canon lift (core func $i "churn") gc))
+  (func (export "sum") (result u32) (canon lift (core func $i "sum") gc))
+)
+"#;
+    for collector in [
+        wasmtime::Collector::DeferredReferenceCounting,
+        wasmtime::Collector::Copying,
+    ] {
+        let engine = gc_engine_for_collector(collector)?;
+        let component = Component::new(&engine, component)?;
+        let limits = StoreLimitsBuilder::new().memory_size(256 << 10).build();
+        let mut store = Store::new(&engine, limits);
+        store.limiter(|l: &mut StoreLimits| l);
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let keep = instance.get_typed_func::<(), ()>(&mut store, "keep")?;
+        let churn = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "churn")?;
+        let sum = instance.get_typed_func::<(), (u32,)>(&mut store, "sum")?;
+        keep.call(&mut store, ())?;
+        // 40 MiB made in a heap of at most 256 KiB.
+        assert_eq!(churn.call(&mut store, (10_000,))?.0, 10_000);
+        store.gc(None)?;
+        assert_eq!(sum.call(&mut store, ())?.0, 42);
+
+        // The builtin's trap ends what asked and nothing else: a second store of
+        // the same engine, and component, keeps running.
+        let mut other = Store::new(&engine, StoreLimitsBuilder::new().build());
+        other.limiter(|l: &mut StoreLimits| l);
+        let second = Linker::new(&engine).instantiate(&mut other, &component)?;
+        let past = second.get_typed_func::<(), ()>(&mut other, "past-the-end")?;
+        let trap = past.call(&mut other, ()).unwrap_err();
+        assert_eq!(trap.downcast::<wasmtime::Trap>()?, wasmtime::Trap::ArrayOutOfBounds);
+        assert_eq!(sum.call(&mut store, ())?.0, 42);
+    }
+    Ok(())
+}
