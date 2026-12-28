@@ -76,6 +76,10 @@ fn _assert_send_sync(e: &Component) {
 }
 
 struct ComponentInner {
+    /// A digest of the settings and the compiled code, made when first asked.
+    #[cfg(all(feature = "gc", feature = "component-model-async"))]
+    fingerprint: crate::sync::OnceLock<u64>,
+
     /// Unique id for this component within this process.
     ///
     /// Note that this is repurposing ids for modules intentionally as there
@@ -488,6 +492,8 @@ impl Component {
 
         Ok(Component {
             inner: try_new::<Arc<_>>(ComponentInner {
+                #[cfg(all(feature = "gc", feature = "component-model-async"))]
+                fingerprint: crate::sync::OnceLock::new(),
                 id: CompiledModuleId::new(),
                 engine: engine.clone(),
                 ty,
@@ -498,6 +504,37 @@ impl Component {
                 realloc_func_type,
                 checksum,
             })?,
+        })
+    }
+
+    /// What a snapshot of a collected heap was written against: the engine's
+    /// settings, which carry the collector, and the compiled code. Cost
+    /// `O(code)` once a component.
+    #[cfg(all(feature = "gc", feature = "component-model-async"))]
+    pub(crate) fn fingerprint(&self) -> u64 {
+        use core::hash::{Hash, Hasher};
+        /// FNV-1a over words.
+        struct Digest(u64);
+        impl Hasher for Digest {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                let mut words = bytes.chunks_exact(8);
+                for w in &mut words {
+                    self.0 = (self.0 ^ u64::from_le_bytes(w.try_into().unwrap()))
+                        .wrapping_mul(0x100_0000_01b3);
+                }
+                for b in words.remainder() {
+                    self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        *self.inner.fingerprint.get_or_init(|| {
+            let mut digest = Digest(0xcbf2_9ce4_8422_2325);
+            self.inner.engine.tunables().hash(&mut digest);
+            self.text().hash(&mut digest);
+            digest.finish()
         })
     }
 

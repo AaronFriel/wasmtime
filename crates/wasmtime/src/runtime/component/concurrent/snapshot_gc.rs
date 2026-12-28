@@ -22,7 +22,7 @@ use crate::runtime::store::{Asyncness, InstanceId, StoreOpaque};
 use crate::runtime::vm::component::ComponentHandleRef;
 use crate::runtime::vm::{self, SendSyncPtr, TableElementType, VMFuncRef, VMGcRef};
 use crate::{ExternRef, OwnedRooted, RootScope, StructRef};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -294,6 +294,9 @@ pub(super) fn capture(
     calls: &[OwnedRooted<StructRef>],
 ) -> Result<(SnapshotGc, Vec<u32>)> {
     let mut snapshot = SnapshotGc::default();
+    if calls.len() > 1 << 20 {
+        bail!("not now: too many calls");
+    }
     if store.optional_gc_store().is_some() {
         check_collector(store)?;
     }
@@ -381,15 +384,24 @@ fn read(
             bail!("not now: it holds a host reference");
         };
         let handle = *handle;
-        let part = handle.runtime_instance.map(|i| i.as_u32());
         let ty = handle.ty.map(|t| t.as_u32());
+        let of = match handle.ty {
+            Some(t) => Some(instance.resource_handle_table_instance(store, t)),
+            None => handle.runtime_instance,
+        };
+        if handle.instance_id != Some(instance.id()) || handle.store_id != store.id() {
+            bail!("not now: a handle of another instance");
+        }
+        if of != Some(ci) {
+            bail!("not now: a handle of another part");
+        }
         let live = match handle.ty {
             Some(t) => instance.resource_handle_generation(store, t, handle.index),
             None => instance.handle_table_generation(store, ci, handle.index),
         }
         .is_ok_and(|g| g == handle.generation);
         return Ok(Object::Handle {
-            part: part.unwrap_or(ci.as_u32()),
+            part: ci.as_u32(),
             ty,
             index: handle.index,
             live,
@@ -692,12 +704,9 @@ pub(super) fn check(
     if globals.next().is_some() || tables.next().is_some() {
         return damaged("more globals or tables than there are");
     }
-    let mut seen = BTreeSet::new();
+    // Two calls may answer into one struct, as a guest may ask them to.
     for &i in calls {
-        let ok = match gc.objects.get(i as usize) {
-            Some(Object::Struct { fields, .. }) => !fields.is_empty() && seen.insert(i),
-            _ => false,
-        };
+        let ok = matches!(gc.objects.get(i as usize), Some(Object::Struct { fields, .. }) if !fields.is_empty());
         if !ok {
             return damaged("a host call's result");
         }

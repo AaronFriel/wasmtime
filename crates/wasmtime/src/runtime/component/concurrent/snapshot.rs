@@ -204,6 +204,21 @@ struct Analysis {
     snapshot: Snapshot,
 }
 
+/// Stands in for the embedder where [`Instance::snapshot`] checks its own work.
+struct AnyResource;
+
+impl<T: 'static> RestoreHooks<T> for AnyResource {
+    fn export(&mut self, _: u64) -> Result<Func> {
+        bail!("nothing is restored here")
+    }
+    fn host_resource(&mut self, _: ResourceType, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn host_call(&mut self, _: u64) -> Result<ResumedCall<T>> {
+        bail!("nothing is restored here")
+    }
+}
+
 fn refuse<T>(what: &str) -> Result<T> {
     bail!("not now: {what}")
 }
@@ -667,8 +682,17 @@ impl Instance {
                 snapshot.calls[at].out = Some(id);
             }
             if !snapshot.gc.objects.is_empty() {
-                snapshot.build = fingerprint(self, store.0);
+                snapshot.build = self.id().get(store.0).component().fingerprint();
             }
+        }
+        // What a restore would refuse is refused now, while the instance can
+        // still go on where it is.
+        if let Err(e) = self.check(store.as_context_mut(), &snapshot, &mut AnyResource) {
+            let why = alloc::format!("{e}");
+            bail!(
+                "not now: it could not be restored: {}",
+                why.trim_start_matches("the snapshot is damaged: ")
+            );
         }
         Ok(Analysis { snapshot })
     }
@@ -685,28 +709,17 @@ impl Instance {
         snapshot: &Snapshot,
         hooks: &mut impl RestoreHooks<T>,
     ) -> Result<Vec<RestoredCall>> {
-        let ci = self.check(store.as_context_mut(), snapshot, hooks)?;
-        #[cfg(feature = "gc")]
+        let (states, _) = self.id().get_mut(store.0).instance_states();
+        if states
+            .iter_mut()
+            .any(|(_, s)| !s.handle_table().is_empty() || !s.thread_handle_table().is_empty())
         {
-            let slot = |ty: Option<u32>, index: u32| {
-                let at = (index as usize)
-                    .checked_sub(1)
-                    .and_then(|i| snapshot.slots.get(i));
-                match (ty, at) {
-                    (Some(t), Some(Slot::Own { ty, .. } | Slot::Borrow { ty, .. })) => t == *ty,
-                    (None, Some(s)) => !matches!(s, Slot::Free(_)),
-                    _ => false,
-                }
-            };
-            let outs: Vec<u32> = snapshot.calls.iter().filter_map(|c| c.out).collect();
-            let tables = self
-                .id()
-                .get(store.0)
-                .component()
-                .types()
-                .num_resource_tables();
-            snapshot_gc::check(store.0, ci, tables, &snapshot.gc, &outs, &slot)?;
+            bail!("the snapshot cannot be restored: the instance has already run");
         }
+        if !store.0.concurrent_state_mut()?.table.get_mut().is_empty() {
+            bail!("the snapshot cannot be restored: the store has already been used");
+        }
+        let ci = self.check(store.as_context_mut(), snapshot, hooks)?;
         let runtime = self.runtime_instance(ci);
         restore_core(store.as_context_mut(), snapshot)?;
 
@@ -1025,7 +1038,9 @@ impl Instance {
             Ok(())
         }
         #[cfg(feature = "gc")]
-        if !snapshot.gc.objects.is_empty() && snapshot.build != fingerprint(self, store.0) {
+        if !snapshot.gc.objects.is_empty()
+            && snapshot.build != self.id().get(store.0).component().fingerprint()
+        {
             bail!("the snapshot is of another build of the component or the engine");
         }
         if snapshot.instance == u32::MAX {
@@ -1034,16 +1049,6 @@ impl Instance {
         let ci = RuntimeComponentInstanceIndex::from_u32(snapshot.instance);
         let (states, _) = self.id().get_mut(store.0).instance_states();
         ensure_that(states.get(ci).is_some(), "no such part")?;
-        for (_, state) in states.iter_mut() {
-            ensure_that(
-                state.handle_table().is_empty() && state.thread_handle_table().is_empty(),
-                "the instance has already run",
-            )?;
-        }
-        ensure_that(
-            store.0.concurrent_state_mut()?.table.get_mut().is_empty(),
-            "the store has already been used",
-        )?;
         let limit = 1 << 20;
         let n = |len: usize| len <= limit;
         ensure_that(
@@ -1241,7 +1246,37 @@ impl Instance {
                 )?;
             }
         }
+        #[cfg(feature = "gc")]
+        {
+            let slot = |ty: Option<u32>, index: u32| {
+                let at = (index as usize)
+                    .checked_sub(1)
+                    .and_then(|i| snapshot.slots.get(i));
+                match (ty, at) {
+                    (Some(t), Some(Slot::Own { ty, .. } | Slot::Borrow { ty, .. })) => t == *ty,
+                    (None, Some(s)) => !matches!(s, Slot::Free(_)),
+                    _ => false,
+                }
+            };
+            let outs: Vec<u32> = snapshot.calls.iter().filter_map(|c| c.out).collect();
+            let tables = types.num_resource_tables();
+            snapshot_gc::check(store.0, ci, tables, &snapshot.gc, &outs, &slot)?;
+        }
         Ok(ci)
+    }
+
+    /// Whether [`Instance::restore`] would take `snapshot` back into an instance
+    /// like this one, this instance's own included, without changing anything.
+    /// [`Instance::snapshot`] has already asked it of what it wrote, all but
+    /// the embedder's word on the host's resources, which this asks too. Cost
+    /// `O(snapshot)`.
+    pub fn check_snapshot<T: 'static>(
+        self,
+        store: StoreContextMut<'_, T>,
+        snapshot: &Snapshot,
+        hooks: &mut impl RestoreHooks<T>,
+    ) -> Result<()> {
+        self.check(store, snapshot, hooks).map(|_| ())
     }
 }
 
@@ -1286,39 +1321,6 @@ fn host_free(lenders: Vec<(u32, Option<u32>)>) -> Vec<(u32, u32)> {
         .into_iter()
         .filter_map(|(index, ty)| Some((index, ty?)))
         .collect()
-}
-
-/// A digest of what a heap's objects were written against.
-#[cfg(feature = "gc")]
-fn fingerprint(instance: Instance, store: &StoreOpaque) -> u64 {
-    use core::hash::{Hash, Hasher};
-    /// FNV-1a over words.
-    struct Digest(u64);
-    impl Hasher for Digest {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            let mut words = bytes.chunks_exact(8);
-            for w in &mut words {
-                self.0 = (self.0 ^ u64::from_le_bytes(w.try_into().unwrap()))
-                    .wrapping_mul(0x100_0000_01b3);
-            }
-            for b in words.remainder() {
-                self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-    }
-    let mut digest = Digest(0xcbf2_9ce4_8422_2325);
-    // The settings carry the collector.
-    store.engine().tunables().hash(&mut digest);
-    instance
-        .id()
-        .get(store)
-        .component()
-        .text()
-        .hash(&mut digest);
-    digest.finish()
 }
 
 #[cfg(feature = "gc")]
