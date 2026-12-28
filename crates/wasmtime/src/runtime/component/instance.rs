@@ -1464,6 +1464,10 @@ mod core_export_tests {
 
         assert!(instance.core_export(&mut store, "g:other").is_none());
         assert!(!code.runs_at_instantiation());
+        assert!(!code.defines_state());
+        for own in ["(global i32 (i32.const 0))", "(table 1 funcref)", "(memory 1)"] {
+            assert!(crate::Module::new(&engine, format!("(module {own})"))?.defines_state());
+        }
         for runs in [
             "(module (func $f) (start $f))",
             r#"(module (import "s" "m" (memory 1)) (data (i32.const 0) "x"))"#,

@@ -679,6 +679,15 @@ impl Module {
         self.inner.code.signatures()
     }
 
+    /// Whether this module defines a global, table or memory of its own, so that
+    /// instantiating it makes state beside what it imports.
+    pub fn defines_state(&self) -> bool {
+        let m = self.compiled_module().module();
+        m.globals.len() > m.num_imported_globals
+            || m.tables.len() > m.num_imported_tables
+            || m.memories.len() > m.num_imported_memories
+    }
+
     /// Whether instantiating this module runs anything: a start function,
     /// active segments, initializers that are not constant data.
     ///
