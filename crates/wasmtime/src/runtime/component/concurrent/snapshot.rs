@@ -2,9 +2,11 @@
 //! again in a fresh store of the same component.
 //!
 //! A callback-lifted task which waits on a waitable set has no Wasm stack: its
-//! state is linear memory, mutable globals, the handle tables and the records
-//! this module keeps for tasks, sets, streams and pending host calls. Nothing
-//! else is carried, and anything else refuses the snapshot by name.
+//! state is linear memory, globals, tables, the live part of the garbage
+//! collected heap (see `snapshot_gc`), the handle tables and the records this
+//! module keeps for tasks, sets, streams and pending host calls. Nothing else
+//! is carried, and anything else refuses the snapshot by name. Without a Wasm
+//! stack there is no reference on one.
 //!
 //! A [`Snapshot`] is plain data. [`Instance::restore`] treats it as untrusted:
 //! every index, length and handle in it is checked before it is used, so a
@@ -14,18 +16,27 @@
 //! embedder gave it, and on restore the embedder is asked whether it still
 //! stands for something.
 //!
-//! Cost: `O(memory + handles + tasks + calls)` both ways.
+//! Cost: `O(memory + live heap + handles + tasks + calls)` both ways, and once
+//! more `O(compiled code)` when the heap holds objects.
 
 use super::futures_and_streams::{UnitRead, UnitStreamEnd, restore_unit_stream, unit_stream_end};
+#[cfg(feature = "gc")]
+use super::snapshot_gc;
 use super::task_group_hook::TaskGroup;
 use super::*;
 use crate::component::matching::InstanceType;
 use crate::component::{Func, ResourceType, Val};
+#[cfg(feature = "gc")]
+use crate::runtime::store::StoreOpaque;
 use crate::runtime::vm::component::InstanceState;
+#[cfg(feature = "gc")]
+use crate::sync::Mutex;
 use crate::vm::{VMHandleTableSlot, VMScope, VMTransmitLocalState, VMTypedResource};
 use crate::{Global, Mutability, Ref, Val as CoreVal};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+#[cfg(feature = "gc")]
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::component::{
@@ -57,6 +68,12 @@ pub struct Snapshot {
     done: Vec<SnapshotDone>,
     streams: Vec<SnapshotStream>,
     groups: u32,
+    /// What the garbage collected heap holds that is live.
+    #[cfg(feature = "gc")]
+    gc: snapshot_gc::SnapshotGc,
+    /// Set when the heap holds objects: the engine's settings, the collector
+    /// and the compiled component it was written from.
+    build: u64,
 }
 
 impl Snapshot {
@@ -131,6 +148,8 @@ struct SnapshotCall {
     ty: u32,
     options: u32,
     retptr: u64,
+    /// The object which is the result struct of a garbage collected guest.
+    out: Option<u32>,
     set: Option<u32>,
     lenders: Vec<(u32, u32)>,
 }
@@ -200,6 +219,16 @@ impl Instance {
         for table in tables {
             let size = table.size(&store);
             all.push(size);
+            // Other references are carried with the heap, not compared, and
+            // reading one here would root it.
+            if cfg!(feature = "gc")
+                && !matches!(
+                    table.ty(&store).element().heap_type().top(),
+                    crate::HeapTopType::Func
+                )
+            {
+                continue;
+            }
             for i in 0..size {
                 match table.get(&mut store, i) {
                     Some(Ref::Func(Some(f))) => {
@@ -269,9 +298,6 @@ impl Instance {
         if self.table_baseline(store.as_context_mut())? != baseline {
             return refuse("it changed a table of functions");
         }
-        if store.0.optional_gc_store().is_some() {
-            return refuse("it holds objects in the garbage collected heap");
-        }
         let mut snapshot = Snapshot::default();
         let mut tables = Vec::new();
         store.0.for_each_table(|s, t| tables.push(t.size_(s)));
@@ -287,6 +313,8 @@ impl Instance {
                 CoreVal::F32(v) => v as u128,
                 CoreVal::F64(v) => v as u128,
                 CoreVal::V128(v) => v.as_u128(),
+                // Carried with the heap.
+                _ if cfg!(feature = "gc") => continue,
                 _ => return refuse("a global holds a reference"),
             });
         }
@@ -477,6 +505,8 @@ impl Instance {
         // Host calls which are still open, and finished ones the guest has
         // not let go of.
         let (mut calls, mut done) = (BTreeMap::new(), BTreeMap::new());
+        #[cfg(feature = "gc")]
+        let mut outs = Vec::new();
         for rep in hosts {
             let task = concurrent.get_mut(TableId::<HostTask>::new(rep))?;
             if task.common.event.is_some() {
@@ -486,13 +516,17 @@ impl Instance {
             let group = task.group;
             match task.state {
                 HostTaskState::CalleeRunning(_) => {
-                    let Some(resume) = task.resume else {
+                    let Some(resume) = task.resume.clone() else {
                         return refuse("a host call which cannot be made again");
                     };
                     if task.tag == 0 {
                         return refuse("a host call the embedder did not name");
                     }
                     let (lenders, _) = task.call_context.snapshot();
+                    #[cfg(feature = "gc")]
+                    if let Some(out) = &resume.out {
+                        outs.push((snapshot.calls.len(), out.clone()));
+                    }
                     calls.insert(rep, snapshot.calls.len() as u32);
                     snapshot.calls.push(SnapshotCall {
                         tag: task.tag,
@@ -500,6 +534,7 @@ impl Instance {
                         ty: resume.ty.as_u32(),
                         options: resume.options.as_u32(),
                         retptr: resume.retptr as u64,
+                        out: None,
                         set,
                         lenders: host_free(lenders),
                     });
@@ -623,6 +658,18 @@ impl Instance {
                 _ => return refuse("an unknown thread handle"),
             });
         }
+        #[cfg(feature = "gc")]
+        {
+            let (at, roots): (Vec<usize>, Vec<_>) = outs.into_iter().unzip();
+            let (gc, ids) = snapshot_gc::capture(store.0, self, ci, &roots)?;
+            snapshot.gc = gc;
+            for (at, id) in at.into_iter().zip(ids) {
+                snapshot.calls[at].out = Some(id);
+            }
+            if !snapshot.gc.objects.is_empty() {
+                snapshot.build = fingerprint(self, store.0);
+            }
+        }
         Ok(Analysis { snapshot })
     }
 
@@ -639,6 +686,27 @@ impl Instance {
         hooks: &mut impl RestoreHooks<T>,
     ) -> Result<Vec<RestoredCall>> {
         let ci = self.check(store.as_context_mut(), snapshot, hooks)?;
+        #[cfg(feature = "gc")]
+        {
+            let slot = |ty: Option<u32>, index: u32| {
+                let at = (index as usize)
+                    .checked_sub(1)
+                    .and_then(|i| snapshot.slots.get(i));
+                match (ty, at) {
+                    (Some(t), Some(Slot::Own { ty, .. } | Slot::Borrow { ty, .. })) => t == *ty,
+                    (None, Some(s)) => !matches!(s, Slot::Free(_)),
+                    _ => false,
+                }
+            };
+            let outs: Vec<u32> = snapshot.calls.iter().filter_map(|c| c.out).collect();
+            let tables = self
+                .id()
+                .get(store.0)
+                .component()
+                .types()
+                .num_resource_tables();
+            snapshot_gc::check(store.0, ci, tables, &snapshot.gc, &outs, &slot)?;
+        }
         let runtime = self.runtime_instance(ci);
         restore_core(store.as_context_mut(), snapshot)?;
 
@@ -732,6 +800,9 @@ impl Instance {
 
         // Open calls: a new host future, the old handle and result address.
         let mut calls = Vec::new();
+        // Where each one's result struct is put, once the heap is there.
+        #[cfg(feature = "gc")]
+        let mut awaiting = Vec::new();
         for call in &snapshot.calls {
             let answer = hooks.host_call(call.tag)?;
             let options = OptionsIndex::from_u32(call.options);
@@ -745,6 +816,8 @@ impl Instance {
                 ty,
                 options,
                 retptr,
+                #[cfg(feature = "gc")]
+                out: None,
             });
             task.call_context.restore(&call.lenders, 0)?;
             let id = state.push(task)?;
@@ -753,12 +826,24 @@ impl Instance {
             store.0.concurrent_state_mut()?.get_mut(id)?.state =
                 HostTaskState::CalleeRunning(join_handle);
             let token = StoreToken::new(store.as_context_mut());
+            #[cfg(feature = "gc")]
+            let out = {
+                let cell = Arc::new(Mutex::new(None));
+                if let Some(object) = call.out {
+                    awaiting.push((object, id, cell.clone()));
+                }
+                cell
+            };
             let future = publish_host_task(
                 token,
                 id,
                 Box::pin(future),
                 true,
                 move |store: StoreContextMut<'_, T>, results: Option<Vec<Val>>, _, _| {
+                    #[cfg(feature = "gc")]
+                    if let Some(out) = out.lock().take() {
+                        return lower_resumed_gc(store, self, options, ty, out, results);
+                    }
                     lower_resumed(store, self, options, ty, retptr, results)
                 },
             );
@@ -847,6 +932,22 @@ impl Instance {
         }
         self.id().get_mut(store.0).publish_handle_tables();
 
+        // The heap, after the handles it names.
+        #[cfg(feature = "gc")]
+        {
+            let objects: Vec<u32> = awaiting.iter().map(|a| a.0).collect();
+            let roots =
+                snapshot_gc::restore(store.as_context_mut(), self, ci, &snapshot.gc, &objects)?;
+            for ((_, id, cell), root) in awaiting.into_iter().zip(roots) {
+                *cell.lock() = Some(root.clone());
+                let task = store.0.concurrent_state_mut()?.get_mut(id)?;
+                match task.resume.as_mut() {
+                    Some(resume) => resume.out = Some(root),
+                    None => bail!("an open call without its result address"),
+                }
+            }
+        }
+
         // Who waits for what.
         let state = store.0.concurrent_state_mut()?;
         for (task, thread) in snapshot.tasks.iter().zip(&tasks) {
@@ -922,6 +1023,13 @@ impl Instance {
                 bail!("the snapshot is damaged: {what}");
             }
             Ok(())
+        }
+        #[cfg(feature = "gc")]
+        if !snapshot.gc.objects.is_empty() && snapshot.build != fingerprint(self, store.0) {
+            bail!("the snapshot is of another build of the component or the engine");
+        }
+        if snapshot.instance == u32::MAX {
+            bail!("the snapshot is damaged: no such part");
         }
         let ci = RuntimeComponentInstanceIndex::from_u32(snapshot.instance);
         let (states, _) = self.id().get_mut(store.0).instance_states();
@@ -1088,17 +1196,22 @@ impl Instance {
             let ty = &types[TypeFuncIndex::from_u32(call.ty)];
             let options = &env.options[OptionsIndex::from_u32(call.options)];
             let results = &types[ty.results];
-            let CanonicalOptionsDataModel::LinearMemory(memory) = &options.data_model else {
-                bail!("not carried: a host call of a garbage collected component");
-            };
-            ensure_that(
-                ty.async_
-                    && options.async_
-                    && options.instance == ci
-                    && (results.types.is_empty()
+            let result = match &options.data_model {
+                CanonicalOptionsDataModel::LinearMemory(memory) => {
+                    #[cfg(feature = "gc")]
+                    ensure_that(call.out.is_none(), "a host call's result struct")?;
+                    results.types.is_empty()
                         || (memory.memory.is_some()
                             && (memory.realloc.is_some()
-                                || !results.types.iter().any(|t| points(types, t))))),
+                                || !results.types.iter().any(|t| points(types, t))))
+                }
+                #[cfg(feature = "gc")]
+                CanonicalOptionsDataModel::Gc {} => call.out.is_some() != results.types.is_empty(),
+                #[cfg(not(feature = "gc"))]
+                CanonicalOptionsDataModel::Gc {} => false,
+            };
+            ensure_that(
+                ty.async_ && options.async_ && options.instance == ci && result,
                 "a host call's options",
             )?;
             ensure_that(
@@ -1175,6 +1288,56 @@ fn host_free(lenders: Vec<(u32, Option<u32>)>) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// A digest of what a heap's objects were written against.
+#[cfg(feature = "gc")]
+fn fingerprint(instance: Instance, store: &StoreOpaque) -> u64 {
+    use core::hash::{Hash, Hasher};
+    /// FNV-1a over words.
+    struct Digest(u64);
+    impl Hasher for Digest {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            let mut words = bytes.chunks_exact(8);
+            for w in &mut words {
+                self.0 = (self.0 ^ u64::from_le_bytes(w.try_into().unwrap()))
+                    .wrapping_mul(0x100_0000_01b3);
+            }
+            for b in words.remainder() {
+                self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    let mut digest = Digest(0xcbf2_9ce4_8422_2325);
+    // The settings carry the collector.
+    store.engine().tunables().hash(&mut digest);
+    instance
+        .id()
+        .get(store)
+        .component()
+        .text()
+        .hash(&mut digest);
+    digest.finish()
+}
+
+#[cfg(feature = "gc")]
+fn lower_resumed_gc<T: 'static>(
+    store: StoreContextMut<'_, T>,
+    instance: Instance,
+    options: OptionsIndex,
+    ty: TypeFuncIndex,
+    out: crate::OwnedRooted<crate::StructRef>,
+    results: Option<Vec<Val>>,
+) -> Result<()> {
+    let mut lower = crate::component::func::LowerContext::new(store, options, instance);
+    lower.validate_scope_exit()?;
+    let Some(results) = results else {
+        return Ok(());
+    };
+    crate::component::func::lower_gc_async_result(&mut lower, ty, &results, &out)
+}
+
 fn all_globals(store: &mut StoreOpaque) -> Vec<Global> {
     let mut all = Vec::new();
     store.for_each_global(|_, g| all.push(g));
@@ -1211,7 +1374,9 @@ fn restore_core<T: 'static>(mut store: StoreContextMut<'_, T>, snapshot: &Snapsh
     let mut values = snapshot.globals.iter();
     for g in all_globals(store.0) {
         let ty = g.ty(&store);
-        if !matches!(ty.mutability(), Mutability::Var) {
+        if !matches!(ty.mutability(), Mutability::Var)
+            || (cfg!(feature = "gc") && ty.content().is_ref())
+        {
             continue;
         }
         let Some(v) = values.next().copied() else {
@@ -1223,6 +1388,8 @@ fn restore_core<T: 'static>(mut store: StoreContextMut<'_, T>, snapshot: &Snapsh
             crate::ValType::F32 => CoreVal::F32(v as u32),
             crate::ValType::F64 => CoreVal::F64(v as u64),
             crate::ValType::V128 => CoreVal::V128(v.into()),
+            // Carried with the heap.
+            _ if cfg!(feature = "gc") => unreachable!(),
             _ => bail!("not carried: a global holding a reference"),
         };
         g.set(&mut store, v)?;
@@ -1274,6 +1441,9 @@ fn lower_resumed<T: 'static>(
     Ok(())
 }
 
+#[cfg(all(test, feature = "cranelift", feature = "wat", feature = "gc-drc"))]
+#[path = "snapshot_gc_tests.rs"]
+mod gc_tests;
 #[cfg(all(test, feature = "cranelift", feature = "wat"))]
 #[path = "snapshot_tests.rs"]
 mod tests;

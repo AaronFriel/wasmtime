@@ -126,6 +126,8 @@ mod future_stream_any;
 mod futures_and_streams;
 #[cfg(feature = "task-group-hook")]
 mod snapshot;
+#[cfg(all(feature = "task-group-hook", feature = "gc"))]
+mod snapshot_gc;
 pub(crate) mod table;
 #[cfg(feature = "task-group-hook")]
 pub use snapshot::{RestoreHooks, RestoredCall, ResumedCall, Snapshot, SnapshotMemory};
@@ -5802,8 +5804,11 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
 
 /// Where an async-lowered host call's result goes, kept while it is open so
 /// that a snapshot can ask for it again.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub(crate) struct HostResume {
+    /// The struct a garbage collected guest's result goes into.
+    #[cfg(feature = "gc")]
+    pub(crate) out: Option<crate::OwnedRooted<crate::StructRef>>,
     pub(crate) ty: wasmtime_environ::component::TypeFuncIndex,
     pub(crate) options: OptionsIndex,
     pub(crate) retptr: usize,

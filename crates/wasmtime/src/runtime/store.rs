@@ -1959,6 +1959,15 @@ impl StoreOpaque {
         Ok(())
     }
 
+    /// The core instances of this store, in the order they were made.
+    pub(crate) fn core_instance_ids(&self) -> Vec<InstanceId> {
+        self.instances
+            .iter()
+            .filter(|(_, i)| !matches!(i.kind, StoreInstanceKind::Dummy))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// Iterate over all globals (host- or Wasm-defined) within this store.
     pub fn for_each_global(&mut self, mut f: impl FnMut(&mut Self, Global)) {
         let result = self.try_for_each_global(|store, global| {

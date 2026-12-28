@@ -157,10 +157,10 @@ impl HandleTable {
         }
     }
 
-    /// The free list's head and every slot, for a snapshot. A table which has
-    /// given out references has state a snapshot does not carry.
+    /// The free list's head and every slot, for a snapshot. References to
+    /// handles are carried with the garbage collected heap which holds them.
     pub fn raw_slots(&self) -> Result<(u32, crate::prelude::Vec<VMHandleTableSlot>)> {
-        if !self.generations.is_empty() {
+        if cfg!(not(feature = "gc")) && !self.generations.is_empty() {
             bail!("not now: handles are held as references");
         }
         let slots = self
@@ -223,6 +223,10 @@ impl HandleTable {
         }
         counter.used -= self.slots.len();
         self.slots.clear();
+        // References made to the slots which were here name none of these.
+        self.generations.clear();
+        #[cfg(feature = "gc")]
+        self.handle_refs.clear();
         if !counter.has_room(slots.len()) {
             bail!("cannot allocate another handle: store handle limit exceeded");
         }

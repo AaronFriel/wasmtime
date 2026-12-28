@@ -557,6 +557,8 @@ where
             0
         };
 
+        #[cfg(feature = "gc")]
+        let resume_out = gc_out_struct.clone();
         let may_require_realloc = Self::RESULT_MAY_REQUIRE_REALLOC || is_gc;
         let rc = self.run(store.as_context_mut(), params).finish_async(
             store.as_context_mut(),
@@ -598,20 +600,18 @@ where
             },
         )?;
 
-        // A garbage collected guest's result goes into a struct, which is not
-        // carried by snapshots.
-        if !is_gc {
-            concurrent::note_pending(
-                store.0,
-                instance,
-                rc,
-                concurrent::HostResume {
-                    ty,
-                    options,
-                    retptr,
-                },
-            )?;
-        }
+        concurrent::note_pending(
+            store.0,
+            instance,
+            rc,
+            concurrent::HostResume {
+                ty,
+                options,
+                retptr,
+                #[cfg(feature = "gc")]
+                out: resume_out,
+            },
+        )?;
 
         storage[0].write(ValRaw::u32(rc));
 
@@ -1037,4 +1037,24 @@ pub(crate) fn validate_inbounds_dynamic(
         bail!("pointer out of bounds")
     }
     Ok(ptr)
+}
+
+/// Puts the result of a host call, made again after a restore, into a garbage
+/// collected guest's result struct.
+#[cfg(all(feature = "component-model-async", feature = "gc"))]
+pub(crate) fn lower_gc_async_result<T: 'static>(
+    cx: &mut LowerContext<'_, T>,
+    ty: TypeFuncIndex,
+    results: &[crate::component::Val],
+    out: &crate::OwnedRooted<crate::StructRef>,
+) -> Result<()> {
+    use crate::component::func::gc::GcLowerContext;
+    let tys = cx.types[cx.types[ty].results].types.try_clone()?;
+    ensure!(
+        tys.len() == 1 && results.len() == 1,
+        "async GC result must be a single value"
+    );
+    GcLowerContext::write_struct_field0(cx, out, |gcx, field| {
+        gcx.lower_val(&results[0], tys[0], field)
+    })
 }

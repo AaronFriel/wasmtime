@@ -603,7 +603,7 @@ impl<'a, 'b, T: 'static> GcLowerContext<'a, 'b, T> {
 }
 
 #[cfg(feature = "gc")]
-fn gc_get_or_box_table_handle<T: 'static>(
+pub(crate) fn gc_get_or_box_table_handle<T: 'static>(
     scope: &mut RootScope<StoreContextMut<'_, T>>,
     instance: Instance,
     runtime_instance: wasmtime_environ::component::RuntimeComponentInstanceIndex,
