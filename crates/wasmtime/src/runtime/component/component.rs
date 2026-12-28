@@ -550,6 +550,13 @@ impl Component {
         &self.inner.static_modules[idx]
     }
 
+    /// The core modules this component was compiled with, nested ones too, as
+    /// they are in it: for an embedder that instantiates one of them beside a
+    /// running instance (see [`Instance::core_export`](super::Instance::core_export)).
+    pub fn core_modules(&self) -> impl Iterator<Item = &Module> {
+        self.inner.static_modules.values()
+    }
+
     #[cfg(any(feature = "profiling", feature = "debug"))]
     pub(crate) fn static_modules(&self) -> impl Iterator<Item = &Module> {
         self.inner.static_modules.values()

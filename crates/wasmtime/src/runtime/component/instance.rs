@@ -60,6 +60,23 @@ impl Instance {
         }
     }
 
+    /// The export of this name of one of the core instances this instance is
+    /// made of: that of the earliest which has one.
+    ///
+    /// What a core module instantiated beside them may be given: a module
+    /// whose every import is found this way can do nothing the instance
+    /// couldn't. The embedder instantiates it in the same store, as any other.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `store` does not own this instance.
+    pub fn core_export(&self, mut store: impl AsContextMut, name: &str) -> Option<crate::Extern> {
+        let store = store.as_context_mut().0;
+        let ids: crate::prelude::Vec<_> = self.id.get(store).instance_ids().collect();
+        ids.into_iter()
+            .find_map(|id| crate::Instance::from_wasmtime(id, store).get_export(&mut *store, name))
+    }
+
     /// Looks up an exported function by name within this [`Instance`].
     ///
     /// The `store` argument provided must be the store that this instance
@@ -1396,5 +1413,64 @@ impl<T: 'static> InstancePre<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod core_export_tests {
+    use crate::component::{Component, Linker};
+    use crate::{Engine, Extern, Instance, Store};
+    use std::vec::Vec;
+
+    /// State in one core module and the code that uses it in another, which the
+    /// component exports: the compiler specializes a module that isn't exported
+    /// to the instantiations in the component, so it can't be given out.
+    const APP: &str = r#"
+(component
+  (core module $state (global (export "g:count") (mut i32) (i32.const 0)))
+  (core instance $s (instantiate $state))
+  (core module $code
+    (import "s" "g:count" (global $count (mut i32)))
+    (func (export "run") (result i32)
+      (global.set $count (i32.add (global.get $count) (i32.const 1)))
+      (global.get $count)))
+  (core instance $c (instantiate $code (with "s" (instance $s))))
+  (func (export "run") (result u32) (canon lift (core func $c "run")))
+  (export "code" (core module $code)))
+"#;
+
+    #[test]
+    fn a_module_can_be_given_what_an_instance_is_made_of_and_nothing_else() -> crate::Result<()> {
+        let engine = Engine::default();
+        let component = Component::new(&engine, APP)?;
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        assert_eq!(component.core_modules().count(), 2);
+
+        let run = instance.get_typed_func::<(), (u32,)>(&mut store, "run")?;
+        assert_eq!(run.call(&mut store, ())?, (1,));
+
+        // The code module again, given only what the instance has: it works on
+        // the same state.
+        let code = component.core_modules().last().unwrap().clone();
+        let imports: Vec<Extern> = code
+            .imports()
+            .map(|i| instance.core_export(&mut store, i.name()).unwrap())
+            .collect();
+        let again = Instance::new(&mut store, &code, &imports)?;
+        let next = again.get_typed_func::<(), i32>(&mut store, "run")?;
+        assert_eq!(next.call(&mut store, ())?, 2);
+        assert_eq!(run.call(&mut store, ())?, (3,));
+
+        assert!(instance.core_export(&mut store, "g:other").is_none());
+        assert!(!code.runs_at_instantiation());
+        for runs in [
+            "(module (func $f) (start $f))",
+            r#"(module (import "s" "m" (memory 1)) (data (i32.const 0) "x"))"#,
+            r#"(module (import "s" "t" (table 1 funcref)) (func $f) (elem (i32.const 0) func $f))"#,
+        ] {
+            assert!(crate::Module::new(&engine, runs)?.runs_at_instantiation());
+        }
+        Ok(())
     }
 }

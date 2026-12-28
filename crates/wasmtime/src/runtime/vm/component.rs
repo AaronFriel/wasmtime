@@ -1284,6 +1284,11 @@ impl ComponentInstance {
         self.instances_mut().push(id)
     }
 
+    /// The core instances of this instance, in the order they were made.
+    pub(crate) fn instance_ids(&self) -> impl Iterator<Item = InstanceId> + '_ {
+        self.instances.values().copied()
+    }
+
     /// Returns the [`InstanceId`] previously pushed by `push_instance_id`
     /// above.
     ///

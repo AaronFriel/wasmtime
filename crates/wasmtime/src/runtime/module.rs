@@ -679,6 +679,19 @@ impl Module {
         self.inner.code.signatures()
     }
 
+    /// Whether instantiating this module runs anything: a start function,
+    /// active segments, initializers that are not constant data.
+    ///
+    /// An embedder that instantiates a module against live state (see
+    /// `component::Instance::core_export`) refuses one that does, since that
+    /// could write over the state.
+    pub fn runs_at_instantiation(&self) -> bool {
+        !matches!(
+            self.compiled_module().module().startup,
+            wasmtime_environ::ModuleStartup::None
+        )
+    }
+
     /// Returns identifier/name that this [`Module`] has. This name
     /// is used in traps/backtrace details.
     ///
